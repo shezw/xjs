@@ -126,8 +126,101 @@ The sum of the 15 per-script medians over 11 alternating CLI runs fell from 174.
 
 The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. The reader still accepts XJB3 and the writer keeps XJB3 for modules without that opcode.
 
+## Reusing one VM
+
+The two fresh-VM checks answer whether each fixture fits on its own. To check
+page transitions, a separate C host linked the `f997238` archive, installed
+the standard library and captured `console.log`. Each row below starts with
+one new VM. In a row with two scripts, call `xjs_eval` twice on that VM with
+`xjs_gc_collect` between calls. Record `xjs_stats` after each step. A second run
+with a 32 MiB limit measured the completed peak even when the 8 MiB run failed.
+
+| Script order | 8 MiB limit | Peak at 32 MiB |
+|---|---|---:|
+| JSON → VDOM | Both pass | 7,328,186 B |
+| VDOM → JSON | `XJS_ERR_OOM` during JSON | 10,346,021 B |
+
+The same pass/fail pattern held with JIT dispatch disabled. Omitting the
+intermediate collection raised the completed VDOM → JSON peak to 15,459,030 B.
+VM destruction released all blocks tracked by the host allocator.
+
+After VDOM, explicit GC left **6,275,065 B** allocated. The [heap](../src/heap.cx)
+can reuse dead slots, but retains the capacity of its object pool. The VDOM pool
+held 52,488 slots and the JSON-only pool held 23,328. On this build the difference
+is `29,160 × 104 = 3,032,640` bytes, accounting for 99.9% of the extra 3,035,582 B
+over the JSON-only peak.
+
+**Experiment only.** A temporary build shrank unused tails of object, array
+and string pools after an explicit host collection, preserving live slot IDs.
+After VDOM, tracked usage fell to 383,161 B. VDOM → JSON → VDOM → JSON then
+completed at a peak of 7,314,578 B. This experiment leaves a pool large when a
+live object occupies a high slot. It is not part of `f997238`.
+
+**Allocator behavior also matters.** [`XjsMem`](../src/mem.cx) charges the net
+growth of a resize. The VDOM object pool grew from 3,639,168 B to 5,458,752 B.
+A host allocator that always allocates the new block before freeing the old
+one would briefly need 10,028,414 B including other live allocations. Enforcing
+an 8 MiB limit on that allocator failed even for VDOM alone.
+
+### GC time and pauses
+
+An instrumented CLI timed mark and sweep in 41 alternating runs per build
+after two discarded runs. The columns compare medians from the preceding
+allocation pass and `f997238`. The last column takes the longest collection
+in each run, then the median across runs.
+
+| Fixture | Script, ms | Collections | Total GC, ms | Longest GC, ms |
+|---|---:|---:|---:|---:|
+| VDOM | 17.04 → 17.36 | 5 → 9 | 1.45 → 1.94 | 0.88 → 0.43 |
+| JSON | 26.16 → 18.89 | 5 → 12 | 1.81 → 1.55 | 1.39 → 0.39 |
+
+VDOM spent about 0.49 ms more in GC per run. More frequent collections cut
+its longest pause roughly in half. These runs use different timing and sampling
+from the [README comparison](../README.md#performance).
+
 ## Verification
 
 - The 15 scripts matched QuickJS and Node/V8 output. The CLI with JIT enabled and disabled, the bytecode-only runtime, and the hot-path tests were also checked against QuickJS.
 - The CLI self-tests, C host tests, standard library tests and 15 scripts ran with AddressSanitizer and UndefinedBehaviorSanitizer. Compiler sanitizers check generated C and host code. They do not instrument the JIT's machine instructions.
 - The ARM32 entry points passed CX translation and host C compilation. ARM32 execution and device memory use remain unmeasured.
+
+## Linked C host size
+
+To reproduce the [binary size table](../README.md#binary-size), generate
+`build/libxjs.c` with the [README commands](../README.md#building-and-verifying).
+Run this Bash block from the XJS directory on macOS ARM64. Both variants
+compile the same engine at `-Oz`. The second installs the optional library
+and links its QuickJS support files. Neither includes the Aster bridge.
+
+```bash
+cat > build/host.c <<'EOF'
+#include "xjs.h"
+#include "xjs_stdlib.h"
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
+    XjsConfig cfg = { .memory_limit = 8 * 1024 * 1024 };
+    XjsVm *vm = xjs_vm_create(&cfg);
+    if (!vm) return XJS_ERR_OOM;
+#ifdef WITH_STDLIB
+    xjs_install_stdlib(vm);
+#endif
+    XjsVal result;
+    XjsStatus status = xjs_eval(vm, argv[1], strlen(argv[1]), &result);
+    if (status == XJS_OK) xjs_drain_microtasks(vm);
+    xjs_vm_destroy(vm);
+    return status;
+}
+EOF
+flags=(-Oz -DNDEBUG -fwrapv -Wno-parentheses-equality -Iinclude -Isrc
+       -I../../cxc0/runtime -Wl,-dead_strip -Wl,-x)
+clang "${flags[@]}" build/host.c build/libxjs.c -lm -lpthread -o build/host
+clang "${flags[@]}" -DWITH_STDLIB -Ibench/quickjs build/host.c build/libxjs.c \
+    src/xjs_stdlib{,_extra}.c bench/quickjs/{libregexp,libunicode,cutils,dtoa}.c \
+    -lm -lpthread -o build/host-std
+build/host '1 + 2'
+build/host-std 'console.log(1 + 2)'
+wc -c build/host build/host-std
+size -m build/host build/host-std | grep __text
+```
