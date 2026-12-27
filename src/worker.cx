@@ -1,0 +1,177 @@
+// XJS Core Prototype: Multi-Core Worker Pool & Zero-Copy CX `Bin` Ownership Handoff
+//
+// Demonstrates the two decisive multi-core advantages over QuickJS:
+//   1. Shared Immutable Module: N workers execute from the SAME compiled bytecode, constant pool,
+//      and interned Atom table with ZERO locks, ZERO refcount contention, and microsecond isolate spawn.
+//   2. Zero-Copy `Bin` Ownership Handoff: Producer fills a CX `Bin` with structured records and hands
+//      ownership directly (O(1) pointer move) to a Worker Isolate; JS reads it directly without
+//      Structured Clone / JSON serialization, then the Worker reclaims the entire batch in one call.
+
+extern "C" include "stdio.h";
+extern "C" include "stdlib.h";
+extern "C" include "time.h";
+
+import std.sync;
+import value;
+import bytecode;
+import heap;
+import vm;
+
+pub fn now_ns() -> u64 {
+    struct timespec ts;
+    _ = clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (ts.tv_sec as <u64>) * 1000000000ull + (ts.tv_nsec as <u64>);
+}
+
+struct WorkerTask {
+    i32                   worker_id = 0;
+    const SharedModule*?  mod = null;
+    TransferBin*?         handoff_bin = null;
+    i32                   iterations = 1;
+    JsVal                 last_result = 0;
+    u64                   spawn_init_ns = 0;
+    u64                   exec_ns = 0;
+    usize                 isolate_bytes = 0;
+    u64                   ic_hits = 0;
+    u64                   ic_misses = 0;
+}
+
+priv fn worker_entry(void* arg) -> void*? {
+    WorkerTask* t = arg as <WorkerTask*>;
+    u64 t0 = now_ns();
+    var iso = VmIsolate(t->mod as <const SharedModule*>);
+    iso.quiet_print = true;
+    iso.attach_bin(t->handoff_bin);
+    u64 t1 = now_ns();
+
+    JsVal res = JS_UNDEFINED;
+    for (i32 i = 0; i < t->iterations; i++) {
+        res = iso.run();
+    }
+    u64 t2 = now_ns();
+
+    t->last_result = res;
+    t->spawn_init_ns = t1 - t0;
+    t->exec_ns = t2 - t1;
+    t->isolate_bytes = iso.byte_footprint();
+    t->ic_hits = iso.ic_hits;
+    t->ic_misses = iso.ic_misses;
+
+    iso.destroy();
+    // If a TransferBin was handed over, this worker now owns it and bulk-frees it cleanly!
+    if let tb = t->handoff_bin {
+        tb->destroy();
+    }
+    return null;
+}
+
+pub struct MultiCoreReport {
+    i32   nthreads = 0;
+    u64   wall_ns = 0;
+    u64   avg_isolate_init_ns = 0;
+    usize avg_isolate_bytes = 0;
+    f64   checksum = 0.0;
+    u64   total_ic_hits = 0;
+    u64   total_ic_misses = 0;
+}
+
+pub fn run_multicore_module(const SharedModule* mod, i32 nthreads, i32 iters_per_thread) -> MultiCoreReport {
+    if nthreads < 1 { nthreads = 1; }
+    if nthreads > 16 { nthreads = 16; }
+
+    Thread[16] threads;
+    WorkerTask[16] tasks;
+
+    for (i32 i = 0; i < nthreads; i++) {
+        tasks[i] = WorkerTask(
+            worker_id = i,
+            mod = mod,
+            handoff_bin = null,
+            iterations = iters_per_thread
+        );
+    }
+
+    u64 t0 = now_ns();
+    for (i32 i = 0; i < nthreads; i++) {
+        _ = threads[i].spawn(worker_entry, (&tasks[i]) as <void*>);
+    }
+    for (i32 i = 0; i < nthreads; i++) {
+        _ = threads[i].join();
+    }
+    u64 t1 = now_ns();
+
+    var rep = MultiCoreReport(nthreads = nthreads, wall_ns = t1 - t0);
+    u64 sum_init = 0;
+    usize sum_bytes = 0;
+    for (i32 i = 0; i < nthreads; i++) {
+        sum_init += tasks[i].spawn_init_ns;
+        sum_bytes += tasks[i].isolate_bytes;
+        rep.checksum += val_as_f64(tasks[i].last_result);
+        rep.total_ic_hits += tasks[i].ic_hits;
+        rep.total_ic_misses += tasks[i].ic_misses;
+    }
+    rep.avg_isolate_init_ns = sum_init / (nthreads as <u64>);
+    rep.avg_isolate_bytes = sum_bytes / (nthreads as <usize>);
+    return rep;
+}
+
+pub struct BinHandoffReport {
+    i32   nthreads = 0;
+    u32   total_records = 0;
+    u64   prepare_ns = 0;
+    u64   handoff_and_exec_ns = 0;
+    f64   total_sum = 0.0;
+}
+
+pub fn run_bin_zero_copy_handoff(const SharedModule* mod, i32 nthreads, u32 records_per_worker) -> BinHandoffReport {
+    if nthreads < 1 { nthreads = 1; }
+    if nthreads > 16 { nthreads = 16; }
+
+    Thread[16] threads;
+    WorkerTask[16] tasks;
+    TransferBin[16] bins;
+
+    // Producer phase: populate one CX `Bin` per worker with structured records
+    u64 p0 = now_ns();
+    for (i32 w = 0; w < nthreads; w++) {
+        bins[w].init();
+        assert(bins[w].alloc_records(records_per_worker), "alloc TransferBin records");
+        TransferRecord* recs = bins[w].records as <TransferRecord*>;
+        for (u32 i = 0; i < records_per_worker; i++) {
+            u32 gid = (w as <u32>) * records_per_worker + i;
+            recs[i] = TransferRecord(
+                id = gid as <i32>,
+                x = ((gid & 255u) as <f64>) * 0.5,
+                y = (((gid >> 3) & 255u) as <f64>) * 0.25,
+                weight = 1.5
+            );
+        }
+        tasks[w] = WorkerTask(
+            worker_id = w,
+            mod = mod,
+            handoff_bin = &bins[w], // O(1) ownership handoff: zero copy, zero serialization!
+            iterations = 1
+        );
+    }
+    u64 p1 = now_ns();
+
+    // Parallel execution phase: workers read directly from their owned Bin and bulk-destroy on finish
+    for (i32 w = 0; w < nthreads; w++) {
+        _ = threads[w].spawn(worker_entry, (&tasks[w]) as <void*>);
+    }
+    for (i32 w = 0; w < nthreads; w++) {
+        _ = threads[w].join();
+    }
+    u64 p2 = now_ns();
+
+    var rep = BinHandoffReport(
+        nthreads = nthreads,
+        total_records = records_per_worker * (nthreads as <u32>),
+        prepare_ns = p1 - p0,
+        handoff_and_exec_ns = p2 - p1
+    );
+    for (i32 w = 0; w < nthreads; w++) {
+        rep.total_sum += val_as_f64(tasks[w].last_result);
+    }
+    return rep;
+}

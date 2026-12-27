@@ -1,0 +1,282 @@
+// XJS Engine: 64-bit NaN-Boxing JsVal (Phase 2)
+// Platform-independent 32-bit handle payload (identical on 32-bit MCU & 64-bit desktop).
+//
+// Tag layout (top 16 bits):
+//   (bits & 0xFFF8_0000_0000_0000) != 0xFFF8_0000_0000_0000 -> native IEEE-754 f64
+//   0xFFF8 -> INT32   (signed i32 fast lane — avoids soft-float on Cortex-M33/BK7258)
+//   0xFFF9 -> PRIM    (0=undefined, 1=null, 2=false, 3=true)
+//   0xFFFA -> OBJ     (IsolateHeap object handle)
+//   0xFFFB -> ARR     (IsolateHeap array handle)
+//   0xFFFC -> STR     (bit31=1: SharedModule read-only atom, bit31=0: IsolateHeap local string)
+//   0xFFFD -> FUNC    (bit31=1: native builtin, bit30=1: closure, bit29=1: class ctor, bit28=1: promise resolver, else SharedModule proto)
+//   0xFFFE -> TYPED   (IsolateHeap TypedArray handle: Uint8/Int32/Float32/Float64 zero-box buffers)
+//   0xFFFF -> PROMISE (IsolateHeap Promise handle)
+
+extern "C" include "math.h";
+extern "C" include "string.h";
+
+pub type JsVal = u64;
+
+pub let u64 VAL_TAG_MASK    = 0xFFFF000000000000ull;
+pub let u64 VAL_QNAN_PREFIX = 0xFFF8000000000000ull;
+pub let u64 VAL_CANON_NAN   = 0x7FF8000000000000ull;
+
+pub let u64 VAL_TAG_INT32   = 0xFFF8000000000000ull;
+pub let u64 VAL_TAG_PRIM    = 0xFFF9000000000000ull;
+pub let u64 VAL_TAG_OBJ     = 0xFFFA000000000000ull;
+pub let u64 VAL_TAG_ARR     = 0xFFFB000000000000ull;
+pub let u64 VAL_TAG_STR     = 0xFFFC000000000000ull;
+pub let u64 VAL_TAG_FUNC    = 0xFFFD000000000000ull;
+pub let u64 VAL_TAG_TYPED   = 0xFFFE000000000000ull;
+pub let u64 VAL_TAG_PROMISE = 0xFFFF000000000000ull;
+
+pub let JsVal JS_UNDEFINED  = 0xFFF9000000000000ull;
+pub let JsVal JS_NULL       = 0xFFF9000000000001ull;
+pub let JsVal JS_FALSE      = 0xFFF9000000000002ull;
+pub let JsVal JS_TRUE       = 0xFFF9000000000003ull;
+pub let JsVal JS_EXCEPTION_V= 0xFFF9000000000004ull;
+pub let JsVal JS_UNINIT_V   = 0xFFF9000000000005ull;
+
+pub let u32 PRIM_SYMBOL_BIT = 0x80000000u;
+pub let u32 PRIM_BIGINT_BIT = 0x40000000u;
+pub let u32 PRIM_ID_MASK    = 0x3FFFFFFFu;
+
+pub let u32 STR_SHARED_BIT   = 0x80000000u;
+pub let u32 FUNC_NATIVE_BIT       = 0x80000000u;
+pub let u32 FUNC_CLOSURE_BIT      = 0x40000000u;
+pub let u32 FUNC_CLASS_BIT        = 0x20000000u;
+pub let u32 FUNC_RESOLVER_BIT     = 0x10000000u;
+pub let u32 FUNC_RESOLVER_REJ_BIT = 0x08000000u;
+pub let u32 FUNC_RESOLVER_ID_MASK = 0x07FFFFFFu;
+pub let u32 FUNC_KIND_MASK        = 0xF0000000u;
+
+pub let u8 TYPED_UINT8   = 0;
+pub let u8 TYPED_INT32   = 1;
+pub let u8 TYPED_FLOAT32 = 2;
+pub let u8 TYPED_FLOAT64 = 3;
+pub let u8 TYPED_UINT32  = 4;
+pub let u8 TYPED_INT8    = 5;
+pub let u8 TYPED_UINT8C  = 6;
+pub let u8 TYPED_INT16   = 7;
+pub let u8 TYPED_UINT16  = 8;
+pub let u8 TYPED_BIGINT64 = 9;
+pub let u8 TYPED_BIGUINT64 = 10;
+pub let u8 TYPED_DATAVIEW = 11;
+pub let u8 TYPED_ARRAYBUF = 12;
+
+pub fn val_i32(i32 n) -> JsVal {
+    return VAL_TAG_INT32 | ((n as <u32>) as <u64>);
+}
+
+pub fn val_bool(bool b) -> JsVal {
+    return b ? JS_TRUE : JS_FALSE;
+}
+
+pub fn val_f64(f64 d) -> JsVal {
+    if d != d {
+        return VAL_CANON_NAN;
+    }
+    u64 bits = 0;
+    memcpy((&bits) as <void*>, (&d) as <const void*>, 8);
+    if (bits & VAL_QNAN_PREFIX) == VAL_QNAN_PREFIX {
+        return VAL_CANON_NAN;
+    }
+    return bits;
+}
+
+pub fn val_num(f64 d) -> JsVal {
+    if d >= -2147483648.0 && d <= 2147483647.0 {
+        i32 iv = d as <i32>;
+        if (iv as <f64>) == d {
+            if iv != 0 {
+                return val_i32(iv);
+            }
+            u64 bits = 0;
+            memcpy((&bits) as <void*>, (&d) as <const void*>, 8);
+            if bits == 0ull {
+                return val_i32(0);
+            }
+        }
+    }
+    return val_f64(d);
+}
+
+pub fn val_obj(u32 idx) -> JsVal {
+    return VAL_TAG_OBJ | (idx as <u64>);
+}
+
+pub fn val_arr(u32 idx) -> JsVal {
+    return VAL_TAG_ARR | (idx as <u64>);
+}
+
+pub fn val_typed(u32 idx) -> JsVal {
+    return VAL_TAG_TYPED | (idx as <u64>);
+}
+
+pub fn val_promise(u32 idx) -> JsVal {
+    return VAL_TAG_PROMISE | (idx as <u64>);
+}
+
+pub fn val_promise_resolver(u32 promise_id, bool is_reject) -> JsVal {
+    u32 bits = FUNC_RESOLVER_BIT | (promise_id & FUNC_RESOLVER_ID_MASK);
+    if is_reject { bits |= FUNC_RESOLVER_REJ_BIT; }
+    return VAL_TAG_FUNC | (bits as <u64>);
+}
+
+pub fn val_shared_str(u32 atom_idx) -> JsVal {
+    return VAL_TAG_STR | ((atom_idx | STR_SHARED_BIT) as <u64>);
+}
+
+pub fn val_local_str(u32 local_idx) -> JsVal {
+    return VAL_TAG_STR | (local_idx as <u64>);
+}
+
+pub fn val_func(u32 proto_idx) -> JsVal {
+    return VAL_TAG_FUNC | (proto_idx as <u64>);
+}
+
+pub fn val_closure(u32 closure_idx) -> JsVal {
+    return VAL_TAG_FUNC | ((closure_idx | FUNC_CLOSURE_BIT) as <u64>);
+}
+
+pub fn val_class(u32 class_id) -> JsVal {
+    return VAL_TAG_FUNC | ((class_id | FUNC_CLASS_BIT) as <u64>);
+}
+
+pub fn val_native_func(u32 native_id) -> JsVal {
+    return VAL_TAG_FUNC | ((native_id | FUNC_NATIVE_BIT) as <u64>);
+}
+
+pub fn val_symbol(u32 sym_id) -> JsVal {
+    return VAL_TAG_PRIM | ((sym_id | PRIM_SYMBOL_BIT) as <u64>);
+}
+
+pub fn val_bigint(u32 bi_id) -> JsVal {
+    return VAL_TAG_PRIM | ((bi_id | PRIM_BIGINT_BIT) as <u64>);
+}
+
+pub fn val_is_symbol(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_PRIM && ((val_as_u32(v) & PRIM_SYMBOL_BIT) != 0);
+}
+
+pub fn val_is_bigint(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_PRIM && ((val_as_u32(v) & PRIM_BIGINT_BIT) != 0);
+}
+
+pub fn val_symbol_id(JsVal v) -> u32 {
+    return val_as_u32(v) & PRIM_ID_MASK;
+}
+
+pub fn val_bigint_id(JsVal v) -> u32 {
+    return val_as_u32(v) & PRIM_ID_MASK;
+}
+
+pub fn val_is_f64(JsVal v) -> bool {
+    return (v & VAL_QNAN_PREFIX) != VAL_QNAN_PREFIX;
+}
+
+pub fn val_is_i32(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_INT32;
+}
+
+pub fn val_is_num(JsVal v) -> bool {
+    return val_is_f64(v) || val_is_i32(v);
+}
+
+pub fn val_is_obj(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_OBJ;
+}
+
+pub fn val_is_arr(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_ARR;
+}
+
+pub fn val_is_typed(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_TYPED;
+}
+
+pub fn val_is_promise(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_PROMISE;
+}
+
+pub fn val_is_resolver(JsVal v) -> bool {
+    return val_is_func(v) && ((val_as_u32(v) & FUNC_KIND_MASK) == FUNC_RESOLVER_BIT);
+}
+
+pub fn val_is_str(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_STR;
+}
+
+pub fn val_is_func(JsVal v) -> bool {
+    return (v & VAL_TAG_MASK) == VAL_TAG_FUNC;
+}
+
+pub fn val_is_closure(JsVal v) -> bool {
+    return val_is_func(v) && ((val_as_u32(v) & FUNC_KIND_MASK) == FUNC_CLOSURE_BIT);
+}
+
+pub fn val_is_class(JsVal v) -> bool {
+    return val_is_func(v) && ((val_as_u32(v) & FUNC_KIND_MASK) == FUNC_CLASS_BIT);
+}
+
+pub fn val_as_i32(JsVal v) -> i32 {
+    return (v as <u32>) as <i32>;
+}
+
+pub fn val_as_u32(JsVal v) -> u32 {
+    return v as <u32>;
+}
+
+pub fn val_raw_f64(JsVal v) -> f64 {
+    f64 d = 0.0;
+    memcpy((&d) as <void*>, (&v) as <const void*>, 8);
+    return d;
+}
+
+pub fn val_as_f64(JsVal v) -> f64 {
+    if val_is_i32(v) {
+        return val_as_i32(v) as <f64>;
+    }
+    if val_is_f64(v) {
+        f64 d = 0.0;
+        memcpy((&d) as <void*>, (&v) as <const void*>, 8);
+        return d;
+    }
+    if v == JS_TRUE { return 1.0; }
+    if v == JS_FALSE || v == JS_NULL { return 0.0; }
+    f64 nan_v = 0.0;
+    u64 nb = VAL_CANON_NAN;
+    memcpy((&nan_v) as <void*>, (&nb) as <const void*>, 8);
+    return nan_v;
+}
+
+pub fn val_to_i32(JsVal v) -> i32 {
+    if val_is_i32(v) {
+        return val_as_i32(v);
+    }
+    if val_is_f64(v) {
+        f64 d = val_as_f64(v);
+        if d != d || d == 0.0 { return 0; }
+        i64 i64v = d as <i64>;
+        return (i64v as <u32>) as <i32>;
+    }
+    if v == JS_TRUE { return 1; }
+    return 0;
+}
+
+pub fn val_truthy(JsVal v) -> bool {
+    if val_is_i32(v) {
+        return val_as_i32(v) != 0;
+    }
+    if v == JS_FALSE || v == JS_NULL || v == JS_UNDEFINED {
+        return false;
+    }
+    if v == JS_TRUE {
+        return true;
+    }
+    if val_is_f64(v) {
+        f64 d = val_as_f64(v);
+        return d != 0.0 && d == d;
+    }
+    return true;
+}

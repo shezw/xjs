@@ -1,0 +1,31 @@
+# XJS Engine
+# .gitignore    2026-12-27
+#  ______     __  __     ______     ______     __     __
+# /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+# \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+#  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+#   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+#
+# @link    : https://shezw.com
+# @author  : shezw
+# @email   : hello@shezw.com
+
+# Build outputs
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.xjb
+
+# Third-party reference checkout for local benchmarks
+bench/quickjs/
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

@@ -1,0 +1,1679 @@
+// XJS Engine: Pure-CX ARMv7-A + VFPv4 Baseline JIT Compiler (`jit_arm32.cx`)
+// Zero external dependencies. Compiles hot FnProtos (function entries & OSR hot loops)
+// directly to ARMv7-A + VFPv4 machine code (Cortex-A7 / RK3506J / T113-S3) with exact
+// register-file bailout to the VM.
+//
+// Embedded builds (`xjs-rt`) do not import this module -> literally 0 bytes of embedded overhead.
+
+extern "C" include "stdlib.h";
+extern "C" include "string.h";
+extern "C" include "xjs_jit_mem.h";
+
+import value;
+import bytecode;
+import heap;
+
+// ─── ARMv7 Condition Codes (bits 31..28) ──────────────────────────────────────
+let u32 A32_EQ = 0;
+let u32 A32_NE = 1;
+let u32 A32_HS = 2; // unsigned >=
+let u32 A32_LO = 3; // unsigned <
+let u32 A32_VS = 6; // overflow / NaN
+let u32 A32_VC = 7; // no overflow / ordered
+let u32 A32_HI = 8; // unsigned >
+let u32 A32_GE = 10;
+let u32 A32_LT = 11;
+let u32 A32_GT = 12;
+let u32 A32_LE = 13;
+
+// Pinned Callee-Saved VM Registers (AAPCS-VFP):
+//   r4  = JsVal* R             (current frame register window)
+//   r5  = const JsVal* consts  (SharedModule->consts)
+//   r6  = JsObject* objs       (IsolateHeap->objs)
+//   r7  = JsTypedArray* typeds (IsolateHeap->typeds)
+//   r8  = JsArray* arrs        (IsolateHeap->arrs)
+//   r9  = JsVal* out_ret       (slot where OP_RET writes result)
+//   r10 = const JitArm32Env*   (env: closures, upvals, fn_entries, fn_arities)
+//   r11 = 0xFFF80000u          (VAL_TAG_INT32_HI / VAL_QNAN_PREFIX_HI)
+//   [sp, #0] = const u32* cur_upvals
+//   [sp, #4] = u32 stack_budget
+// Scratch GPRs: r0, r1, r2, r3, r12
+// Scratch VFP:  d0..d7 (s0..s15)
+
+pub struct JitArm32Env {
+    const JsVal*?  consts = null;
+    JsObject*?     objs = null;
+    JsTypedArray*? typeds = null;
+    JsArray*?      arrs = null;
+    JsClosure*?    closures = null;
+    JsUpval*?      upvals = null;
+    usize*?        fn_entries = null;
+    u8*?           fn_arities = null;
+}
+
+pub type JitArm32CodeFn = fn(JsVal*, JsVal*, const JitArm32Env*, const u32*?, u32, u32) -> i32;
+
+struct A32JumpPatch {
+    u32 ins_idx = 0;
+    u32 target_bc = 0;
+    u8  kind = 0;      // 0=B, 1=B.cond
+    u8  cond = 0;
+    u16 pad = 0;
+}
+
+struct A32Buf {
+    u32*? code = null;
+    u32   len = 0;
+    u32   cap = 0;
+    bool  oom = false;
+
+    fn emit(u32 w) -> u32 {
+        if self.oom || self.len >= self.cap {
+            self.oom = true;
+            return 0;
+        }
+        u32 idx = self.len;
+        self.code[idx] = w;
+        self.len += 1;
+        return idx;
+    }
+
+    // ─── Control Flow & Stack ─────────────────────────────────────────────────
+    fn push_mask(u32 mask) { _ = self.emit(0xE92D0000u | (mask & 0xFFFFu)); }
+    fn pop_mask(u32 mask)  { _ = self.emit(0xE8BD0000u | (mask & 0xFFFFu)); }
+    fn bx_lr()             { _ = self.emit(0xE12FFF1Eu); }
+    fn blx(u32 rm)         { _ = self.emit(0xE12FFF30u | (rm & 0xFu)); }
+
+    fn emit_b(i32 imm24) -> u32 {
+        return self.emit(0xEA000000u | ((imm24 as <u32>) & 0x00FFFFFFu));
+    }
+    fn emit_bl(i32 imm24) -> u32 {
+        return self.emit(0xEB000000u | ((imm24 as <u32>) & 0x00FFFFFFu));
+    }
+    fn emit_bcond(u32 cond, i32 imm24) -> u32 {
+        return self.emit(((cond & 0xFu) << 28) | 0x0A000000u | ((imm24 as <u32>) & 0x00FFFFFFu));
+    }
+    fn patch_b(u32 at, u32 target) {
+        if self.oom { return; }
+        i32 off = (target as <i32>) - ((at as <i32>) + 2);
+        self.code[at] = 0xEA000000u | ((off as <u32>) & 0x00FFFFFFu);
+    }
+    fn patch_bcond(u32 at, u32 cond, u32 target) {
+        if self.oom { return; }
+        i32 off = (target as <i32>) - ((at as <i32>) + 2);
+        self.code[at] = ((cond & 0xFu) << 28) | 0x0A000000u | ((off as <u32>) & 0x00FFFFFFu);
+    }
+
+    // ─── Moves & Immediates ───────────────────────────────────────────────────
+    fn mov_r(u32 rd, u32 rm) { _ = self.emit(0xE1A00000u | (rd << 12) | rm); }
+    fn movw(u32 rd, u32 imm16) {
+        u32 v = imm16 & 0xFFFFu;
+        _ = self.emit(0xE3000000u | (((v >> 12) & 0xFu) << 16) | (rd << 12) | (v & 0xFFFu));
+    }
+    fn movt(u32 rd, u32 imm16) {
+        u32 v = imm16 & 0xFFFFu;
+        _ = self.emit(0xE3400000u | (((v >> 12) & 0xFu) << 16) | (rd << 12) | (v & 0xFFFu));
+    }
+    fn load_u32(u32 rd, u32 val) {
+        self.movw(rd, val & 0xFFFFu);
+        if (val >> 16) != 0 {
+            self.movt(rd, (val >> 16) & 0xFFFFu);
+        }
+    }
+    fn load_u64_pair(u32 rd_even, u64 val) {
+        self.load_u32(rd_even, (val & 0xFFFFFFFFull) as <u32>);
+        self.load_u32(rd_even + 1, ((val >> 32) & 0xFFFFFFFFull) as <u32>);
+    }
+
+    // ─── Loads & Stores ───────────────────────────────────────────────────────
+    fn ldr_imm(u32 rt, u32 rn, u32 imm12)  { _ = self.emit(0xE5900000u | (rn << 16) | (rt << 12) | (imm12 & 0xFFFu)); }
+    fn str_imm(u32 rt, u32 rn, u32 imm12)  { _ = self.emit(0xE5800000u | (rn << 16) | (rt << 12) | (imm12 & 0xFFFu)); }
+    fn ldrb_imm(u32 rt, u32 rn, u32 imm12) { _ = self.emit(0xE5D00000u | (rn << 16) | (rt << 12) | (imm12 & 0xFFFu)); }
+    fn strb_imm(u32 rt, u32 rn, u32 imm12) { _ = self.emit(0xE5C00000u | (rn << 16) | (rt << 12) | (imm12 & 0xFFFu)); }
+    fn ldrb_reg(u32 rt, u32 rn, u32 rm)    { _ = self.emit(0xE7D00000u | (rn << 16) | (rt << 12) | rm); }
+    fn ldr_lsl2(u32 rt, u32 rn, u32 rm)    { _ = self.emit(0xE7900100u | (rn << 16) | (rt << 12) | rm); }
+    fn ldrh_imm(u32 rt, u32 rn, u32 imm8) {
+        u32 o = imm8 & 0xFFu;
+        _ = self.emit(0xE1D000B0u | (rn << 16) | (rt << 12) | ((o & 0xF0u) << 4) | (o & 0xFu));
+    }
+    fn tst_r0_0xB0000000()                 { _ = self.emit(0xE310020Bu); }
+    fn tst_r0_0x40000000()                 { _ = self.emit(0xE3100101u); }
+    fn bic_r0_0x40000000()                 { _ = self.emit(0xE3C00101u); }
+    fn add_sp_imm8(u32 imm8)               { _ = self.emit(0xE28DD000u | (imm8 & 0xFFu)); }
+
+    fn ldrd_imm(u32 rt_even, u32 rn, u32 imm8) {
+        u32 o = imm8 & 0xFFu;
+        _ = self.emit(0xE1C000D0u | (rn << 16) | (rt_even << 12) | ((o & 0xF0u) << 4) | (o & 0xFu));
+    }
+    fn strd_imm(u32 rt_even, u32 rn, u32 imm8) {
+        u32 o = imm8 & 0xFFu;
+        _ = self.emit(0xE1C000F0u | (rn << 16) | (rt_even << 12) | ((o & 0xF0u) << 4) | (o & 0xFu));
+    }
+    fn ldrd_reg(u32 rt_even, u32 rn, u32 rm) {
+        _ = self.emit(0xE18000D0u | (rn << 16) | (rt_even << 12) | rm);
+    }
+    fn strd_reg(u32 rt_even, u32 rn, u32 rm) {
+        _ = self.emit(0xE18000F0u | (rn << 16) | (rt_even << 12) | rm);
+    }
+
+    // Safe 64-bit load/store with arbitrary byte offset (clobbers r12 only when off > 255)
+    fn ldrd_off(u32 rt_even, u32 rn, u32 off) {
+        if off <= 255u {
+            self.ldrd_imm(rt_even, rn, off);
+        } else {
+            self.load_u32(12, off);
+            self.ldrd_reg(rt_even, rn, 12);
+        }
+    }
+    fn strd_off(u32 rt_even, u32 rn, u32 off) {
+        if off <= 255u {
+            self.strd_imm(rt_even, rn, off);
+        } else {
+            self.load_u32(12, off);
+            self.strd_reg(rt_even, rn, 12);
+        }
+    }
+
+    // Load/Store VM register R[reg_idx] into/from (rt_even, rt_even+1)
+    fn load_r(u32 rt_even, u32 reg_idx) { self.ldrd_off(rt_even, 4, reg_idx * 8u); }
+    fn store_r(u32 rt_even, u32 reg_idx) { self.strd_off(rt_even, 4, reg_idx * 8u); }
+
+    // ─── Integer ALU ──────────────────────────────────────────────────────────
+    fn add_r(u32 rd, u32 rn, u32 rm)            { _ = self.emit(0xE0800000u | (rn << 16) | (rd << 12) | rm); }
+    fn add_lsl2(u32 rd, u32 rn, u32 rm)         { _ = self.emit(0xE0800100u | (rn << 16) | (rd << 12) | rm); }
+    fn add_lsl3(u32 rd, u32 rn, u32 rm)         { _ = self.emit(0xE0800180u | (rn << 16) | (rd << 12) | rm); }
+    fn add_imm8(u32 rd, u32 rn, u32 imm8)       { _ = self.emit(0xE2800000u | (rn << 16) | (rd << 12) | (imm8 & 0xFFu)); }
+    fn sub_imm8(u32 rd, u32 rn, u32 imm8)       { _ = self.emit(0xE2400000u | (rn << 16) | (rd << 12) | (imm8 & 0xFFu)); }
+    fn adds_imm8(u32 rd, u32 rn, u32 imm8)      { _ = self.emit(0xE2900000u | (rn << 16) | (rd << 12) | (imm8 & 0xFFu)); }
+    fn subs_imm8(u32 rd, u32 rn, u32 imm8)      { _ = self.emit(0xE2500000u | (rn << 16) | (rd << 12) | (imm8 & 0xFFu)); }
+    fn sub_r(u32 rd, u32 rn, u32 rm)            { _ = self.emit(0xE0400000u | (rn << 16) | (rd << 12) | rm); }
+    fn adds_r(u32 rd, u32 rn, u32 rm)           { _ = self.emit(0xE0900000u | (rn << 16) | (rd << 12) | rm); }
+    fn subs_r(u32 rd, u32 rn, u32 rm)           { _ = self.emit(0xE0500000u | (rn << 16) | (rd << 12) | rm); }
+    fn mul_r(u32 rd, u32 rn, u32 rm)            { _ = self.emit(0xE0000090u | (rd << 16) | (rm << 8) | rn); }
+    fn sdiv_r(u32 rd, u32 rn, u32 rm)           { _ = self.emit(0xE710F010u | (rd << 16) | (rm << 8) | rn); }
+    fn mls_r(u32 rd, u32 rn, u32 rm, u32 ra)    { _ = self.emit(0xE0600090u | (rd << 16) | (ra << 12) | (rm << 8) | rn); }
+    fn smull(u32 rdlo, u32 rdhi, u32 rn, u32 rm){ _ = self.emit(0xE0C00090u | (rdhi << 16) | (rdlo << 12) | (rm << 8) | rn); }
+    fn cmp_asr31(u32 rn, u32 rm)                { _ = self.emit(0xE1500FC0u | (rn << 16) | rm); }
+    fn and_r(u32 rd, u32 rn, u32 rm)            { _ = self.emit(0xE0000000u | (rn << 16) | (rd << 12) | rm); }
+    fn and_imm8(u32 rd, u32 rn, u32 imm8)       { _ = self.emit(0xE2000000u | (rn << 16) | (rd << 12) | (imm8 & 0xFFu)); }
+    fn orr_r(u32 rd, u32 rn, u32 rm)            { _ = self.emit(0xE1800000u | (rn << 16) | (rd << 12) | rm); }
+    fn eor_r(u32 rd, u32 rn, u32 rm)            { _ = self.emit(0xE0200000u | (rn << 16) | (rd << 12) | rm); }
+    fn lsl_r(u32 rd, u32 rm, u32 rs)            { _ = self.emit(0xE1A00010u | (rd << 12) | (rs << 8) | rm); }
+    fn asr_r(u32 rd, u32 rm, u32 rs)            { _ = self.emit(0xE1A00050u | (rd << 12) | (rs << 8) | rm); }
+    fn cmp_r(u32 rn, u32 rm)                    { _ = self.emit(0xE1500000u | (rn << 16) | rm); }
+    fn cmp_imm8(u32 rn, u32 imm8)               { _ = self.emit(0xE3500000u | (rn << 16) | (imm8 & 0xFFu)); }
+    // Compare rn against (imm8 << 16) via rotated immediate (rot=8 -> ROR 16 == SHL 16)
+    fn cmp_imm_shl16(u32 rn, u32 imm8)          { _ = self.emit(0xE3500800u | (rn << 16) | (imm8 & 0xFFu)); }
+
+    fn add_const(u32 rd, u32 rn, u32 val) {
+        if val <= 255u {
+            self.add_imm8(rd, rn, val);
+        } else {
+            self.load_u32(12, val);
+            self.add_r(rd, rn, 12);
+        }
+    }
+
+    // ─── VFPv4 Floating-Point ─────────────────────────────────────────────────
+    fn vmov_d_rr(u32 dd, u32 rt, u32 rt2)   { _ = self.emit(0xEC400B10u | (rt2 << 16) | (rt << 12) | (dd & 0xFu)); }
+    fn vmov_rr_d(u32 rt, u32 rt2, u32 dm)   { _ = self.emit(0xEC500B10u | (rt2 << 16) | (rt << 12) | (dm & 0xFu)); }
+    fn vmov_s_r(u32 sn, u32 rt)             { _ = self.emit(0xEE000A10u | (((sn >> 1) & 0xFu) << 16) | (rt << 12) | ((sn & 1u) << 7)); }
+    fn vmov_r_s(u32 rt, u32 sn)             { _ = self.emit(0xEE100A10u | (((sn >> 1) & 0xFu) << 16) | (rt << 12) | ((sn & 1u) << 7)); }
+    fn vcvt_f64_s32(u32 dd, u32 sm)         { _ = self.emit(0xEEB80BC0u | ((dd & 0xFu) << 12) | ((sm & 1u) << 5) | ((sm >> 1) & 0xFu)); }
+    fn vcvt_s32_f64(u32 sd, u32 dm)         { _ = self.emit(0xEEBD0BC0u | ((sd & 1u) << 22) | (((sd >> 1) & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vcvt_f64_f32(u32 dd, u32 sm)         { _ = self.emit(0xEEB70AC0u | ((dd & 0xFu) << 12) | ((sm & 1u) << 5) | ((sm >> 1) & 0xFu)); }
+    fn vcvt_f32_f64(u32 sd, u32 dm)         { _ = self.emit(0xEEB70BC0u | ((sd & 1u) << 22) | (((sd >> 1) & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vadd_f64(u32 dd, u32 dn, u32 dm)     { _ = self.emit(0xEE300B00u | ((dn & 0xFu) << 16) | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vsub_f64(u32 dd, u32 dn, u32 dm)     { _ = self.emit(0xEE300B40u | ((dn & 0xFu) << 16) | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vmul_f64(u32 dd, u32 dn, u32 dm)     { _ = self.emit(0xEE200B00u | ((dn & 0xFu) << 16) | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vdiv_f64(u32 dd, u32 dn, u32 dm)     { _ = self.emit(0xEE800B00u | ((dn & 0xFu) << 16) | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vsqrt_f64(u32 dd, u32 dm)            { _ = self.emit(0xEEB10BC0u | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vabs_f64(u32 dd, u32 dm)             { _ = self.emit(0xEEB00BC0u | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vneg_f64(u32 dd, u32 dm)             { _ = self.emit(0xEEB10B40u | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vcmp_f64(u32 dd, u32 dm)             { _ = self.emit(0xEEB40B40u | ((dd & 0xFu) << 12) | (dm & 0xFu)); }
+    fn vcmp_f64_zero(u32 dd)                { _ = self.emit(0xEEB50B40u | ((dd & 0xFu) << 12)); }
+    fn vmrs_apsr()                          { _ = self.emit(0xEEF1FA10u); }
+    fn vldr_s0(u32 rn)                      { _ = self.emit(0xED900A00u | (rn << 16)); }
+    fn vstr_s0(u32 rn)                      { _ = self.emit(0xED800A00u | (rn << 16)); }
+
+    // ─── NaN-Boxed JsVal Helpers ──────────────────────────────────────────────
+    fn emit_bail(u32 rel_pc) {
+        self.load_u32(0, rel_pc + 1u);
+        self.bx_lr();
+    }
+
+    // Store f64 in d0 into R[dst_reg] with NaN canonicalization
+    // Clobbers r0, r1 (and r12 if dst_reg >= 32)
+    fn store_f64_canon(u32 dst_reg) {
+        self.vcmp_f64(0, 0);
+        self.vmrs_apsr();
+        u32 j_ok = self.emit_bcond(A32_VC, 0);
+        self.movw(0, 0);
+        self.movw(1, 0);
+        self.movt(1, 0x7FF8u); // VAL_CANON_NAN = 0x7FF80000_00000000
+        u32 j_st = self.emit_b(0);
+        self.patch_bcond(j_ok, A32_VC, self.len);
+        self.vmov_rr_d(0, 1, 0);
+        self.patch_b(j_st, self.len);
+        self.store_r(0, dst_reg);
+    }
+
+    // Unbox JsVal in (r_even, r_even+1) -> f64 in d_reg (uses s_tmp = 4 + d_reg*2 so no alias!)
+    // Returns patch index of single B.NE bailout instruction. Zero GPR clobbers!
+    fn unbox_num_to_d(u32 r_even, u32 d_reg) -> u32 {
+        u32 s_tmp = 4u + d_reg * 2u; // d0->s4 (d2), d1->s6 (d3)
+        self.cmp_r(r_even + 1u, 11);
+        u32 j_f64 = self.emit_bcond(A32_LO, 0);
+        u32 j_bail = self.emit_bcond(A32_NE, 0);
+        self.vmov_s_r(s_tmp, r_even);
+        self.vcvt_f64_s32(d_reg, s_tmp);
+        u32 j_done = self.emit_b(0);
+        self.patch_bcond(j_f64, A32_LO, self.len);
+        self.vmov_d_rr(d_reg, r_even, r_even + 1u);
+        self.patch_b(j_done, self.len);
+        return j_bail;
+    }
+
+    // Unbox JsVal in (r_even, r_even+1) -> i32 in r_even (handles i32 fast path + bounded f64)
+    // Clobbers r12, d2, d3, d4, s8. Preserves the other pair!
+    fn unbox_to_i32(u32 r_even, u32* b1, u32* b2, u32* b3) {
+        *b1 = 0xFFFFFFFFu; *b2 = 0xFFFFFFFFu; *b3 = 0xFFFFFFFFu;
+        self.cmp_r(r_even + 1u, 11);
+        u32 j_done1 = self.emit_bcond(A32_EQ, 0);
+        *b1 = self.emit_bcond(A32_HI, 0); // tagged non-number -> bail
+
+        // f64 path
+        self.vmov_d_rr(2, r_even, r_even + 1u);
+        self.vcmp_f64(2, 2);
+        self.vmrs_apsr();
+        *b2 = self.emit_bcond(A32_VS, 0); // NaN -> bail
+        // Check |d2| < 2147483647.0 (0x41DFFFFF_FFC00000)
+        self.vabs_f64(3, 2);
+        self.load_u32(r_even, 0xFFC00000u);
+        self.load_u32(r_even + 1u, 0x41DFFFFFu);
+        self.vmov_d_rr(4, r_even, r_even + 1u);
+        self.vcmp_f64(3, 4);
+        self.vmrs_apsr();
+        *b3 = self.emit_bcond(A32_GE, 0);
+        self.vcvt_s32_f64(8, 2); // s8 (aliases d4, already dead)
+        self.vmov_r_s(r_even, 8);
+        self.patch_bcond(j_done1, A32_EQ, self.len);
+    }
+}
+
+// ─── Per-Proto Compiled Code Entry ────────────────────────────────────────────
+
+pub struct JitArm32Proto {
+    void*?     mem = null;
+    usize      mem_size = 0;
+    u32*?      pc_offsets = null;
+    u32        code_len = 0;
+    u32        hot_hits = 0;
+    u32[8]     bad_osr_pcs;
+    u32        bad_osr_cnt = 0;
+    u32        last_bail_pc = 0xFFFFFFFFu;
+    u32        bail_streak = 0;
+    u8         state = 0;         // 0=cold, 1=compiled, 2=failed/skip
+    u8         is_callable = 0;
+    u8         entry_skip = 0;
+    u8         pad = 0;
+}
+
+pub struct JitArm32State {
+    JitArm32Proto*? protos = null;
+    usize*?         fn_entries = null;
+    u8*?            fn_arities = null;
+    u32             protos_len = 0;
+    bool            enabled = true;
+
+    // Runtime-computed exact struct field byte offsets (0 hardcoded layout assumptions!)
+    u32 sz_obj = 0;
+    u32 off_obj_shape = 0;
+    u32 off_obj_frozen = 0;
+    u32 off_obj_slots = 0;
+
+    u32 sz_arr = 0;
+    u32 off_arr_data = 0;
+    u32 off_arr_len = 0;
+
+    u32 sz_ta = 0;
+    u32 off_ta_data = 0;
+    u32 off_ta_len = 0;
+    u32 off_ta_kind = 0;
+
+    u32 sz_clo = 0;
+    u32 off_clo_proto = 0;
+    u32 off_clo_ucnt = 0;
+    u32 off_clo_inline = 0;
+
+    u32 sz_uv = 0;
+    u32 off_uv_open = 0;
+    u32 off_uv_closed = 0;
+
+    u32 off_env_consts = 0;
+    u32 off_env_objs = 0;
+    u32 off_env_typeds = 0;
+    u32 off_env_arrs = 0;
+    u32 off_env_closures = 0;
+    u32 off_env_upvals = 0;
+    u32 off_env_entries = 0;
+    u32 off_env_arities = 0;
+
+    fn init() {
+        self.protos = null;
+        self.fn_entries = null;
+        self.fn_arities = null;
+        self.protos_len = 0;
+        self.enabled = true;
+
+        var o = JsObject();
+        usize ob = (&o) as <usize>;
+        self.sz_obj         = sizeof<JsObject>() as <u32>;
+        self.off_obj_shape  = ((&o.shape_id) as <usize> - ob) as <u32>;
+        self.off_obj_frozen = ((&o.frozen) as <usize> - ob) as <u32>;
+        self.off_obj_slots  = ((&o.inline_slots[0]) as <usize> - ob) as <u32>;
+
+        var a = JsArray();
+        usize ab = (&a) as <usize>;
+        self.sz_arr       = sizeof<JsArray>() as <u32>;
+        self.off_arr_data = ((&a.data) as <usize> - ab) as <u32>;
+        self.off_arr_len  = ((&a.len) as <usize> - ab) as <u32>;
+
+        var t = JsTypedArray();
+        usize tb = (&t) as <usize>;
+        self.sz_ta       = sizeof<JsTypedArray>() as <u32>;
+        self.off_ta_data = ((&t.data) as <usize> - tb) as <u32>;
+        self.off_ta_len  = ((&t.len) as <usize> - tb) as <u32>;
+        self.off_ta_kind = ((&t.kind) as <usize> - tb) as <u32>;
+
+        var cl = JsClosure();
+        usize clb = (&cl) as <usize>;
+        self.sz_clo         = sizeof<JsClosure>() as <u32>;
+        self.off_clo_proto  = ((&cl.proto_idx) as <usize> - clb) as <u32>;
+        self.off_clo_ucnt   = ((&cl.upval_count) as <usize> - clb) as <u32>;
+        self.off_clo_inline = ((&cl.inline_upvals[0]) as <usize> - clb) as <u32>;
+
+        var uv = JsUpval();
+        usize uvb = (&uv) as <usize>;
+        self.sz_uv         = sizeof<JsUpval>() as <u32>;
+        self.off_uv_open   = ((&uv.is_open) as <usize> - uvb) as <u32>;
+        self.off_uv_closed = ((&uv.closed_val) as <usize> - uvb) as <u32>;
+
+        var ev = JitArm32Env();
+        usize evb = (&ev) as <usize>;
+        self.off_env_consts   = ((&ev.consts) as <usize> - evb) as <u32>;
+        self.off_env_objs     = ((&ev.objs) as <usize> - evb) as <u32>;
+        self.off_env_typeds   = ((&ev.typeds) as <usize> - evb) as <u32>;
+        self.off_env_arrs     = ((&ev.arrs) as <usize> - evb) as <u32>;
+        self.off_env_closures = ((&ev.closures) as <usize> - evb) as <u32>;
+        self.off_env_upvals   = ((&ev.upvals) as <usize> - evb) as <u32>;
+        self.off_env_entries  = ((&ev.fn_entries) as <usize> - evb) as <u32>;
+        self.off_env_arities  = ((&ev.fn_arities) as <usize> - evb) as <u32>;
+    }
+
+    fn destroy() {
+        if let ps = self.protos {
+            for (u32 i = 0; i < self.protos_len; i++) {
+                if let m = ps[i].mem { xjs_jit_free(m, ps[i].mem_size); }
+                if let po = ps[i].pc_offsets { free(po as <void*>); }
+            }
+            free(ps as <void*>);
+            self.protos = null;
+        }
+        if let fe = self.fn_entries { free(fe as <void*>); self.fn_entries = null; }
+        if let fa = self.fn_arities { free(fa as <void*>); self.fn_arities = null; }
+        self.protos_len = 0;
+    }
+
+    fn ensure_protos(u32 n) {
+        if n <= self.protos_len { return; }
+        void*? np = realloc(self.protos as <void*>, (n as <usize>) * sizeof<JitArm32Proto>());
+        if np == null { return; }
+        void*? ne = realloc(self.fn_entries as <void*>, (n as <usize>) * sizeof<usize>());
+        void*? na = realloc(self.fn_arities as <void*>, (n as <usize>) * sizeof<u8>());
+        if ne == null || na == null {
+            self.protos = np as <JitArm32Proto*>;
+            return;
+        }
+        self.protos = np as <JitArm32Proto*>;
+        self.fn_entries = ne as <usize*>;
+        self.fn_arities = na as <u8*>;
+        for (u32 i = self.protos_len; i < n; i++) {
+            self.protos[i] = JitArm32Proto();
+            self.fn_entries[i] = 0;
+            self.fn_arities[i] = 255;
+        }
+        self.protos_len = n;
+    }
+
+    fn check_callable(const FnProto* fp, const u32* code) -> bool {
+        if fp->flags != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
+        bool wrote = false;
+        u32 written_uv = 0xFFFFFFFFu;
+        for (u32 i = 0; i < fp->code_len; i++) {
+            u32 ins = code[fp->code_off + i];
+            u8 op = (ins & 0xFFu) as <u8>;
+            switch op {
+                case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_RET, OP_RET_UNDEF:
+                    _ = 0;
+                case OP_GET_UPVAL:
+                    u32 uidx = (ins >> 16) & 0xFFu;
+                    if wrote && uidx != written_uv { return false; }
+                case OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_NEG,
+                     OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR,
+                     OP_LT, OP_LE, OP_EQ, OP_NE,
+                     OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
+                     OP_GET_PROP, OP_GET_ELEM,
+                     OP_SQRT, OP_ROUND, OP_FLOOR, OP_ABS,
+                     OP_CALL_DIRECT, OP_CALL, OP_CALL_METHOD:
+                    if wrote { return false; }
+                case OP_SET_UPVAL:
+                    if wrote { return false; }
+                    wrote = true;
+                    written_uv = (ins >> 8) & 0xFFu;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    fn compile_proto(const SharedModule* m, u32 proto_idx, const IcEntry*? ic_base) -> bool {
+        self.ensure_protos(m->protos_len);
+        if proto_idx >= self.protos_len { return false; }
+        JitArm32Proto* jp = &self.protos[proto_idx];
+        if jp->state == 1 { return true; }
+        if jp->state == 2 { return false; }
+
+        const FnProto* fp = &m->protos[proto_idx];
+        if fp->code_len == 0 || fp->code_len > 2048 || (fp->flags & FN_FLAG_ASYNC) != 0 {
+            jp->state = 2;
+            return false;
+        }
+
+        usize est_bytes = ((fp->code_len as <usize>) * 640 + 4096) & (~(4095 as <usize>));
+        if est_bytes < 16384 { est_bytes = 16384; }
+        void*? exec_mem = xjs_jit_alloc(est_bytes);
+        if exec_mem == null {
+            jp->state = 2;
+            return false;
+        }
+
+        u32* pc_offs = malloc((fp->code_len as <usize>) * sizeof<u32>()) as <u32*>;
+        if pc_offs == null {
+            xjs_jit_free(exec_mem, est_bytes);
+            jp->state = 2;
+            return false;
+        }
+
+        u32 max_patches = fp->code_len * 2 + 64;
+        A32JumpPatch* patches = malloc((max_patches as <usize>) * sizeof<A32JumpPatch>()) as <A32JumpPatch*>;
+        u32 patch_cnt = 0;
+        if patches == null {
+            free(pc_offs as <void*>);
+            xjs_jit_free(exec_mem, est_bytes);
+            jp->state = 2;
+            return false;
+        }
+
+        const u32* bc = m->code as <const u32*>;
+        bool is_callable = self.check_callable(fp, bc);
+
+        xjs_jit_begin_write();
+        var a = A32Buf(code = exec_mem as <u32*>, len = 0, cap = (est_bytes / 4) as <u32>, oom = false);
+
+        // ─── Outer C-ABI Entry Wrapper (AAPCS-VFP) ────────────────────────────
+        // Args: r0=R, r1=out_ret, r2=env, r3=cur_upvals, [sp+0]=entry_offset, [sp+4]=stack_budget
+        // Push 10 regs {r4-r11, r12, lr} = 40 bytes (keeps SP 8-byte aligned!)
+        a.push_mask(0x5FF0u);
+        a.mov_r(4, 0);                            // r4 = R
+        a.mov_r(9, 1);                            // r9 = out_ret
+        a.mov_r(10, 2);                           // r10 = env
+        a.ldr_imm(5, 10, self.off_env_consts);    // r5 = consts
+        a.ldr_imm(6, 10, self.off_env_objs);      // r6 = objs
+        a.ldr_imm(7, 10, self.off_env_typeds);    // r7 = typeds
+        a.ldr_imm(8, 10, self.off_env_arrs);      // r8 = arrs
+        a.movw(11, 0);
+        a.movt(11, 0xFFF8u);                      // r11 = 0xFFF80000
+        a.ldr_imm(12, 13, 40);                    // r12 = entry_offset
+        a.ldr_imm(1, 13, 44);                     // r1 = stack_budget
+        a.mov_r(0, 3);                            // r0 = cur_upvals
+        a.push_mask(0x0003u);                     // push {r0, r1} -> [sp+0]=cur_upvals, [sp+4]=stack_budget
+
+        // Next 5 insns before pc0: add pc/#12, add r12, blx r12, add sp/#8, pop {r4-r11,r12,pc}
+        a.add_imm8(0, 15, 12);                    // r0 = &pc0 (PC = at+8, +12 = at+20 = at+5 insns)
+        a.add_r(12, 0, 12);                       // r12 = &pc0 + entry_offset
+        a.blx(12);
+        a.add_sp_imm8(8);                         // pop {cur_upvals, stack_budget}
+        a.pop_mask(0x9FF0u);                      // pop {r4-r11, r12, pc}
+
+        // ─── Bytecode Body Start (`pc0`) ──────────────────────────────────────
+        u32 pc0_ins = a.len;
+
+        for (u32 rel = 0; rel < fp->code_len && !a.oom; rel++) {
+            pc_offs[rel] = (a.len - pc0_ins) * 4u;
+            u32 ins = bc[fp->code_off + rel];
+            u8 op = (ins & 0xFFu) as <u8>;
+            u32 ra = ((ins >> 8) & 0xFFu);
+            u32 rb = ((ins >> 16) & 0xFFu);
+            u32 rc = ((ins >> 24) & 0xFFu);
+
+            switch op {
+                case OP_NOP:
+                    _ = 0;
+
+                case OP_MOV:
+                    a.load_r(0, rb);
+                    a.store_r(0, ra);
+
+                case OP_LOADK:
+                    u32 k = (ins >> 16) & 0xFFFFu;
+                    a.ldrd_off(0, 5, k * 8u);
+                    a.store_r(0, ra);
+
+                case OP_LOADI:
+                    i32 imm = (((ins >> 16) & 0xFFFFu) as <i32>) - SBX_BIAS;
+                    a.load_u32(0, imm as <u32>);
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+
+                case OP_LOAD_PRIM:
+                    a.movw(0, rb);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u); // VAL_TAG_PRIM_HI
+                    a.store_r(0, ra);
+
+                case OP_ADDI:
+                    i8 imm = ((ins >> 24) & 0xFFu) as <i8>;
+                    a.load_r(0, rb);
+                    a.cmp_r(1, 11);
+                    u32 j_not_i32 = a.emit_bcond(A32_NE, 0);
+                    if imm >= 0 {
+                        a.adds_imm8(0, 0, imm as <u32>);
+                    } else {
+                        a.subs_imm8(0, 0, (-(imm as <i32>)) as <u32>);
+                    }
+                    u32 j_ov = a.emit_bcond(A32_VS, 0);
+                    a.store_r(0, ra);
+                    u32 j_end = a.emit_b(0);
+
+                    a.patch_bcond(j_not_i32, A32_NE, a.len);
+                    a.patch_bcond(j_ov, A32_VS, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_end, a.len);
+
+                case OP_ADD, OP_SUB, OP_MUL:
+                    a.load_r(0, rb);
+                    a.load_r(2, rc);
+
+                    // Fast path 1: both f64 (`hi < 0xFFF80000`)
+                    a.cmp_r(1, 11);
+                    u32 j_a_not_f64 = a.emit_bcond(A32_HS, 0);
+                    a.cmp_r(3, 11);
+                    u32 j_b_not_f64 = a.emit_bcond(A32_HS, 0);
+                    a.vmov_d_rr(0, 0, 1);
+                    a.vmov_d_rr(1, 2, 3);
+                    if op == OP_ADD { a.vadd_f64(0, 0, 1); }
+                    else if op == OP_SUB { a.vsub_f64(0, 0, 1); }
+                    else { a.vmul_f64(0, 0, 1); }
+                    a.store_f64_canon(ra);
+                    u32 j_done1 = a.emit_b(0);
+
+                    // Fast path 2: both i32 (`hi == 0xFFF80000`)
+                    a.patch_bcond(j_a_not_f64, A32_HS, a.len);
+                    a.patch_bcond(j_b_not_f64, A32_HS, a.len);
+                    a.cmp_r(1, 11);
+                    u32 j_mixed1 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(3, 11);
+                    u32 j_mixed2 = a.emit_bcond(A32_NE, 0);
+                    u32 j_i32_ov = 0;
+                    u32 j_mul_ov = 0xFFFFFFFFu;
+                    if op == OP_ADD {
+                        a.adds_r(12, 0, 2);
+                        j_i32_ov = a.emit_bcond(A32_VS, 0);
+                        a.mov_r(0, 12);
+                    } else if op == OP_SUB {
+                        a.subs_r(12, 0, 2);
+                        j_i32_ov = a.emit_bcond(A32_VS, 0);
+                        a.mov_r(0, 12);
+                    } else {
+                        a.smull(12, 3, 0, 2);
+                        a.cmp_asr31(3, 12);
+                        j_mul_ov = a.emit_bcond(A32_NE, 0);
+                        a.mov_r(0, 12);
+                    }
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done2 = a.emit_b(0);
+
+                    // Restore r3 = r11 if OP_MUL overflowed
+                    if op == OP_MUL {
+                        a.patch_bcond(j_mul_ov, A32_NE, a.len);
+                        a.mov_r(3, 11);
+                    } else {
+                        a.patch_bcond(j_i32_ov, A32_VS, a.len);
+                    }
+
+                    // Path 3: mixed i32 + f64 (or i32 overflow -> f64)
+                    a.patch_bcond(j_mixed1, A32_NE, a.len);
+                    a.patch_bcond(j_mixed2, A32_NE, a.len);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    u32 jb2 = a.unbox_num_to_d(2, 1);
+                    if op == OP_ADD { a.vadd_f64(0, 0, 1); }
+                    else if op == OP_SUB { a.vsub_f64(0, 0, 1); }
+                    else { a.vmul_f64(0, 0, 1); }
+                    a.store_f64_canon(ra);
+                    u32 j_done3 = a.emit_b(0);
+
+                    // Bailout (e.g. string concatenation in OP_ADD)
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.patch_bcond(jb2, A32_NE, a.len);
+                    a.emit_bail(rel);
+
+                    a.patch_b(j_done1, a.len);
+                    a.patch_b(j_done2, a.len);
+                    a.patch_b(j_done3, a.len);
+
+                case OP_MOD:
+                    // Fast path: non-negative i32 % positive i32 via Cortex-A7 hardware SDIV + MLS
+                    a.load_r(0, rb);
+                    a.load_r(2, rc);
+                    a.cmp_r(1, 11);
+                    u32 j_b1 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(3, 11);
+                    u32 j_b2 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_imm8(0, 0);
+                    u32 j_b3 = a.emit_bcond(A32_LT, 0); // a < 0 -> bail (-0 / signed semantics)
+                    a.cmp_imm8(2, 0);
+                    u32 j_b4 = a.emit_bcond(A32_LE, 0); // b <= 0 -> bail (div-by-0 / neg)
+                    a.sdiv_r(12, 0, 2);
+                    a.mls_r(0, 12, 2, 0);
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done = a.emit_b(0);
+
+                    a.patch_bcond(j_b1, A32_NE, a.len);
+                    a.patch_bcond(j_b2, A32_NE, a.len);
+                    a.patch_bcond(j_b3, A32_LT, a.len);
+                    a.patch_bcond(j_b4, A32_LE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_DIV:
+                    a.load_r(0, rb);
+                    a.load_r(2, rc);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    u32 jb2 = a.unbox_num_to_d(2, 1);
+                    a.vdiv_f64(0, 0, 1);
+                    a.store_f64_canon(ra);
+                    u32 j_done = a.emit_b(0);
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.patch_bcond(jb2, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_SQRT:
+                    a.load_r(0, rb);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    a.vsqrt_f64(0, 0);
+                    a.store_f64_canon(ra);
+                    u32 j_done = a.emit_b(0);
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_ABS:
+                    a.load_r(0, rb);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    a.vabs_f64(0, 0);
+                    a.store_f64_canon(ra);
+                    u32 j_done = a.emit_b(0);
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_FLOOR, OP_ROUND:
+                    a.load_r(0, rb);
+                    a.cmp_r(1, 11);
+                    u32 j_not_i32 = a.emit_bcond(A32_NE, 0);
+                    a.store_r(0, ra);
+                    u32 j_done1 = a.emit_b(0);
+
+                    a.patch_bcond(j_not_i32, A32_NE, a.len);
+                    u32 j_bail1 = a.emit_bcond(A32_HI, 0); // non-number
+                    a.vmov_d_rr(0, 0, 1);
+                    a.vcmp_f64(0, 0);
+                    a.vmrs_apsr();
+                    u32 j_bail2 = a.emit_bcond(A32_VS, 0); // NaN -> bail
+                    if op == OP_ROUND {
+                        a.movw(2, 0);
+                        a.movw(3, 0);
+                        a.movt(3, 0x3FE0u); // 0.5
+                        a.vmov_d_rr(1, 2, 3);
+                        a.vadd_f64(0, 0, 1);
+                    }
+                    // Check |d0| < 2147483647.0 and d0 != 0.0 (preserves -0.0)
+                    a.vcmp_f64_zero(0);
+                    a.vmrs_apsr();
+                    u32 j_bail3 = a.emit_bcond(A32_EQ, 0);
+                    a.vabs_f64(2, 0);
+                    a.load_u32(2, 0xFFC00000u);
+                    a.load_u32(3, 0x41DFFFFFu);
+                    a.vmov_d_rr(1, 2, 3);
+                    a.vcmp_f64(2, 1);
+                    a.vmrs_apsr();
+                    u32 j_bail4 = a.emit_bcond(A32_GE, 0);
+
+                    // Exact floor(d0) via VFPv4 trunc-to-zero + adjustment when d0 < trunc(d0)
+                    a.vcvt_s32_f64(4, 0);   // s4 = (i32)trunc(d0)
+                    a.vmov_r_s(0, 4);       // r0 = trunc
+                    a.vcvt_f64_s32(1, 4);   // d1 = (f64)trunc
+                    a.vcmp_f64(0, 1);
+                    a.vmrs_apsr();
+                    u32 j_no_dec = a.emit_bcond(A32_GE, 0);
+                    a.sub_imm8(0, 0, 1);
+                    a.patch_bcond(j_no_dec, A32_GE, a.len);
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done2 = a.emit_b(0);
+
+                    a.patch_bcond(j_bail1, A32_HI, a.len);
+                    a.patch_bcond(j_bail2, A32_VS, a.len);
+                    a.patch_bcond(j_bail3, A32_EQ, a.len);
+                    a.patch_bcond(j_bail4, A32_GE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done1, a.len);
+                    a.patch_b(j_done2, a.len);
+
+                case OP_NEG:
+                    a.load_r(0, rb);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    a.vneg_f64(0, 0);
+                    a.store_f64_canon(ra);
+                    u32 j_done = a.emit_b(0);
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR:
+                    a.load_r(0, rb);
+                    a.load_r(2, rc);
+                    u32 b1 = 0; u32 b2 = 0; u32 b3 = 0;
+                    u32 c1 = 0; u32 c2 = 0; u32 c3 = 0;
+                    a.unbox_to_i32(0, &b1, &b2, &b3);
+                    a.unbox_to_i32(2, &c1, &c2, &c3);
+                    if      op == OP_BIT_AND { a.and_r(0, 0, 2); }
+                    else if op == OP_BIT_OR  { a.orr_r(0, 0, 2); }
+                    else if op == OP_BIT_XOR { a.eor_r(0, 0, 2); }
+                    else if op == OP_SHL     { a.and_imm8(2, 2, 31); a.lsl_r(0, 0, 2); }
+                    else                     { a.and_imm8(2, 2, 31); a.asr_r(0, 0, 2); }
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done = a.emit_b(0);
+
+                    a.patch_bcond(b1, A32_HI, a.len);
+                    a.patch_bcond(b2, A32_VS, a.len);
+                    a.patch_bcond(b3, A32_GE, a.len);
+                    a.patch_bcond(c1, A32_HI, a.len);
+                    a.patch_bcond(c2, A32_VS, a.len);
+                    a.patch_bcond(c3, A32_GE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_EQ, OP_NE:
+                    a.load_r(0, rb);
+                    a.load_r(2, rc);
+                    u32 cc_t = op == OP_EQ ? A32_EQ : A32_NE;
+
+                    // Fast path 1: both i32 (`r1 == r11 && r3 == r11`)
+                    a.cmp_r(1, 11);
+                    u32 j_ni1 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(3, 11);
+                    u32 j_ni2 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(0, 2);
+                    u32 j_it = a.emit_bcond(cc_t, 0);
+                    a.movw(0, 2); // JS_FALSE
+                    u32 j_id = a.emit_b(0);
+                    a.patch_bcond(j_it, cc_t, a.len);
+                    a.movw(0, 3); // JS_TRUE
+                    a.patch_b(j_id, a.len);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u);
+                    a.store_r(0, ra);
+                    u32 j_done1 = a.emit_b(0);
+
+                    // Fast path 2: both prim (bool/null/undef: `r1 - r11 == 0x10000 && r3 == r1`)
+                    a.patch_bcond(j_ni1, A32_NE, a.len);
+                    a.patch_bcond(j_ni2, A32_NE, a.len);
+                    a.sub_r(12, 1, 11);
+                    a.cmp_imm_shl16(12, 1);
+                    u32 j_np1 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(1, 3);
+                    u32 j_np2 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(0, 2);
+                    u32 j_pt = a.emit_bcond(cc_t, 0);
+                    a.movw(0, 2);
+                    u32 j_pd = a.emit_b(0);
+                    a.patch_bcond(j_pt, cc_t, a.len);
+                    a.movw(0, 3);
+                    a.patch_b(j_pd, a.len);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u);
+                    a.store_r(0, ra);
+                    u32 j_done2 = a.emit_b(0);
+
+                    // Fast path 3: numeric f64/i32 mix
+                    a.patch_bcond(j_np1, A32_NE, a.len);
+                    a.patch_bcond(j_np2, A32_NE, a.len);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    u32 jb2 = a.unbox_num_to_d(2, 1);
+                    a.vcmp_f64(0, 1);
+                    a.vmrs_apsr();
+                    u32 j_nan = a.emit_bcond(A32_VS, 0);
+                    u32 j_ft = a.emit_bcond(cc_t, 0);
+                    // false (for EQ) or true (for NE when NaN)
+                    a.movw(0, 2);
+                    u32 j_fd1 = a.emit_b(0);
+                    a.patch_bcond(j_nan, A32_VS, a.len);
+                    a.movw(0, op == OP_EQ ? 2u : 3u);
+                    u32 j_fd2 = a.emit_b(0);
+                    a.patch_bcond(j_ft, cc_t, a.len);
+                    a.movw(0, 3);
+                    a.patch_b(j_fd1, a.len);
+                    a.patch_b(j_fd2, a.len);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u);
+                    a.store_r(0, ra);
+                    u32 j_done3 = a.emit_b(0);
+
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.patch_bcond(jb2, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done1, a.len);
+                    a.patch_b(j_done2, a.len);
+                    a.patch_b(j_done3, a.len);
+
+                case OP_LT, OP_LE:
+                    a.load_r(0, rb);
+                    a.load_r(2, rc);
+                    u32 cc_true = op == OP_LT ? A32_LT : A32_LE;
+
+                    // Fast i32 compare
+                    a.cmp_r(1, 11);
+                    u32 j_ni1 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(3, 11);
+                    u32 j_ni2 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(0, 2);
+                    u32 j_it = a.emit_bcond(cc_true, 0);
+                    a.movw(0, 2); // JS_FALSE lo
+                    u32 j_id = a.emit_b(0);
+                    a.patch_bcond(j_it, cc_true, a.len);
+                    a.movw(0, 3); // JS_TRUE lo
+                    a.patch_b(j_id, a.len);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u);
+                    a.store_r(0, ra);
+                    u32 j_done1 = a.emit_b(0);
+
+                    // f64 compare
+                    a.patch_bcond(j_ni1, A32_NE, a.len);
+                    a.patch_bcond(j_ni2, A32_NE, a.len);
+                    u32 jb1 = a.unbox_num_to_d(0, 0);
+                    u32 jb2 = a.unbox_num_to_d(2, 1);
+                    a.vcmp_f64(0, 1);
+                    a.vmrs_apsr();
+                    u32 j_nan = a.emit_bcond(A32_VS, 0);
+                    u32 j_ft = a.emit_bcond(cc_true, 0);
+                    a.patch_bcond(j_nan, A32_VS, a.len);
+                    a.movw(0, 2); // JS_FALSE
+                    u32 j_fd = a.emit_b(0);
+                    a.patch_bcond(j_ft, cc_true, a.len);
+                    a.movw(0, 3); // JS_TRUE
+                    a.patch_b(j_fd, a.len);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u);
+                    a.store_r(0, ra);
+                    u32 j_done2 = a.emit_b(0);
+
+                    a.patch_bcond(jb1, A32_NE, a.len);
+                    a.patch_bcond(jb2, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done1, a.len);
+                    a.patch_b(j_done2, a.len);
+
+                case OP_JMP:
+                    i32 off = dec_sbx(ins);
+                    u32 target_bc = ((rel as <i32>) + 1 + off) as <u32>;
+                    u32 jidx = a.emit_b(0);
+                    if patch_cnt < max_patches {
+                        patches[patch_cnt] = A32JumpPatch(ins_idx = jidx, target_bc = target_bc, kind = 0, cond = 0);
+                        patch_cnt += 1;
+                    }
+
+                case OP_JMP_FALSE, OP_JMP_TRUE:
+                    i32 off = dec_sbx(ins);
+                    u32 target_bc = ((rel as <i32>) + 1 + off) as <u32>;
+                    a.load_r(0, ra);
+                    a.cmp_r(1, 11);
+                    u32 j_not_i32 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_imm8(0, 0);
+                    u32 j_i32_take = a.emit_bcond(op == OP_JMP_FALSE ? A32_EQ : A32_NE, 0);
+                    u32 j_done1 = a.emit_b(0);
+
+                    a.patch_bcond(j_not_i32, A32_NE, a.len);
+                    a.sub_r(12, 1, 11);
+                    a.cmp_imm_shl16(12, 1); // VAL_TAG_PRIM_HI - VAL_TAG_INT32_HI = 0x10000
+                    u32 j_bail = a.emit_bcond(A32_NE, 0);
+                    a.cmp_imm8(0, 3); // JS_TRUE lo == 3
+                    u32 j_prim_take = a.emit_bcond(op == OP_JMP_FALSE ? A32_NE : A32_EQ, 0);
+                    u32 j_done2 = a.emit_b(0);
+
+                    a.patch_bcond(j_bail, A32_NE, a.len);
+                    a.emit_bail(rel);
+
+                    a.patch_bcond(j_i32_take, op == OP_JMP_FALSE ? A32_EQ : A32_NE, a.len);
+                    a.patch_bcond(j_prim_take, op == OP_JMP_FALSE ? A32_NE : A32_EQ, a.len);
+                    u32 jidx = a.emit_b(0);
+                    if patch_cnt < max_patches {
+                        patches[patch_cnt] = A32JumpPatch(ins_idx = jidx, target_bc = target_bc, kind = 0, cond = 0);
+                        patch_cnt += 1;
+                    }
+                    a.patch_b(j_done1, a.len);
+                    a.patch_b(j_done2, a.len);
+
+                case OP_FOR_LT_INC:
+                    i32 off = dec_sbx(ins);
+                    u32 target_bc = ((rel as <i32>) + 1 + off) as <u32>;
+                    a.load_r(0, ra);
+                    a.load_r(2, ra + 1u);
+                    a.cmp_r(1, 11);
+                    u32 j_b1 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_r(3, 11);
+                    u32 j_b2 = a.emit_bcond(A32_NE, 0);
+                    a.adds_imm8(0, 0, 1);
+                    u32 j_ov = a.emit_bcond(A32_VS, 0);
+                    a.store_r(0, ra);
+                    a.cmp_r(0, 2);
+                    u32 j_loop = a.emit_bcond(A32_LT, 0);
+                    if patch_cnt < max_patches {
+                        patches[patch_cnt] = A32JumpPatch(ins_idx = j_loop, target_bc = target_bc, kind = 1, cond = A32_LT as <u8>);
+                        patch_cnt += 1;
+                    }
+                    u32 j_done = a.emit_b(0);
+
+                    a.patch_bcond(j_b1, A32_NE, a.len);
+                    a.patch_bcond(j_b2, A32_NE, a.len);
+                    a.patch_bcond(j_ov, A32_VS, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_GET_PROP:
+                    // Compile-time Monomorphic IC Specialization
+                    if ic_base != null && rc < (fp->ic_count as <u32>) {
+                        const IcEntry* ic = &ic_base[rc];
+                        if ic->shape_id != 0xFFFFFFFFu && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
+                            a.load_r(0, rb);
+                            a.sub_r(12, 1, 11);
+                            a.cmp_imm_shl16(12, 2); // VAL_TAG_OBJ_HI - VAL_TAG_INT32_HI = 0x20000
+                            u32 jb1 = a.emit_bcond(A32_NE, 0);
+                            a.load_u32(2, self.sz_obj);
+                            a.mul_r(2, 0, 2);
+                            a.add_r(2, 6, 2); // r2 = &objs[oid]
+
+                            a.ldr_imm(3, 2, self.off_obj_shape);
+                            if ic->shape_id <= 255u {
+                                a.cmp_imm8(3, ic->shape_id);
+                            } else {
+                                a.load_u32(12, ic->shape_id);
+                                a.cmp_r(3, 12);
+                            }
+                            u32 jb2 = a.emit_bcond(A32_NE, 0);
+
+                            u32 slot_off = self.off_obj_slots + ((ic->slot_idx as <u32>) * 8u);
+                            a.ldrd_off(0, 2, slot_off);
+                            a.store_r(0, ra);
+                            u32 j_done = a.emit_b(0);
+
+                            a.patch_bcond(jb1, A32_NE, a.len);
+                            a.patch_bcond(jb2, A32_NE, a.len);
+                            a.emit_bail(rel);
+                            a.patch_b(j_done, a.len);
+                        } else {
+                            a.emit_bail(rel);
+                        }
+                    } else {
+                        a.emit_bail(rel);
+                    }
+
+                case OP_SET_PROP:
+                    if ic_base != null && rc < (fp->ic_count as <u32>) {
+                        const IcEntry* ic = &ic_base[rc];
+                        if ic->shape_id != 0xFFFFFFFFu && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
+                            a.load_r(0, ra);
+                            a.sub_r(12, 1, 11);
+                            a.cmp_imm_shl16(12, 2); // VAL_TAG_OBJ
+                            u32 jb1 = a.emit_bcond(A32_NE, 0);
+                            a.load_u32(2, self.sz_obj);
+                            a.mul_r(2, 0, 2);
+                            a.add_r(2, 6, 2); // r2 = &objs[oid]
+
+                            a.ldrb_imm(3, 2, self.off_obj_frozen);
+                            a.cmp_imm8(3, 0);
+                            u32 jb_frz = a.emit_bcond(A32_NE, 0);
+
+                            a.ldr_imm(3, 2, self.off_obj_shape);
+                            if ic->shape_id <= 255u {
+                                a.cmp_imm8(3, ic->shape_id);
+                            } else {
+                                a.load_u32(12, ic->shape_id);
+                                a.cmp_r(3, 12);
+                            }
+                            u32 jb2 = a.emit_bcond(A32_NE, 0);
+
+                            a.load_r(0, rb);
+                            u32 slot_off = self.off_obj_slots + ((ic->slot_idx as <u32>) * 8u);
+                            a.strd_off(0, 2, slot_off);
+                            u32 j_done = a.emit_b(0);
+
+                            a.patch_bcond(jb1, A32_NE, a.len);
+                            a.patch_bcond(jb_frz, A32_NE, a.len);
+                            a.patch_bcond(jb2, A32_NE, a.len);
+                            a.emit_bail(rel);
+                            a.patch_b(j_done, a.len);
+                        } else {
+                            a.emit_bail(rel);
+                        }
+                    } else {
+                        a.emit_bail(rel);
+                    }
+
+                case OP_GET_ELEM:
+                    a.load_r(0, rb); // container: r0=id, r1=tag_hi
+                    a.load_r(2, rc); // idx: r2=idx, r3=tag_hi
+                    a.cmp_r(3, 11);
+                    u32 jb_idx = a.emit_bcond(A32_NE, 0);
+
+                    a.sub_r(12, 1, 11);
+                    a.cmp_imm_shl16(12, 3); // VAL_TAG_ARR (0x30000)
+                    u32 j_not_arr = a.emit_bcond(A32_NE, 0);
+
+                    // Path A: JsArray
+                    a.load_u32(1, self.sz_arr);
+                    a.mul_r(1, 0, 1);
+                    a.add_r(1, 8, 1); // r1 = &arrs[aid]
+                    a.ldr_imm(3, 1, self.off_arr_len);
+                    a.cmp_r(2, 3);
+                    u32 jb_arr_oob = a.emit_bcond(A32_HS, 0);
+                    a.ldr_imm(1, 1, self.off_arr_data);
+                    a.add_lsl3(12, 1, 2);
+                    a.ldrd_imm(0, 12, 0);
+                    a.store_r(0, ra);
+                    u32 j_done_arr = a.emit_b(0);
+
+                    // Path B: JsTypedArray
+                    a.patch_bcond(j_not_arr, A32_NE, a.len);
+                    a.cmp_imm_shl16(12, 6); // VAL_TAG_TYPED (0x60000)
+                    u32 jb_tag = a.emit_bcond(A32_NE, 0);
+                    a.load_u32(1, self.sz_ta);
+                    a.mul_r(1, 0, 1);
+                    a.add_r(1, 7, 1); // r1 = &typeds[tid]
+                    a.ldr_imm(3, 1, self.off_ta_len);
+                    a.cmp_r(2, 3);
+                    u32 jb_ta_oob = a.emit_bcond(A32_HS, 0);
+                    a.ldrb_imm(3, 1, self.off_ta_kind);
+                    a.ldr_imm(1, 1, self.off_ta_data);
+
+                    // kind == 0 (Uint8Array)
+                    a.cmp_imm8(3, TYPED_UINT8 as <u32>);
+                    u32 j_not_u8 = a.emit_bcond(A32_NE, 0);
+                    a.ldrb_reg(0, 1, 2);
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done_u8 = a.emit_b(0);
+
+                    // kind == 2 (Float32Array)
+                    a.patch_bcond(j_not_u8, A32_NE, a.len);
+                    a.cmp_imm8(3, TYPED_FLOAT32 as <u32>);
+                    u32 j_not_f32 = a.emit_bcond(A32_NE, 0);
+                    a.add_lsl2(12, 1, 2);
+                    a.vldr_s0(12);
+                    a.vcvt_f64_f32(0, 0);
+                    a.store_f64_canon(ra);
+                    u32 j_done_f32 = a.emit_b(0);
+
+                    // kind == 1 (Int32Array)
+                    a.patch_bcond(j_not_f32, A32_NE, a.len);
+                    a.cmp_imm8(3, TYPED_INT32 as <u32>);
+                    u32 j_not_i32 = a.emit_bcond(A32_NE, 0);
+                    a.ldr_lsl2(0, 1, 2);
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done_i32 = a.emit_b(0);
+
+                    // kind == 3 (Float64Array)
+                    a.patch_bcond(j_not_i32, A32_NE, a.len);
+                    a.cmp_imm8(3, TYPED_FLOAT64 as <u32>);
+                    u32 j_not_f64 = a.emit_bcond(A32_NE, 0);
+                    a.add_lsl3(12, 1, 2);
+                    a.ldrd_imm(0, 12, 0);
+                    a.vmov_d_rr(0, 0, 1);
+                    a.store_f64_canon(ra);
+                    u32 j_done_f64 = a.emit_b(0);
+
+                    // kind == 4 (Uint32Array: fast path for < 0x80000000, bail to VM if high bit set)
+                    a.patch_bcond(j_not_f64, A32_NE, a.len);
+                    a.ldr_lsl2(0, 1, 2);
+                    a.cmp_imm8(0, 0);
+                    u32 jb_u32_hi = a.emit_bcond(A32_LT, 0);
+                    a.mov_r(1, 11);
+                    a.store_r(0, ra);
+                    u32 j_done_u32 = a.emit_b(0);
+
+                    a.patch_bcond(jb_idx, A32_NE, a.len);
+                    a.patch_bcond(jb_arr_oob, A32_HS, a.len);
+                    a.patch_bcond(jb_tag, A32_NE, a.len);
+                    a.patch_bcond(jb_ta_oob, A32_HS, a.len);
+                    a.patch_bcond(jb_u32_hi, A32_LT, a.len);
+                    a.emit_bail(rel);
+
+                    a.patch_b(j_done_arr, a.len);
+                    a.patch_b(j_done_u8, a.len);
+                    a.patch_b(j_done_f32, a.len);
+                    a.patch_b(j_done_i32, a.len);
+                    a.patch_b(j_done_f64, a.len);
+                    a.patch_b(j_done_u32, a.len);
+
+                case OP_SET_ELEM:
+                    a.load_r(0, ra); // container
+                    a.load_r(2, rb); // idx
+                    a.cmp_r(3, 11);
+                    u32 jb_idx = a.emit_bcond(A32_NE, 0);
+
+                    a.sub_r(12, 1, 11);
+                    a.cmp_imm_shl16(12, 3); // VAL_TAG_ARR
+                    u32 j_not_arr = a.emit_bcond(A32_NE, 0);
+
+                    // Path A: JsArray
+                    a.load_u32(1, self.sz_arr);
+                    a.mul_r(1, 0, 1);
+                    a.add_r(1, 8, 1);
+                    a.ldr_imm(3, 1, self.off_arr_len);
+                    a.cmp_r(2, 3);
+                    u32 jb_arr_oob = a.emit_bcond(A32_HS, 0);
+                    a.ldr_imm(1, 1, self.off_arr_data);
+                    a.add_lsl3(2, 1, 2); // r2 = &data[idx] (safe from load_r's r12!)
+                    a.load_r(0, rc);
+                    a.strd_imm(0, 2, 0);
+                    u32 j_done_arr = a.emit_b(0);
+
+                    // Path B: JsTypedArray
+                    a.patch_bcond(j_not_arr, A32_NE, a.len);
+                    a.cmp_imm_shl16(12, 6); // VAL_TAG_TYPED
+                    u32 jb_tag = a.emit_bcond(A32_NE, 0);
+                    a.load_u32(1, self.sz_ta);
+                    a.mul_r(1, 0, 1);
+                    a.add_r(1, 7, 1);
+                    a.ldr_imm(3, 1, self.off_ta_len);
+                    a.cmp_r(2, 3);
+                    u32 jb_ta_oob = a.emit_bcond(A32_HS, 0);
+                    a.ldrb_imm(3, 1, self.off_ta_kind);
+                    a.ldr_imm(1, 1, self.off_ta_data);
+
+                    // kind == 0 (Uint8Array)
+                    a.cmp_imm8(3, TYPED_UINT8 as <u32>);
+                    u32 j_not_u8 = a.emit_bcond(A32_NE, 0);
+                    a.add_r(2, 1, 2);
+                    a.load_r(0, rc);
+                    a.cmp_r(1, 11);
+                    u32 jb_u8_v = a.emit_bcond(A32_NE, 0);
+                    a.strb_imm(0, 2, 0);
+                    u32 j_done_u8 = a.emit_b(0);
+
+                    // kind == 2 (Float32Array)
+                    a.patch_bcond(j_not_u8, A32_NE, a.len);
+                    a.cmp_imm8(3, TYPED_FLOAT32 as <u32>);
+                    u32 j_not_f32 = a.emit_bcond(A32_NE, 0);
+                    a.add_lsl2(2, 1, 2);
+                    a.load_r(0, rc);
+                    u32 jb_f32_v = a.unbox_num_to_d(0, 0);
+                    a.vcvt_f32_f64(0, 0);
+                    a.vstr_s0(2);
+                    u32 j_done_f32 = a.emit_b(0);
+
+                    // kind == 1 (Int32Array)
+                    a.patch_bcond(j_not_f32, A32_NE, a.len);
+                    a.cmp_imm8(3, TYPED_INT32 as <u32>);
+                    u32 j_not_i32 = a.emit_bcond(A32_NE, 0);
+                    a.add_lsl2(2, 1, 2);
+                    a.load_r(0, rc);
+                    a.cmp_r(1, 11);
+                    u32 jb_i32_v = a.emit_bcond(A32_NE, 0);
+                    a.str_imm(0, 2, 0);
+                    u32 j_done_i32 = a.emit_b(0);
+
+                    // kind == 3 (Float64Array)
+                    a.patch_bcond(j_not_i32, A32_NE, a.len);
+                    a.cmp_imm8(3, TYPED_FLOAT64 as <u32>);
+                    u32 j_not_f64 = a.emit_bcond(A32_NE, 0);
+                    a.add_lsl3(2, 1, 2);
+                    a.load_r(0, rc);
+                    u32 jb_f64_v = a.unbox_num_to_d(0, 0);
+                    a.vmov_rr_d(0, 1, 0);
+                    a.strd_imm(0, 2, 0);
+                    u32 j_done_f64 = a.emit_b(0);
+
+                    // kind == 4 (Uint32Array: i32 fast path -> 32-bit store)
+                    a.patch_bcond(j_not_f64, A32_NE, a.len);
+                    a.add_lsl2(2, 1, 2);
+                    a.load_r(0, rc);
+                    a.cmp_r(1, 11);
+                    u32 jb_u32_v = a.emit_bcond(A32_NE, 0);
+                    a.str_imm(0, 2, 0);
+                    u32 j_done_u32 = a.emit_b(0);
+
+                    a.patch_bcond(jb_idx, A32_NE, a.len);
+                    a.patch_bcond(jb_arr_oob, A32_HS, a.len);
+                    a.patch_bcond(jb_tag, A32_NE, a.len);
+                    a.patch_bcond(jb_ta_oob, A32_HS, a.len);
+                    a.patch_bcond(jb_u8_v, A32_NE, a.len);
+                    a.patch_bcond(jb_f32_v, A32_NE, a.len);
+                    a.patch_bcond(jb_i32_v, A32_NE, a.len);
+                    a.patch_bcond(jb_f64_v, A32_NE, a.len);
+                    a.patch_bcond(jb_u32_v, A32_NE, a.len);
+                    a.emit_bail(rel);
+
+                    a.patch_b(j_done_arr, a.len);
+                    a.patch_b(j_done_u8, a.len);
+                    a.patch_b(j_done_f32, a.len);
+                    a.patch_b(j_done_i32, a.len);
+                    a.patch_b(j_done_f64, a.len);
+                    a.patch_b(j_done_u32, a.len);
+
+                case OP_GET_UPVAL:
+                    // Closed-upvalue inline fast path ([sp, #0] = cur_upvals*)
+                    a.ldr_imm(2, 13, 0);
+                    a.cmp_imm8(2, 0);
+                    u32 jb_null = a.emit_bcond(A32_EQ, 0);
+                    a.ldr_imm(0, 2, rb * 4u);               // r0 = uid
+                    a.ldr_imm(2, 10, self.off_env_upvals);  // r2 = upvals*
+                    a.load_u32(3, self.sz_uv);
+                    a.mul_r(3, 0, 3);
+                    a.add_r(2, 2, 3);                       // r2 = &upvals[uid]
+                    a.ldrb_imm(3, 2, self.off_uv_open);
+                    a.cmp_imm8(3, 0);
+                    u32 jb_open = a.emit_bcond(A32_NE, 0);
+                    a.ldrd_off(0, 2, self.off_uv_closed);
+                    a.store_r(0, ra);
+                    u32 j_done = a.emit_b(0);
+
+                    a.patch_bcond(jb_null, A32_EQ, a.len);
+                    a.patch_bcond(jb_open, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_SET_UPVAL:
+                    a.ldr_imm(2, 13, 0);
+                    a.cmp_imm8(2, 0);
+                    u32 jb_null = a.emit_bcond(A32_EQ, 0);
+                    a.ldr_imm(0, 2, ra * 4u);               // r0 = uid
+                    a.ldr_imm(2, 10, self.off_env_upvals);
+                    a.load_u32(3, self.sz_uv);
+                    a.mul_r(3, 0, 3);
+                    a.add_r(2, 2, 3);                       // r2 = &upvals[uid]
+                    a.ldrb_imm(3, 2, self.off_uv_open);
+                    a.cmp_imm8(3, 0);
+                    u32 jb_open = a.emit_bcond(A32_NE, 0);
+                    a.load_r(0, rb);
+                    a.strd_off(0, 2, self.off_uv_closed);
+                    u32 j_done = a.emit_b(0);
+
+                    a.patch_bcond(jb_null, A32_EQ, a.len);
+                    a.patch_bcond(jb_open, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_CALL_DIRECT:
+                    if is_callable && (rb == proto_idx) && (rc == (fp->arity as <u32>)) {
+                        // Native ARM32 self-recursive call (`fib(n-1)`)
+                        a.ldr_imm(1, 13, 4);                // r1 = stack_budget
+                        a.cmp_imm8(1, 0);
+                        u32 j_budget = a.emit_bcond(A32_EQ, 0);
+                        a.sub_imm8(1, 1, 1);
+                        a.movw(0, 0);                       // r0 = child_upvals = NULL
+                        a.push_mask(0x5210u);               // push {r4, r9, r12, lr}
+                        a.push_mask(0x0003u);               // push {r0, r1}
+                        a.add_const(9, 4, ra * 8u);
+                        a.add_const(4, 4, (ra + 1u) * 8u);
+                        i32 bl_off = (pc0_ins as <i32>) - ((a.len as <i32>) + 2);
+                        _ = a.emit_bl(bl_off);
+                        a.add_sp_imm8(8);
+                        a.pop_mask(0x5210u);
+                        a.cmp_imm8(0, 0);
+                        u32 j_cbail = a.emit_bcond(A32_NE, 0);
+                        u32 j_done = a.emit_b(0);
+
+                        a.patch_bcond(j_budget, A32_EQ, a.len);
+                        a.patch_bcond(j_cbail, A32_NE, a.len);
+                        a.emit_bail(rel);
+                        a.patch_b(j_done, a.len);
+                    } else {
+                        // Cross-proto native BLX via env->fn_arities[rb] & env->fn_entries[rb]
+                        a.ldr_imm(1, 13, 4);                // r1 = stack_budget
+                        a.cmp_imm8(1, 0);
+                        u32 j_budget = a.emit_bcond(A32_EQ, 0);
+                        a.ldr_imm(2, 10, self.off_env_arities);
+                        a.ldrb_imm(3, 2, rb);
+                        a.cmp_imm8(3, rc);
+                        u32 j_arity = a.emit_bcond(A32_NE, 0);
+                        a.ldr_imm(2, 10, self.off_env_entries);
+                        a.ldr_imm(3, 2, rb * 4u);           // r3 = entry_ptr
+                        a.sub_imm8(1, 1, 1);                // r1 = child_budget
+                        a.movw(0, 0);                       // r0 = child_upvals = NULL
+                        a.push_mask(0x5210u);
+                        a.push_mask(0x0003u);
+                        a.add_const(9, 4, ra * 8u);
+                        a.add_const(4, 4, (ra + 1u) * 8u);
+                        a.blx(3);
+                        a.add_sp_imm8(8);
+                        a.pop_mask(0x5210u);
+                        a.cmp_imm8(0, 0);
+                        u32 j_cbail = a.emit_bcond(A32_NE, 0);
+                        u32 j_done = a.emit_b(0);
+
+                        a.patch_bcond(j_budget, A32_EQ, a.len);
+                        a.patch_bcond(j_arity, A32_NE, a.len);
+                        a.patch_bcond(j_cbail, A32_NE, a.len);
+                        a.emit_bail(rel);
+                        a.patch_b(j_done, a.len);
+                    }
+
+                case OP_CALL, OP_CALL_METHOD:
+                    u32 argc_v = (op == OP_CALL) ? rb : rc;
+                    a.ldr_imm(12, 13, 4);                   // stack_budget
+                    a.cmp_imm8(12, 0);
+                    u32 j_budget = a.emit_bcond(A32_EQ, 0);
+                    a.load_r(0, ra);                        // r0=raw, r1=tag_hi
+                    a.sub_r(12, 1, 11);
+                    a.cmp_imm_shl16(12, 5);                 // VAL_TAG_FUNC (0xFFFD - 0xFFF8 = 5)
+                    u32 j_nfunc = a.emit_bcond(A32_NE, 0);
+                    a.tst_r0_0xB0000000();                  // NATIVE | CLASS | RESOLVER
+                    u32 j_special = a.emit_bcond(A32_NE, 0);
+
+                    a.tst_r0_0x40000000();                  // FUNC_CLOSURE_BIT
+                    u32 j_plain = a.emit_bcond(A32_EQ, 0);
+                    // Closure path: r0=child_proto, r2=child_upvals
+                    a.bic_r0_0x40000000();                  // r0 = cid
+                    a.ldr_imm(1, 10, self.off_env_closures);
+                    a.load_u32(2, self.sz_clo);
+                    a.mul_r(2, 0, 2);
+                    a.add_r(1, 1, 2);                       // r1 = &closures[cid]
+                    a.ldrh_imm(2, 1, self.off_clo_ucnt);
+                    a.cmp_imm8(2, CLO_INLINE_UPVALS);
+                    u32 j_biguv = a.emit_bcond(A32_GT, 0);
+                    a.ldr_imm(0, 1, self.off_clo_proto);    // r0 = child_proto
+                    a.add_const(2, 1, self.off_clo_inline); // r2 = &closures[cid].inline_upvals[0]
+                    u32 j_have_target = a.emit_b(0);
+
+                    // Plain 0-upval function path
+                    a.patch_bcond(j_plain, A32_EQ, a.len);
+                    a.movw(2, 0);                           // r2 = NULL
+
+                    a.patch_b(j_have_target, a.len);
+                    a.ldr_imm(1, 10, self.off_env_arities);
+                    a.ldrb_reg(3, 1, 0);
+                    a.cmp_imm8(3, argc_v);
+                    u32 j_arity = a.emit_bcond(A32_NE, 0);
+                    a.ldr_imm(1, 10, self.off_env_entries);
+                    a.ldr_lsl2(3, 1, 0);                    // r3 = entry_ptr
+                    a.ldr_imm(1, 13, 4);
+                    a.sub_imm8(1, 1, 1);                    // r1 = child_budget
+                    a.mov_r(0, 2);                          // r0 = child_upvals
+                    a.push_mask(0x5210u);
+                    a.push_mask(0x0003u);
+                    a.add_const(9, 4, ra * 8u);
+                    a.add_const(4, 4, (ra + 1u) * 8u);
+                    a.blx(3);
+                    a.add_sp_imm8(8);
+                    a.pop_mask(0x5210u);
+                    a.cmp_imm8(0, 0);
+                    u32 j_cbail = a.emit_bcond(A32_NE, 0);
+                    u32 j_done = a.emit_b(0);
+
+                    a.patch_bcond(j_budget, A32_EQ, a.len);
+                    a.patch_bcond(j_nfunc, A32_NE, a.len);
+                    a.patch_bcond(j_special, A32_NE, a.len);
+                    a.patch_bcond(j_biguv, A32_GT, a.len);
+                    a.patch_bcond(j_arity, A32_NE, a.len);
+                    a.patch_bcond(j_cbail, A32_NE, a.len);
+                    a.emit_bail(rel);
+                    a.patch_b(j_done, a.len);
+
+                case OP_RET:
+                    a.load_r(0, ra);
+                    a.strd_imm(0, 9, 0);
+                    a.movw(0, 0);
+                    a.bx_lr();
+
+                case OP_RET_UNDEF:
+                    a.movw(0, 0);
+                    a.movw(1, 0);
+                    a.movt(1, 0xFFF9u); // JS_UNDEFINED
+                    a.strd_imm(0, 9, 0);
+                    a.movw(0, 0);
+                    a.bx_lr();
+
+                default:
+                    a.emit_bail(rel);
+            }
+        }
+
+        // Resolve all bytecode jump patches
+        for (u32 pi = 0; pi < patch_cnt && !a.oom; pi++) {
+            A32JumpPatch* p = &patches[pi];
+            if p->target_bc < fp->code_len {
+                u32 target_ins = pc0_ins + (pc_offs[p->target_bc] / 4u);
+                if p->kind == 0 {
+                    a.patch_b(p->ins_idx, target_ins);
+                } else {
+                    a.patch_bcond(p->ins_idx, p->cond as <u32>, target_ins);
+                }
+            } else {
+                a.oom = true;
+            }
+        }
+
+        xjs_jit_end_write(exec_mem, (a.len as <usize>) * 4);
+        free(patches as <void*>);
+
+        if a.oom {
+            free(pc_offs as <void*>);
+            xjs_jit_free(exec_mem, est_bytes);
+            jp->state = 2;
+            return false;
+        }
+
+        jp->mem = exec_mem;
+        jp->mem_size = est_bytes;
+        jp->pc_offsets = pc_offs;
+        jp->code_len = fp->code_len;
+        jp->is_callable = is_callable ? 1 : 0;
+        jp->state = 1;
+        if is_callable && self.fn_entries != null && self.fn_arities != null {
+            self.fn_entries[proto_idx] = (exec_mem as <usize>) + ((pc0_ins as <usize>) * 4);
+            self.fn_arities[proto_idx] = fp->arity;
+        }
+        return true;
+    }
+
+    fn find_osr_loop_end(const u32* code, u32 code_off, u32 code_len, u32 start_rel) -> u32 {
+        u32 loop_end = start_rel;
+        for (u32 i = start_rel; i < code_len; i++) {
+            u32 ins = code[code_off + i];
+            u8 op = (ins & 0xFFu) as <u8>;
+            if op == OP_FOR_LT_INC || op == OP_JMP {
+                i32 off = dec_sbx(ins);
+                if off < 0 {
+                    u32 tgt = ((i as <i32>) + 1 + off) as <u32>;
+                    if tgt == start_rel && i > loop_end { loop_end = i; }
+                }
+            }
+        }
+        if loop_end <= start_rel { return 0; }
+        for (u32 i = start_rel; i <= loop_end; i++) {
+            u32 ins = code[code_off + i];
+            u8 op = (ins & 0xFFu) as <u8>;
+            switch op {
+                case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_NEG,
+                     OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR,
+                     OP_LT, OP_LE, OP_EQ, OP_NE, OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
+                     OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM,
+                     OP_GET_UPVAL, OP_SET_UPVAL,
+                     OP_CALL_DIRECT, OP_CALL, OP_CALL_METHOD,
+                     OP_SQRT, OP_ROUND, OP_FLOOR, OP_ABS,
+                     OP_RET, OP_RET_UNDEF:
+                    _ = 0;
+                default:
+                    return 0;
+            }
+        }
+        return loop_end;
+    }
+
+    fn is_bad_osr(JitArm32Proto* jp, u32 rel_pc) -> bool {
+        for (u32 i = 0; i < jp->bad_osr_cnt; i++) {
+            if jp->bad_osr_pcs[i] == rel_pc { return true; }
+        }
+        return false;
+    }
+
+    fn mark_bad_osr(JitArm32Proto* jp, u32 rel_pc) {
+        if jp->bad_osr_cnt < 8 && !self.is_bad_osr(jp, rel_pc) {
+            jp->bad_osr_pcs[jp->bad_osr_cnt] = rel_pc;
+            jp->bad_osr_cnt += 1;
+        }
+    }
+
+    pub fn try_exec(
+        const SharedModule* m,
+        u32 proto_idx,
+        u32 rel_pc,
+        JsVal* R,
+        JsObject*? objs,
+        IcEntry*? ic_base,
+        JsArray*? arrs,
+        JsTypedArray*? typeds,
+        JsClosure*? closures,
+        JsUpval*? upvals,
+        u32 cur_closure_id,
+        JsVal* out_ret,
+        u32 stack_budget
+    ) -> i32 {
+        if !self.enabled { return -1; }
+        self.ensure_protos(m->protos_len);
+        if proto_idx >= self.protos_len { return -1; }
+        JitArm32Proto* jp = &self.protos[proto_idx];
+        if jp->state == 2 { return -1; }
+        if rel_pc == 0 && jp->entry_skip != 0 { return -1; }
+        u32 loop_end = 0;
+        u32 loop_iv_reg = 0xFFFFFFFFu;
+        if rel_pc > 0 {
+            if self.is_bad_osr(jp, rel_pc) { return -1; }
+            const FnProto* fp = &m->protos[proto_idx];
+            loop_end = self.find_osr_loop_end(m->code as <const u32*>, fp->code_off, fp->code_len, rel_pc);
+            if loop_end == 0 {
+                self.mark_bad_osr(jp, rel_pc);
+                return -1;
+            }
+            u32 end_ins = (m->code as <const u32*>)[fp->code_off + loop_end];
+            if ((end_ins & 0xFFu) as <u8>) == OP_FOR_LT_INC {
+                loop_iv_reg = (end_ins >> 8) & 0xFFu;
+            }
+        }
+        if jp->state == 0 {
+            jp->hot_hits += 1;
+            if jp->hot_hits < 16 { return -1; }
+            if rel_pc == 0 {
+                const FnProto* fp = &m->protos[proto_idx];
+                if !self.check_callable(fp, m->code as <const u32*>) {
+                    jp->entry_skip = 1;
+                    return -1;
+                }
+            }
+            if !self.compile_proto(m, proto_idx, ic_base) { return -1; }
+        }
+        if rel_pc == 0 && jp->is_callable == 0 { jp->entry_skip = 1; return -1; }
+        if rel_pc >= jp->code_len { return -1; }
+
+        const u32*? cur_uv = null;
+        if cur_closure_id != 0xFFFFFFFFu && closures != null {
+            JsClosure* cl = &closures[cur_closure_id];
+            if cl->upval_count > 0 {
+                cur_uv = cl->upval_ptr() as <const u32*>;
+            }
+        }
+        var env = JitArm32Env(
+            consts = m->consts, objs = objs, typeds = typeds, arrs = arrs,
+            closures = closures, upvals = upvals,
+            fn_entries = self.fn_entries, fn_arities = self.fn_arities
+        );
+        JsVal prev_iv = loop_iv_reg != 0xFFFFFFFFu ? R[loop_iv_reg] : 0;
+        JitArm32CodeFn fn_ptr = jp->mem as <JitArm32CodeFn>;
+        i32 rc = fn_ptr(R, out_ret, &env, cur_uv, jp->pc_offsets[rel_pc], stack_budget);
+        if rc > 0 && rel_pc > 0 {
+            u32 bail_pc = (rc - 1) as <u32>;
+            bool made_progress = (bail_pc > loop_end) || (loop_iv_reg != 0xFFFFFFFFu && R[loop_iv_reg] != prev_iv);
+            if made_progress {
+                jp->bail_streak = 0;
+            } else if jp->last_bail_pc == rel_pc {
+                jp->bail_streak += 1;
+                if jp->bail_streak >= 4 {
+                    self.mark_bad_osr(jp, rel_pc);
+                }
+            } else {
+                jp->last_bail_pc = rel_pc;
+                jp->bail_streak = 1;
+            }
+        }
+        return rc;
+    }
+}
+
+pub fn jit_arm32_create() -> void*? {
+    void*? p = malloc(sizeof<JitArm32State>());
+    if p == null { return null; }
+    JitArm32State* js = p as <JitArm32State*>;
+    js->init();
+    return p;
+}
+
+pub fn jit_arm32_destroy(void*? ctx) {
+    if let p = ctx {
+        JitArm32State* js = p as <JitArm32State*>;
+        js->destroy();
+        free(p);
+    }
+}
+
+pub fn jit_arm32_dispatch(
+    void*? ctx,
+    const SharedModule* m,
+    u32 proto_idx,
+    u32 rel_pc,
+    JsVal* R,
+    JsObject*? objs,
+    IcEntry*? ic_base,
+    JsArray*? arrs,
+    JsTypedArray*? typeds,
+    JsClosure*? closures,
+    JsUpval*? upvals,
+    u32 cur_closure_id,
+    JsVal* out_ret,
+    u32 stack_budget
+) -> i32 {
+    if let p = ctx {
+        JitArm32State* js = p as <JitArm32State*>;
+        return js->try_exec(m, proto_idx, rel_pc, R, objs, ic_base, arrs, typeds, closures, upvals, cur_closure_id, out_ret, stack_budget);
+    }
+    return -1;
+}

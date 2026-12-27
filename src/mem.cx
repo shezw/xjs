@@ -1,0 +1,106 @@
+// XJS Engine: Budget-Aware Pluggable Memory Allocator (`XjsMem`)
+// Routes every Isolate heap allocation through an optional host allocator (matching Aster's
+// explicit 8 MiB budget & zero-leak test contract), cleanly flagging OOM without crashing.
+
+extern "C" include "stdlib.h";
+extern "C" include "string.h";
+
+pub type XjsAllocFn   = fn(void*?, usize) -> void*?;
+pub type XjsReallocFn = fn(void*?, void*?, usize, usize) -> void*?;
+pub type XjsFreeFn    = fn(void*?, void*?, usize);
+
+pub struct XjsMem {
+    void*?        opaque = null;
+    XjsAllocFn?   cb_alloc = null;
+    XjsReallocFn? cb_realloc = null;
+    XjsFreeFn?    cb_free = null;
+
+    usize         limit = 0;       // 0 => unlimited
+    usize         live_bytes = 0;
+    usize         peak_bytes = 0;
+    bool          oom = false;
+
+    fn setup(void*? opaque, XjsAllocFn? af, XjsReallocFn? rf, XjsFreeFn? ff, usize mem_limit) {
+        self.opaque = opaque;
+        self.cb_alloc = af;
+        self.cb_realloc = rf;
+        self.cb_free = ff;
+        self.limit = mem_limit;
+        self.live_bytes = 0;
+        self.peak_bytes = 0;
+        self.oom = false;
+    }
+
+    fn alloc(usize size) -> void*? {
+        if size == 0 { return null; }
+        if self.limit > 0 && (self.live_bytes + size > self.limit) {
+            self.oom = true;
+            return null;
+        }
+        void*? p = null;
+        if let af = self.cb_alloc {
+            p = af(self.opaque, size);
+        } else {
+            p = malloc(size);
+        }
+        if p == null {
+            self.oom = true;
+            return null;
+        }
+        self.live_bytes += size;
+        if self.live_bytes > self.peak_bytes { self.peak_bytes = self.live_bytes; }
+        return p;
+    }
+
+    fn zalloc(usize size) -> void*? {
+        void*? p = self.alloc(size);
+        if let ptr = p {
+            memset(ptr, 0, size);
+        }
+        return p;
+    }
+
+    fn realloc_sized(void*? ptr, usize old_size, usize new_size) -> void*? {
+        if ptr == null { return self.alloc(new_size); }
+        if new_size == 0 {
+            self.free_sized(ptr, old_size);
+            return null;
+        }
+        if self.limit > 0 && new_size > old_size {
+            usize delta = new_size - old_size;
+            if self.live_bytes + delta > self.limit {
+                self.oom = true;
+                return null;
+            }
+        }
+        void*? np = null;
+        if let rf = self.cb_realloc {
+            np = rf(self.opaque, ptr, old_size, new_size);
+        } else {
+            np = realloc(ptr as <void*>, new_size);
+        }
+        if np == null {
+            self.oom = true;
+            return null;
+        }
+        if new_size >= old_size {
+            self.live_bytes += (new_size - old_size);
+        } else {
+            usize shrink = old_size - new_size;
+            self.live_bytes = self.live_bytes >= shrink ? (self.live_bytes - shrink) : 0;
+        }
+        if self.live_bytes > self.peak_bytes { self.peak_bytes = self.live_bytes; }
+        return np;
+    }
+
+    fn free_sized(void*? ptr, usize old_size) {
+        if let p = ptr {
+            if let ff = self.cb_free {
+                ff(self.opaque, p, old_size);
+            } else {
+                free(p);
+            }
+            self.live_bytes = self.live_bytes >= old_size ? (self.live_bytes - old_size) : 0;
+        }
+    }
+}

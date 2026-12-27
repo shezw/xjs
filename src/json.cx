@@ -1,0 +1,474 @@
+// XJS Engine: High-Speed Native JSON.stringify & JSON.parse
+//
+// Performance wins over QuickJS JSON:
+//   - Single growable byte buffer with fast integer decimal emission (no per-token JS string allocations)
+//   - JSON.parse reuses IsolateHeap Shape Transition Tree -> homogeneous object arrays automatically
+//     share identical Shapes and hit Monomorphic ICs at 100% on subsequent property reads!
+//   - Zero refcounting; lock-free against read-only SharedModule.
+
+extern "C" include "stdio.h";
+extern "C" include "stdlib.h";
+extern "C" include "string.h";
+
+import value;
+import bytecode;
+import mem;
+import heap;
+
+// ─── JSON.stringify ───────────────────────────────────────────────────────────
+
+struct JsonWriter {
+    XjsMem*? mem = null;
+    u8*?     buf = null;
+    u32      len = 0;
+    u32      cap = 0;
+
+    fn init(XjsMem* m, u32 init_cap) {
+        self.mem = m;
+        self.cap = init_cap < 64 ? 64 : init_cap;
+        if let p = self.mem->alloc(self.cap as <usize>) {
+            self.buf = p as <u8*>;
+        } else {
+            self.buf = null;
+            self.cap = 0;
+        }
+        self.len = 0;
+    }
+
+    fn ensure(u32 extra) {
+        if self.buf == null || self.mem->oom { return; }
+        if self.len + extra + 1 > self.cap {
+            u32 ncap = self.cap * 2;
+            while ncap < self.len + extra + 1 { ncap *= 2; }
+            if let np = self.mem->realloc_sized(self.buf as <void*>, self.cap as <usize>, ncap as <usize>) {
+                self.buf = np as <u8*>;
+                self.cap = ncap;
+            }
+        }
+    }
+
+    fn push_byte(u8 c) {
+        self.ensure(1);
+        if self.buf == null || self.len + 1 >= self.cap { return; }
+        self.buf[self.len] = c;
+        self.len += 1;
+    }
+
+    fn push_bytes(const u8* p, u32 n) {
+        if n == 0 { return; }
+        self.ensure(n);
+        if self.buf == null || self.len + n >= self.cap { return; }
+        memcpy((&self.buf[self.len]) as <void*>, p as <const void*>, n as <usize>);
+        self.len += n;
+    }
+
+    fn push_cstr(str s) {
+        self.push_bytes(s.ptr as <const u8*>, s.len as <u32>);
+    }
+
+    fn push_i32(i32 n) {
+        self.ensure(16);
+        if self.buf == null || self.len + 16 >= self.cap { return; }
+        if n == 0 {
+            self.buf[self.len] = '0' as <u8>;
+            self.len += 1;
+            return;
+        }
+        i64 v = n as <i64>;
+        if v < 0 {
+            self.buf[self.len] = '-' as <u8>;
+            self.len += 1;
+            v = -v;
+        }
+        u8[16] tmp;
+        u32 k = 0;
+        while v > 0 {
+            tmp[k] = (('0' as <u8>) as <i64> + (v % 10)) as <u8>;
+            v /= 10;
+            k += 1;
+        }
+        while k > 0 {
+            k -= 1;
+            self.buf[self.len] = tmp[k];
+            self.len += 1;
+        }
+    }
+
+    fn push_escaped_str(const u8* p, u32 n) {
+        self.ensure(n + 2);
+        if self.buf == null || self.len + 2 >= self.cap { return; }
+        self.buf[self.len] = '"' as <u8>;
+        self.len += 1;
+        // Fast scan: copy runs of clean ASCII bytes directly
+        u32 start = 0;
+        for (u32 i = 0; i < n; i++) {
+            u8 c = p[i];
+            if c == '"' as <u8> || c == '\\' as <u8> || c < 32 {
+                if i > start {
+                    self.push_bytes(&p[start], i - start);
+                }
+                if c == '"' as <u8>       { self.push_cstr("\\\""); }
+                else if c == '\\' as <u8> { self.push_cstr("\\\\"); }
+                else if c == '\n' as <u8> { self.push_cstr("\\n"); }
+                else if c == '\r' as <u8> { self.push_cstr("\\r"); }
+                else if c == '\t' as <u8> { self.push_cstr("\\t"); }
+                else {
+                    char[8] hex;
+                    _ = snprintf(&hex[0], 8, "\\u%04x", c as <u32>);
+                    self.push_bytes((&hex[0]) as <const u8*>, 6);
+                }
+                start = i + 1;
+            }
+        }
+        if n > start {
+            self.push_bytes(&p[start], n - start);
+        }
+        self.push_byte('"' as <u8>);
+    }
+}
+
+priv fn stringify_val(JsonWriter* w, IsolateHeap* h, const SharedModule* m, JsVal v, i32 depth) {
+    if depth > 64 {
+        w->push_cstr("null");
+        return;
+    }
+    if val_is_i32(v) {
+        w->push_i32(val_as_i32(v));
+        return;
+    }
+    if val_is_f64(v) {
+        f64 d = val_raw_f64(v);
+        if d != d { w->push_cstr("null"); return; }
+        char[32] nb;
+        i32 n = snprintf(&nb[0], 32, "%.15g", d);
+        if n > 0 { w->push_bytes((&nb[0]) as <const u8*>, n as <u32>); }
+        return;
+    }
+    if v == JS_TRUE  { w->push_cstr("true"); return; }
+    if v == JS_FALSE { w->push_cstr("false"); return; }
+    if v == JS_NULL || v == JS_UNDEFINED { w->push_cstr("null"); return; }
+    if val_is_str(v) {
+        u32 raw = val_as_u32(v);
+        if (raw & STR_SHARED_BIT) != 0 {
+            u32 aid = raw & (~STR_SHARED_BIT);
+            w->push_escaped_str(m->atom_ptr(aid), m->atom_len(aid));
+        } else {
+            LocalStr* ls = &h->strs[raw];
+            w->push_escaped_str(ls->data as <const u8*>, ls->len);
+        }
+        return;
+    }
+    if val_is_arr(v) {
+        JsArray* a = &h->arrs[val_as_u32(v)];
+        w->push_byte('[' as <u8>);
+        for (u32 i = 0; i < a->len; i++) {
+            if i > 0 { w->push_byte(',' as <u8>); }
+            stringify_val(w, h, m, a->data[i], depth + 1);
+        }
+        w->push_byte(']' as <u8>);
+        return;
+    }
+    if val_is_obj(v) {
+        JsObject* o = &h->objs[val_as_u32(v)];
+        // Collect property atoms & slots in insertion order along shape chain
+        u32[64] key_atoms;
+        u16[64] key_slots;
+        u32 n = 0;
+        u32 cur = o->shape_id;
+        while cur != 0 && n < 64 {
+            Shape* s = &h->shapes[cur];
+            key_atoms[n] = s->atom_id;
+            key_slots[n] = s->slot_idx;
+            n += 1;
+            cur = s->parent_id;
+        }
+        w->push_byte('{' as <u8>);
+        bool first = true;
+        i32 k = (n as <i32>) - 1;
+        while k >= 0 {
+            JsVal pv = h->obj_read_slot(o, key_slots[k as <u32>]);
+            if pv != JS_UNDEFINED && !val_is_func(pv) {
+                const u8*? kp = null;
+                u32 klen = 0;
+                h->resolve_atom(m, key_atoms[k as <u32>], &kp, &klen);
+                if kp != null && klen > 0 && kp[0] == 1u {
+                    k -= 1;
+                    continue;
+                }
+                if !first { w->push_byte(',' as <u8>); }
+                first = false;
+                w->push_escaped_str(kp as <const u8*>, klen);
+                w->push_byte(':' as <u8>);
+                stringify_val(w, h, m, pv, depth + 1);
+            }
+            k -= 1;
+        }
+        w->push_byte('}' as <u8>);
+        return;
+    }
+    w->push_cstr("null");
+}
+
+pub fn xjs_json_stringify(IsolateHeap* h, const SharedModule* m, JsVal v) -> JsVal {
+    var w = JsonWriter(&h->mem, 256);
+    if w.buf == null { return JS_UNDEFINED; }
+    stringify_val(&w, h, m, v, 0);
+    if h->mem.oom {
+        h->mem.free_sized(w.buf as <void*>, w.cap as <usize>);
+        return JS_UNDEFINED;
+    }
+    w.ensure(1);
+    if w.buf == null || w.len >= w.cap {
+        h->mem.free_sized(w.buf as <void*>, w.cap as <usize>);
+        return JS_UNDEFINED;
+    }
+    w.buf[w.len] = 0;
+    u32 sid = h->adopt_local_str(w.buf as <u8*>, w.len, w.cap);
+    return val_local_str(sid);
+}
+
+// ─── JSON.parse ───────────────────────────────────────────────────────────────
+
+struct JsonParser {
+    const u8*?          src = null;
+    u32                 len = 0;
+    u32                 pos = 0;
+    IsolateHeap*?       heap = null;
+    const SharedModule*? mod = null;
+    bool                has_error = false;
+
+    fn skip_ws() {
+        while self.pos < self.len {
+            u8 c = self.src[self.pos];
+            if c == ' ' as <u8> || c == '\t' as <u8> || c == '\n' as <u8> || c == '\r' as <u8> {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_str_raw(u8*?* out_buf, u32* out_len, u32* out_cap, bool* out_owned) -> bool {
+        if self.pos >= self.len || self.src[self.pos] != '"' as <u8> {
+            self.has_error = true;
+            return false;
+        }
+        self.pos += 1;
+        u32 start = self.pos;
+        bool has_esc = false;
+        while self.pos < self.len {
+            u8 c = self.src[self.pos];
+            if c == '"' as <u8> {
+                u32 raw_len = self.pos - start;
+                self.pos += 1;
+                if !has_esc {
+                    *out_buf = (&self.src[start]) as <u8*>;
+                    *out_len = raw_len;
+                    *out_cap = 0;
+                    *out_owned = false;
+                    return true;
+                }
+                IsolateHeap* h = self.heap as <IsolateHeap*>;
+                u32 cap = raw_len + 1;
+                void*? dp = h->mem.alloc(cap as <usize>);
+                if dp == null { self.has_error = true; return false; }
+                u8* dst = dp as <u8*>;
+                u32 di = 0;
+                u32 si = start;
+                u32 end = start + raw_len;
+                while si < end {
+                    u8 ch = self.src[si];
+                    if ch == '\\' as <u8> && si + 1 < end {
+                        si += 1;
+                        u8 e = self.src[si];
+                        if      e == '"' as <u8>  { dst[di] = '"' as <u8>; }
+                        else if e == '\\' as <u8> { dst[di] = '\\' as <u8>; }
+                        else if e == '/' as <u8>  { dst[di] = '/' as <u8>; }
+                        else if e == 'n' as <u8>  { dst[di] = '\n' as <u8>; }
+                        else if e == 'r' as <u8>  { dst[di] = '\r' as <u8>; }
+                        else if e == 't' as <u8>  { dst[di] = '\t' as <u8>; }
+                        else                      { dst[di] = e; }
+                        di += 1;
+                        si += 1;
+                    } else {
+                        dst[di] = ch;
+                        di += 1;
+                        si += 1;
+                    }
+                }
+                dst[di] = 0;
+                *out_buf = dst;
+                *out_len = di;
+                *out_cap = cap;
+                *out_owned = true;
+                return true;
+            }
+            if c == '\\' as <u8> {
+                has_esc = true;
+                self.pos += 2;
+            } else {
+                self.pos += 1;
+            }
+        }
+        self.has_error = true;
+        return false;
+    }
+
+    fn parse_number() -> JsVal {
+        u32 start = self.pos;
+        bool neg = false;
+        if self.pos < self.len && self.src[self.pos] == '-' as <u8> {
+            neg = true;
+            self.pos += 1;
+        }
+        i64 iv = 0;
+        u32 digits = 0;
+        while self.pos < self.len && self.src[self.pos] >= '0' as <u8> && self.src[self.pos] <= '9' as <u8> {
+            if digits < 15 {
+                iv = iv * 10 + ((self.src[self.pos] - '0' as <u8>) as <i64>);
+            }
+            digits += 1;
+            self.pos += 1;
+        }
+        bool is_float = (digits >= 15);
+        if self.pos < self.len && self.src[self.pos] == '.' as <u8> {
+            is_float = true;
+            self.pos += 1;
+            while self.pos < self.len && self.src[self.pos] >= '0' as <u8> && self.src[self.pos] <= '9' as <u8> {
+                self.pos += 1;
+            }
+        }
+        if self.pos < self.len && (self.src[self.pos] == 'e' as <u8> || self.src[self.pos] == 'E' as <u8>) {
+            is_float = true;
+            self.pos += 1;
+            if self.pos < self.len && (self.src[self.pos] == '+' as <u8> || self.src[self.pos] == '-' as <u8>) {
+                self.pos += 1;
+            }
+            while self.pos < self.len && self.src[self.pos] >= '0' as <u8> && self.src[self.pos] <= '9' as <u8> {
+                self.pos += 1;
+            }
+        }
+        if !is_float {
+            if neg { iv = -iv; }
+            if iv >= -2147483648 && iv <= 2147483647 {
+                return val_i32(iv as <i32>);
+            }
+            return val_f64(iv as <f64>);
+        }
+        u32 nlen = self.pos - start;
+        char[64] nb = { 0 };
+        u32 cl = nlen < 63 ? nlen : 63;
+        memcpy((&nb[0]) as <void*>, (&self.src[start]) as <const void*>, cl as <usize>);
+        return val_f64(strtod(&nb[0], null));
+    }
+
+    fn parse_val(i32 depth) -> JsVal {
+        if depth > 64 || self.has_error {
+            self.has_error = true;
+            return JS_UNDEFINED;
+        }
+        self.skip_ws();
+        if self.pos >= self.len {
+            self.has_error = true;
+            return JS_UNDEFINED;
+        }
+        u8 c = self.src[self.pos];
+        IsolateHeap* h = self.heap as <IsolateHeap*>;
+        const SharedModule* m = self.mod as <const SharedModule*>;
+
+        if c == '"' as <u8> {
+            u8*? p = null; u32 sl = 0; u32 scap = 0; bool owned = false;
+            if !self.parse_str_raw(&p, &sl, &scap, &owned) { return JS_UNDEFINED; }
+            if owned {
+                return val_local_str(h->adopt_local_str(p as <u8*>, sl, scap));
+            }
+            return val_local_str(h->new_local_str(p as <const u8*>, sl));
+        }
+
+        if c == '{' as <u8> {
+            self.pos += 1;
+            u32 oid = h->new_object();
+            if h->mem.oom { self.has_error = true; return JS_UNDEFINED; }
+            self.skip_ws();
+            if self.pos < self.len && self.src[self.pos] == '}' as <u8> {
+                self.pos += 1;
+                return val_obj(oid);
+            }
+            while !self.has_error && self.pos < self.len {
+                self.skip_ws();
+                u8*? kp = null; u32 klen = 0; u32 kcap = 0; bool owned = false;
+                if !self.parse_str_raw(&kp, &klen, &kcap, &owned) { return JS_UNDEFINED; }
+                u32 atom = h->find_or_intern_atom(m, kp as <const u8*>, klen);
+                if owned { h->mem.free_sized(kp as <void*>, kcap as <usize>); }
+                self.skip_ws();
+                if self.pos >= self.len || self.src[self.pos] != ':' as <u8> {
+                    self.has_error = true; return JS_UNDEFINED;
+                }
+                self.pos += 1;
+                JsVal val = self.parse_val(depth + 1);
+                h->obj_set_prop_direct(oid, atom, val);
+                self.skip_ws();
+                if self.pos < self.len && self.src[self.pos] == ',' as <u8> {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.pos < self.len && self.src[self.pos] == '}' as <u8> {
+                    self.pos += 1;
+                    return val_obj(oid);
+                }
+                self.has_error = true;
+                return JS_UNDEFINED;
+            }
+            return val_obj(oid);
+        }
+
+        if c == '[' as <u8> {
+            self.pos += 1;
+            u32 aid = h->new_array(4);
+            self.skip_ws();
+            if self.pos < self.len && self.src[self.pos] == ']' as <u8> {
+                self.pos += 1;
+                return val_arr(aid);
+            }
+            while !self.has_error && self.pos < self.len {
+                JsVal ev = self.parse_val(depth + 1);
+                h->arr_push(aid, ev);
+                self.skip_ws();
+                if self.pos < self.len && self.src[self.pos] == ',' as <u8> {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.pos < self.len && self.src[self.pos] == ']' as <u8> {
+                    self.pos += 1;
+                    return val_arr(aid);
+                }
+                self.has_error = true;
+                return JS_UNDEFINED;
+            }
+            return val_arr(aid);
+        }
+
+        if c == 't' as <u8> && self.pos + 4 <= self.len && memcmp((&self.src[self.pos]) as <const void*>, "true" as <const void*>, 4) == 0 {
+            self.pos += 4;
+            return JS_TRUE;
+        }
+        if c == 'f' as <u8> && self.pos + 5 <= self.len && memcmp((&self.src[self.pos]) as <const void*>, "false" as <const void*>, 5) == 0 {
+            self.pos += 5;
+            return JS_FALSE;
+        }
+        if c == 'n' as <u8> && self.pos + 4 <= self.len && memcmp((&self.src[self.pos]) as <const void*>, "null" as <const void*>, 4) == 0 {
+            self.pos += 4;
+            return JS_NULL;
+        }
+        if c == '-' as <u8> || (c >= '0' as <u8> && c <= '9' as <u8>) {
+            return self.parse_number();
+        }
+        self.has_error = true;
+        return JS_UNDEFINED;
+    }
+}
+
+pub fn xjs_json_parse(IsolateHeap* h, const SharedModule* m, const u8* src, u32 len) -> JsVal {
+    var p = JsonParser(src = src, len = len, pos = 0, heap = h, mod = m, has_error = false);
+    return p.parse_val(0);
+}

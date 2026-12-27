@@ -1,0 +1,14 @@
+// XJS Engine: Opt-in ARM32 JIT Embedding Entry (`capi_arm32_jit.cx`)
+// Compiles `libxjs_arm32` (C11 embedding API + ARMv7-A VFPv4 Baseline JIT) for Aster on RK3506J / T113-S3.
+
+extern "C" include "xjs.h";
+
+import capi;
+import jit_arm32;
+
+pub fn xjs_arm32_enable_jit(XjsVm*? vm_opt) {
+    if vm_opt != null {
+        XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+        vm->iso.attach_jit(jit_arm32_create(), jit_arm32_dispatch, jit_arm32_destroy);
+    }
+}

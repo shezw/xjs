@@ -1,0 +1,2665 @@
+// XJS Engine: Per-Isolate Heap with Pluggable Budget Allocator (`XjsMem`),
+// Host External Objects (DOM Wrappers + GC Trace & Finalizer), Prototype IC & Mark-Sweep GC
+
+extern "C" include "stdio.h";
+extern "C" include "stdlib.h";
+extern "C" include "string.h";
+
+import value;
+import bytecode;
+import mem;
+
+pub let u32 OBJ_INLINE_SLOTS = 8;
+pub let u32 CLO_INLINE_UPVALS = 4;
+pub let u32 FREE_NONE        = 0xFFFFFFFFu;
+pub let u32 NO_PROTO         = 0xFFFFFFFFu;
+pub let u32 NO_CLASS         = 0xFFFFFFFFu;
+pub let u32 ATOM_LOCAL_BIT   = 0x80000000u;
+pub let u32 ATOM_SYM_BIT     = 0x40000000u;
+pub let u32 HOST_NATIVE_BASE = 0x1000u;
+
+pub let u8 PROMISE_PENDING   = 0;
+pub let u8 PROMISE_FULFILLED = 1;
+pub let u8 PROMISE_REJECTED  = 2;
+
+pub let u8 REACT_THEN         = 0;
+pub let u8 REACT_ASYNC_RESUME = 1;
+pub let u8 REACT_ALL          = 2;
+pub let u8 REACT_RACE         = 3;
+pub let u8 REACT_FORWARD      = 4;
+pub let u8 REACT_FINALLY      = 5;
+
+pub let u8 JOB_REACTION     = 0;
+pub let u8 JOB_ASYNC_RESUME = 1;
+pub let u8 JOB_CALLBACK     = 2;
+
+pub let u8 OBJ_KIND_NORMAL   = 0;
+pub let u8 OBJ_KIND_MAP      = 1;
+pub let u8 OBJ_KIND_SET      = 2;
+pub let u8 OBJ_KIND_PROXY    = 3;
+pub let u8 OBJ_KIND_REGEX    = 4;
+pub let u8 OBJ_KIND_DATE     = 5;
+pub let u8 OBJ_KIND_WEAKMAP  = 6;
+pub let u8 OBJ_KIND_WEAKSET  = 7;
+pub let u8 OBJ_KIND_WEAKREF  = 8;
+pub let u8 OBJ_KIND_FINREG   = 9;
+pub let u8 OBJ_KIND_BOUND_FN = 10;
+pub let u8 OBJ_KIND_GEN      = 11;
+pub let u8 OBJ_KIND_EXOTIC   = 12;
+
+pub let u8 PROP_WRITABLE     = 1;
+pub let u8 PROP_ENUMERABLE   = 2;
+pub let u8 PROP_CONFIGURABLE = 4;
+pub let u8 PROP_ACCESSOR     = 8;
+pub let u8 PROP_DELETED      = 16;
+pub let u8 PROP_PRIVATE      = 32;
+pub let u8 PROP_DEFAULT      = 7; // writable | enumerable | configurable
+
+// Well-known Symbol IDs (0..11)
+pub let u32 SYM_ITERATOR             = 0;
+pub let u32 SYM_ASYNC_ITERATOR       = 1;
+pub let u32 SYM_TO_STRING_TAG        = 2;
+pub let u32 SYM_HAS_INSTANCE         = 3;
+pub let u32 SYM_TO_PRIMITIVE         = 4;
+pub let u32 SYM_SPECIES              = 5;
+pub let u32 SYM_MATCH                = 6;
+pub let u32 SYM_REPLACE              = 7;
+pub let u32 SYM_SEARCH               = 8;
+pub let u32 SYM_SPLIT                = 9;
+pub let u32 SYM_IS_CONCAT_SPREADABLE = 10;
+pub let u32 SYM_UNSCOPABLES          = 11;
+
+pub type HostMarkFn       = fn(void*?, JsVal);
+pub type HostTraceFn      = fn(void*?, void*?, HostMarkFn, void*?);
+pub type HostFinalizerFn  = fn(void*?, void*?);
+pub type HostNativeFn     = fn(void*?, void*?, JsVal, i32, const JsVal*?) -> JsVal;
+pub type HostExoticGetFn  = fn(void*?, void*?, JsVal, JsVal, JsVal*?) -> bool;
+pub type HostExoticSetFn  = fn(void*?, void*?, JsVal, JsVal, JsVal) -> bool;
+pub type HostExoticHasFn  = fn(void*?, void*?, JsVal, JsVal) -> i32;
+pub type HostExoticDelFn  = fn(void*?, void*?, JsVal, JsVal) -> i32;
+pub type HostExoticKeysFn = fn(void*?, void*?, JsVal) -> JsVal;
+
+pub struct HostClassEntry {
+    void*?            opaque = null;
+    HostTraceFn?      trace_fn = null;
+    HostFinalizerFn?  finalizer_fn = null;
+    HostExoticGetFn?  exotic_get = null;
+    HostExoticSetFn?  exotic_set = null;
+    HostExoticHasFn?  exotic_has = null;
+    HostExoticDelFn?  exotic_del = null;
+    HostExoticKeysFn? exotic_keys = null;
+}
+
+pub struct HostNativeEntry {
+    HostNativeFn?    fn_ptr = null;
+    void*?           user_data = null;
+    u32              prop_obj = 0xFFFFFFFFu;
+    u8               is_ctor = 0;
+    u8               pad0 = 0;
+    u16              pad1 = 0;
+}
+
+pub struct JsPropDesc {
+    u32   atom_id = 0;
+    u8    flags = 7;
+    u8    pad0 = 0;
+    u16   pad1 = 0;
+    JsVal getter = 0;
+    JsVal setter = 0;
+}
+
+pub struct JsObjectAux {
+    JsPropDesc*? descs = null;
+    u32          descs_len = 0;
+    u32          descs_cap = 0;
+    u8           extensible = 1;
+    u8           has_accessor = 0;
+    u8           has_deleted = 0;
+    u8           pad = 0;
+    JsVal        aux_val0 = 0;   // Proxy target / Bound fn / WeakRef target / RegExp pattern
+    JsVal        aux_val1 = 0;   // Proxy handler / Bound this / RegExp flags
+    JsVal        aux_val2 = 0;   // Bound args array / FinReg callback
+    f64          aux_f64 = 0.0;  // Date epoch ms
+    void*?       exotic_ctx = null;
+}
+
+pub struct JsSymbolEntry {
+    JsVal desc = 0;
+    u8    is_global = 0;
+    u8    pad0 = 0;
+    u16   pad1 = 0;
+}
+
+pub struct ExtPinEntry {
+    JsVal val = 0;
+    u32   refcount = 0;
+    u32   gc_int_refs = 0;
+}
+
+pub struct JsObject {
+    u32           shape_id = 0;
+    u32           proto_obj = 0xFFFFFFFFu;
+    u16           overflow_cap = 0;
+    u16           native_class_id = 0;   // 0 = ordinary JS object; >=1 = host external class
+    u8            gc_mark = 0;
+    u8            gc_alive = 0;
+    u8            frozen = 0;
+    u8            special_kind = 0;      // 0=normal, 1=Map, 2=Set, 3=Proxy, ...
+    u32           next_free = 0xFFFFFFFFu;
+    void*?        native_ptr = null;     // Opaque C host pointer (e.g. Aster ScriptNode*)
+    JsVal[8]      inline_slots;
+    JsVal*?       overflow = null;
+    JsObjectAux*? aux = null;
+}
+
+pub struct JsArray {
+    JsVal*?  data = null;
+    u32      len = 0;
+    u32      cap = 0;
+    u32      prop_obj = NO_PROTO;
+    u8       gc_mark = 0;
+    u8       gc_alive = 0;
+    u16      pad = 0;
+    u32      next_free = 0xFFFFFFFFu;
+}
+
+pub struct JsTypedArray {
+    u8*?     data = null;
+    u32      len = 0;
+    u32      byte_len = 0;
+    u8       kind = 0;
+    u8       gc_mark = 0;
+    u8       gc_alive = 0;
+    u8       owns_data = 1;
+    u32      next_free = 0xFFFFFFFFu;
+    u32      buf_id = 0xFFFFFFFFu;
+    u32      byte_offset = 0;
+}
+
+pub struct LocalStr {
+    u8*?     data = null;
+    u32      len = 0;
+    u32      cap = 0;               // Exact allocated byte size for XjsMem.free_sized
+    u32      hash = 0;
+    u8       gc_mark = 0;
+    u8       gc_alive = 0;
+    u16      pad = 0;
+    u32      next_free = 0xFFFFFFFFu;
+}
+
+pub struct JsUpval {
+    bool     is_open = false;
+    u8       gc_mark = 0;
+    u8       gc_alive = 0;
+    u8       pad = 0;
+    u32      stack_slot = 0;
+    u32      next_free = 0xFFFFFFFFu;
+    JsVal    closed_val = 0;
+}
+
+pub struct JsClosure {
+    u32      proto_idx = 0;
+    u16      upval_count = 0;
+    u8       gc_mark = 0;
+    u8       gc_alive = 0;
+    u32      next_free = 0xFFFFFFFFu;
+    u32      prop_obj = NO_PROTO;
+    u32[4]   inline_upvals;
+    u32*?    upval_ids = null;
+
+    fn upval_ptr() -> u32* {
+        if self.upval_count <= (CLO_INLINE_UPVALS as <u16>) {
+            return &self.inline_upvals[0];
+        }
+        return self.upval_ids as <u32*>;
+    }
+}
+
+pub struct JsClass {
+    JsVal    ctor_fn = 0;
+    u32      parent_class = 0xFFFFFFFFu;
+    u32      proto_obj = 0xFFFFFFFFu;
+    u32      static_obj = 0xFFFFFFFFu;
+    u32      name_atom = 0;
+    u8       is_builtin_error = 0;
+    u8       gc_mark = 0;
+    u8       gc_alive = 0;
+    u8       pad = 0;
+}
+
+pub struct PromiseReaction {
+    u8    kind = 0;
+    u8    gc_mark = 0;
+    u8    gc_alive = 0;
+    u8    pad = 0;
+    u32   target_promise = 0xFFFFFFFFu;
+    u32   aux_id = 0;         // AsyncFrame id (REACT_ASYNC_RESUME) or AllState id (REACT_ALL)
+    u32   slot_idx = 0;       // index in Promise.all output array
+    u32   next_reaction = 0xFFFFFFFFu;
+    u32   next_free = 0xFFFFFFFFu;
+    JsVal on_fulfilled = 0;
+    JsVal on_rejected = 0;
+}
+
+pub struct JsPromise {
+    u8    state = 0;          // 0=pending, 1=fulfilled, 2=rejected
+    u8    gc_mark = 0;
+    u8    gc_alive = 0;
+    u8    handled = 0;
+    u32   reactions_head = 0xFFFFFFFFu;
+    u32   reactions_tail = 0xFFFFFFFFu;
+    u32   next_free = 0xFFFFFFFFu;
+    JsVal result = 0;
+}
+
+pub struct JsPromiseAllState {
+    u32  arr_id = 0;
+    u32  out_promise = 0;
+    u32  remaining = 0;
+    u8   settled = 0;
+    u8   gc_mark = 0;
+    u8   gc_alive = 0;
+    u8   pad = 0;
+    u32  next_free = 0xFFFFFFFFu;
+}
+
+pub struct AsyncTrySave {
+    u32  catch_pc = 0;
+    u8   err_reg = 0;
+    u8   pad0 = 0;
+    u16  pad1 = 0;
+}
+
+pub struct JsAsyncFrame {
+    u32           proto_idx = 0;
+    u32           closure_id = 0xFFFFFFFFu;
+    u32           pc = 0;
+    u32           result_promise = 0;
+    JsVal         this_val = 0;
+    JsVal*?       saved_regs = null;
+    AsyncTrySave*? saved_trys = null;
+    u8            saved_reg_count = 0;
+    u8            saved_try_count = 0;
+    u8            resume_reg = 0;
+    u8            state = 0;         // 0=running, 1=suspended, 2=done
+    u8            gc_mark = 0;
+    u8            gc_alive = 0;
+    u16           pad = 0;
+    u32           next_free = 0xFFFFFFFFu;
+}
+
+pub struct Microtask {
+    u8    kind = 0;
+    u8    is_rejected = 0;
+    u16   pad = 0;
+    u32   target_id = 0;
+    JsVal val = 0;
+}
+
+pub struct MapEntry {
+    JsVal key = 0;
+    JsVal val = 0;
+    u8    alive = 0;
+    u8    pad0 = 0;
+    u16   pad1 = 0;
+    u32   hash = 0;
+}
+
+pub struct JsMap {
+    MapEntry*? entries = null;
+    u32        entries_len = 0;
+    u32        entries_cap = 0;
+    u32        size = 0;
+    i32*?      buckets = null;
+    u32        buckets_cap = 0;
+    u8         is_set = 0;
+    u8         gc_mark = 0;
+    u8         gc_alive = 0;
+    u8         pad = 0;
+    u32        next_free = 0xFFFFFFFFu;
+}
+
+pub struct Shape {
+    u32  parent_id = 0;
+    u32  atom_id = 0;
+    u16  slot_idx = 0;
+    u16  prop_count = 0;
+}
+
+pub struct ShapeEdge {
+    u32  from_shape = 0;
+    u32  atom_id = 0;
+    u32  to_shape = 0;
+    u16  slot_idx = 0;
+}
+
+pub struct IcEntry {
+    u32  shape_id = 0xFFFFFFFFu;
+    u32  proto_guard = 0xFFFFFFFFu;
+    u32  holder_obj = 0xFFFFFFFFu;
+    u32  trans_from = 0xFFFFFFFFu;
+    u32  trans_to = 0;
+    u16  slot_idx = 0;
+    u16  trans_slot = 0;
+}
+
+pub struct TransferRecord {
+    i32  id = 0;
+    f64  x = 0.0;
+    f64  y = 0.0;
+    f64  weight = 0.0;
+}
+
+pub struct TransferBin {
+    Bin              batch;
+    TransferRecord*? records = null;
+    u32              count = 0;
+
+    fn init() {
+        self.batch = Bin();
+        self.records = null;
+        self.count = 0;
+    }
+
+    fn alloc_records(u32 n) -> bool {
+        self.count = 0;
+        self.records = null;
+        if n == 0 { return true; }
+        usize bytes = (n as <usize>) * sizeof<TransferRecord>();
+        if let mem = self.batch.alloc_bytes(bytes) {
+            self.records = mem as <TransferRecord*>;
+            self.count = n;
+            return true;
+        }
+        return false;
+    }
+
+    fn destroy() {
+        self.batch.destroy();
+        self.records = null;
+        self.count = 0;
+    }
+}
+
+priv fn host_mark_trampoline(void*? ctx, JsVal v) {
+    if let p = ctx {
+        IsolateHeap* h = p as <IsolateHeap*>;
+        h->gc_mark_val(v);
+    }
+}
+
+priv fn host_count_trampoline(void*? ctx, JsVal v) {
+    if let p = ctx {
+        IsolateHeap* h = p as <IsolateHeap*>;
+        h->ext_pin_add_int_ref(v);
+    }
+}
+
+pub struct IsolateHeap {
+    XjsMem         mem;
+
+    JsObject*?     objs = null;
+    u32            objs_len = 0;
+    u32            objs_cap = 0;
+    u32            free_obj = 0xFFFFFFFFu;
+
+    JsArray*?      arrs = null;
+    u32            arrs_len = 0;
+    u32            arrs_cap = 0;
+    u32            free_arr = 0xFFFFFFFFu;
+
+    JsTypedArray*? typeds = null;
+    u32            typeds_len = 0;
+    u32            typeds_cap = 0;
+    u32            free_typed = 0xFFFFFFFFu;
+
+    LocalStr*?     strs = null;
+    u32            strs_len = 0;
+    u32            strs_cap = 0;
+    u32            free_str = 0xFFFFFFFFu;
+
+    JsClosure*?    closures = null;
+    u32            closures_len = 0;
+    u32            closures_cap = 0;
+    u32            free_clo = 0xFFFFFFFFu;
+
+    JsUpval*?      upvals = null;
+    u32            upvals_len = 0;
+    u32            upvals_cap = 0;
+    u32            free_upval = 0xFFFFFFFFu;
+
+    JsClass*?      classes = null;
+    u32            classes_len = 0;
+    u32            classes_cap = 0;
+
+    JsPromise*?        promises = null;
+    u32                promises_len = 0;
+    u32                promises_cap = 0;
+    u32                free_promise = 0xFFFFFFFFu;
+
+    PromiseReaction*?  reactions = null;
+    u32                reactions_len = 0;
+    u32                reactions_cap = 0;
+    u32                free_reaction = 0xFFFFFFFFu;
+
+    JsPromiseAllState*? all_states = null;
+    u32                 all_states_len = 0;
+    u32                 all_states_cap = 0;
+    u32                 free_all_state = 0xFFFFFFFFu;
+
+    JsAsyncFrame*?     async_frames = null;
+    u32                async_frames_len = 0;
+    u32                async_frames_cap = 0;
+    u32                free_async_frame = 0xFFFFFFFFu;
+
+    Microtask*?        jobs = null;
+    u32                jobs_head = 0;
+    u32                jobs_tail = 0;
+    u32                jobs_cap = 0;
+
+    JsMap*?            maps = null;
+    u32                maps_len = 0;
+    u32                maps_cap = 0;
+    u32                free_map = 0xFFFFFFFFu;
+
+    Shape*?        shapes = null;
+    u32            shapes_len = 0;
+    u32            shapes_cap = 0;
+
+    ShapeEdge*?    edges = null;
+    u32            edges_len = 0;
+    u32            edges_cap = 0;
+    u32*?          edge_ht = null;
+    u32            edge_ht_cap = 0;
+
+    u8*?           latom_pool = null;
+    u32            latom_pool_len = 0;
+    u32            latom_pool_cap = 0;
+    AtomEntry*?    latoms = null;
+    u32            latoms_len = 0;
+    u32            latoms_cap = 0;
+    u32*?          latom_ht = null;
+    u32            latom_ht_cap = 0;
+
+    // Dynamic external host classes & host native callbacks (unlimited for Aster DOM/CSSOM/WebIDL)
+    HostClassEntry*?  host_classes = null;
+    u16               host_class_count = 0;
+    u16               host_class_cap = 0;
+    HostNativeEntry*? host_natives = null;
+    u32               host_native_count = 0;
+    u32               host_native_cap = 0;
+    u32*?             proto_props = null;
+    u32               proto_props_cap = 0;
+
+    // Symbols table (well-known symbols 0..11 pre-allocated)
+    JsSymbolEntry*?   symbols = null;
+    u32               symbols_len = 0;
+    u32               symbols_cap = 0;
+
+    // External C host GC pins (JS_DupValue / JS_FreeValue root table)
+    ExtPinEntry*?     ext_pins = null;
+    u32               ext_pins_len = 0;
+    u32               ext_pins_cap = 0;
+    u32*?             ext_pin_ht = null;
+    u32               ext_pin_ht_cap = 0;
+    u32               ext_pin_used = 0;
+    u32               ext_pin_free = 0xFFFFFFFFu;
+
+    JsVal*?        mark_stack = null;
+    u32            mark_sp = 0;
+    u32            mark_cap = 0;
+    u32            alloc_since_gc = 0;
+    u32            gc_threshold = 24576;
+    u32            gc_runs = 0;
+    u32            live_objects = 0;
+
+    fn init_with_mem(XjsMem m) {
+        self.mem = m;
+        self.objs = null; self.objs_len = 0; self.objs_cap = 0; self.free_obj = FREE_NONE;
+        self.arrs = null; self.arrs_len = 0; self.arrs_cap = 0; self.free_arr = FREE_NONE;
+        self.typeds = null; self.typeds_len = 0; self.typeds_cap = 0; self.free_typed = FREE_NONE;
+        self.strs = null; self.strs_len = 0; self.strs_cap = 0; self.free_str = FREE_NONE;
+        self.closures = null; self.closures_len = 0; self.closures_cap = 0; self.free_clo = FREE_NONE;
+        self.upvals = null; self.upvals_len = 0; self.upvals_cap = 0; self.free_upval = FREE_NONE;
+        self.classes = null; self.classes_len = 0; self.classes_cap = 0;
+        self.promises = null; self.promises_len = 0; self.promises_cap = 0; self.free_promise = FREE_NONE;
+        self.reactions = null; self.reactions_len = 0; self.reactions_cap = 0; self.free_reaction = FREE_NONE;
+        self.all_states = null; self.all_states_len = 0; self.all_states_cap = 0; self.free_all_state = FREE_NONE;
+        self.async_frames = null; self.async_frames_len = 0; self.async_frames_cap = 0; self.free_async_frame = FREE_NONE;
+        self.jobs = null; self.jobs_head = 0; self.jobs_tail = 0; self.jobs_cap = 0;
+        self.maps = null; self.maps_len = 0; self.maps_cap = 0; self.free_map = FREE_NONE;
+        self.shapes = null; self.shapes_len = 0; self.shapes_cap = 0;
+        self.edges = null; self.edges_len = 0; self.edges_cap = 0;
+        self.edge_ht = null; self.edge_ht_cap = 0;
+        self.latom_pool = null; self.latom_pool_len = 0; self.latom_pool_cap = 0;
+        self.latoms = null; self.latoms_len = 0; self.latoms_cap = 0;
+        self.latom_ht = null; self.latom_ht_cap = 0;
+        self.host_classes = null; self.host_class_count = 0; self.host_class_cap = 0;
+        self.host_natives = null; self.host_native_count = 0; self.host_native_cap = 0;
+        self.proto_props = null; self.proto_props_cap = 0;
+        self.symbols = null; self.symbols_len = 0; self.symbols_cap = 0;
+        self.ext_pins = null; self.ext_pins_len = 0; self.ext_pins_cap = 0;
+        self.ext_pin_ht = null; self.ext_pin_ht_cap = 0; self.ext_pin_used = 0; self.ext_pin_free = 0xFFFFFFFFu;
+        self.mark_stack = null; self.mark_sp = 0; self.mark_cap = 0;
+        self.alloc_since_gc = 0;
+        self.gc_threshold = 24576;
+        self.gc_runs = 0;
+        self.live_objects = 0;
+
+        self.shapes_cap = 32;
+        if let p = self.mem.alloc((self.shapes_cap as <usize>) * sizeof<Shape>()) {
+            self.shapes = p as <Shape*>;
+            self.shapes[0] = Shape(parent_id = 0, atom_id = 0xFFFFFFFFu, slot_idx = 0, prop_count = 0);
+            self.shapes_len = 1;
+        } else {
+            self.shapes_cap = 0;
+            return;
+        }
+
+        // Pre-allocate well-known Symbols 0..11
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.iterator".ptr as <const u8*>, 15)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.asyncIterator".ptr as <const u8*>, 20)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.toStringTag".ptr as <const u8*>, 18)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.hasInstance".ptr as <const u8*>, 18)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.toPrimitive".ptr as <const u8*>, 18)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.species".ptr as <const u8*>, 14)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.match".ptr as <const u8*>, 12)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.replace".ptr as <const u8*>, 14)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.search".ptr as <const u8*>, 13)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.split".ptr as <const u8*>, 12)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.isConcatSpreadable".ptr as <const u8*>, 25)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.unscopables".ptr as <const u8*>, 18)), false);
+
+        u32 err_cid = self.new_class(JS_UNDEFINED, NO_CLASS, ATOM_ERROR, 1);
+        _ = self.new_class(JS_UNDEFINED, err_cid, ATOM_TYPEERROR, 1);
+        _ = self.new_class(JS_UNDEFINED, err_cid, ATOM_RANGEERROR, 1);
+    }
+
+    fn free_obj_aux(JsObject* o) {
+        if let ax = o->aux {
+            if let ds = ax->descs {
+                self.mem.free_sized(ds as <void*>, (ax->descs_cap as <usize>) * sizeof<JsPropDesc>());
+            }
+            self.mem.free_sized(ax as <void*>, sizeof<JsObjectAux>());
+            o->aux = null;
+        }
+    }
+
+    fn init() {
+        var m = XjsMem();
+        m.setup(null, null, null, null, 0);
+        self.init_with_mem(m);
+    }
+
+    fn finalize_host_object(JsObject* o) {
+        if o->native_class_id > 0 && o->native_class_id <= self.host_class_count {
+            HostClassEntry* hc = &self.host_classes[(o->native_class_id - 1) as <u32>];
+            if let fin = hc->finalizer_fn {
+                fin(hc->opaque, o->native_ptr);
+            }
+            o->native_class_id = 0;
+            o->native_ptr = null;
+        }
+    }
+
+    fn destroy() {
+        if let objs = self.objs {
+            for (u32 i = 0; i < self.objs_len; i++) {
+                if objs[i].gc_alive != 0 {
+                    self.finalize_host_object(&objs[i]);
+                }
+                self.free_obj_aux(&objs[i]);
+                if let ov = objs[i].overflow {
+                    self.mem.free_sized(ov as <void*>, (objs[i].overflow_cap as <usize>) * sizeof<JsVal>());
+                }
+            }
+            self.mem.free_sized(objs as <void*>, (self.objs_cap as <usize>) * sizeof<JsObject>());
+            self.objs = null; self.objs_cap = 0;
+        }
+        if let arrs = self.arrs {
+            for (u32 i = 0; i < self.arrs_len; i++) {
+                if let d = arrs[i].data {
+                    self.mem.free_sized(d as <void*>, (arrs[i].cap as <usize>) * sizeof<JsVal>());
+                }
+            }
+            self.mem.free_sized(arrs as <void*>, (self.arrs_cap as <usize>) * sizeof<JsArray>());
+            self.arrs = null; self.arrs_cap = 0;
+        }
+        if let tds = self.typeds {
+            for (u32 i = 0; i < self.typeds_len; i++) {
+                if tds[i].gc_alive != 0 && tds[i].owns_data != 0 {
+                    if let d = tds[i].data {
+                        self.mem.free_sized(d as <void*>, tds[i].byte_len as <usize>);
+                    }
+                }
+            }
+            self.mem.free_sized(tds as <void*>, (self.typeds_cap as <usize>) * sizeof<JsTypedArray>());
+            self.typeds = null; self.typeds_cap = 0;
+        }
+        if let strs = self.strs {
+            for (u32 i = 0; i < self.strs_len; i++) {
+                if let d = strs[i].data {
+                    self.mem.free_sized(d as <void*>, strs[i].cap as <usize>);
+                }
+            }
+            self.mem.free_sized(strs as <void*>, (self.strs_cap as <usize>) * sizeof<LocalStr>());
+            self.strs = null; self.strs_cap = 0;
+        }
+        if let cls = self.closures {
+            for (u32 i = 0; i < self.closures_len; i++) {
+                if let u = cls[i].upval_ids {
+                    self.mem.free_sized(u as <void*>, (cls[i].upval_count as <usize>) * sizeof<u32>());
+                }
+            }
+            self.mem.free_sized(cls as <void*>, (self.closures_cap as <usize>) * sizeof<JsClosure>());
+            self.closures = null; self.closures_cap = 0;
+        }
+        if let ups = self.upvals {
+            self.mem.free_sized(ups as <void*>, (self.upvals_cap as <usize>) * sizeof<JsUpval>());
+            self.upvals = null; self.upvals_cap = 0;
+        }
+        if let ctb = self.classes {
+            self.mem.free_sized(ctb as <void*>, (self.classes_cap as <usize>) * sizeof<JsClass>());
+            self.classes = null; self.classes_cap = 0;
+        }
+        if let prs = self.promises {
+            self.mem.free_sized(prs as <void*>, (self.promises_cap as <usize>) * sizeof<JsPromise>());
+            self.promises = null; self.promises_cap = 0;
+        }
+        if let rxs = self.reactions {
+            self.mem.free_sized(rxs as <void*>, (self.reactions_cap as <usize>) * sizeof<PromiseReaction>());
+            self.reactions = null; self.reactions_cap = 0;
+        }
+        if let als = self.all_states {
+            self.mem.free_sized(als as <void*>, (self.all_states_cap as <usize>) * sizeof<JsPromiseAllState>());
+            self.all_states = null; self.all_states_cap = 0;
+        }
+        if let afs = self.async_frames {
+            for (u32 i = 0; i < self.async_frames_len; i++) {
+                if let sr = afs[i].saved_regs {
+                    self.mem.free_sized(sr as <void*>, (afs[i].saved_reg_count as <usize>) * sizeof<JsVal>());
+                }
+                if let st = afs[i].saved_trys {
+                    self.mem.free_sized(st as <void*>, (afs[i].saved_try_count as <usize>) * sizeof<AsyncTrySave>());
+                }
+            }
+            self.mem.free_sized(afs as <void*>, (self.async_frames_cap as <usize>) * sizeof<JsAsyncFrame>());
+            self.async_frames = null; self.async_frames_cap = 0;
+        }
+        if let jb = self.jobs {
+            self.mem.free_sized(jb as <void*>, (self.jobs_cap as <usize>) * sizeof<Microtask>());
+            self.jobs = null; self.jobs_cap = 0;
+        }
+        if let mps = self.maps {
+            for (u32 i = 0; i < self.maps_len; i++) {
+                if let ent = mps[i].entries {
+                    self.mem.free_sized(ent as <void*>, (mps[i].entries_cap as <usize>) * sizeof<MapEntry>());
+                }
+                if let bk = mps[i].buckets {
+                    self.mem.free_sized(bk as <void*>, (mps[i].buckets_cap as <usize>) * sizeof<i32>());
+                }
+            }
+            self.mem.free_sized(mps as <void*>, (self.maps_cap as <usize>) * sizeof<JsMap>());
+            self.maps = null; self.maps_cap = 0;
+        }
+        if let sh = self.shapes {
+            self.mem.free_sized(sh as <void*>, (self.shapes_cap as <usize>) * sizeof<Shape>());
+            self.shapes = null; self.shapes_cap = 0;
+        }
+        if let ed = self.edges {
+            self.mem.free_sized(ed as <void*>, (self.edges_cap as <usize>) * sizeof<ShapeEdge>());
+            self.edges = null; self.edges_cap = 0;
+        }
+        if let eh = self.edge_ht {
+            self.mem.free_sized(eh as <void*>, (self.edge_ht_cap as <usize>) * sizeof<u32>());
+            self.edge_ht = null; self.edge_ht_cap = 0;
+        }
+        if let lp = self.latom_pool {
+            self.mem.free_sized(lp as <void*>, self.latom_pool_cap as <usize>);
+            self.latom_pool = null; self.latom_pool_cap = 0;
+        }
+        if let la = self.latoms {
+            self.mem.free_sized(la as <void*>, (self.latoms_cap as <usize>) * sizeof<AtomEntry>());
+            self.latoms = null; self.latoms_cap = 0;
+        }
+        if let lh = self.latom_ht {
+            self.mem.free_sized(lh as <void*>, (self.latom_ht_cap as <usize>) * sizeof<u32>());
+            self.latom_ht = null; self.latom_ht_cap = 0;
+        }
+        if let ms = self.mark_stack {
+            self.mem.free_sized(ms as <void*>, (self.mark_cap as <usize>) * sizeof<JsVal>());
+            self.mark_stack = null; self.mark_cap = 0;
+        }
+        if let hc = self.host_classes {
+            self.mem.free_sized(hc as <void*>, (self.host_class_cap as <usize>) * sizeof<HostClassEntry>());
+            self.host_classes = null; self.host_class_cap = 0;
+        }
+        if let hn = self.host_natives {
+            self.mem.free_sized(hn as <void*>, (self.host_native_cap as <usize>) * sizeof<HostNativeEntry>());
+            self.host_natives = null; self.host_native_cap = 0;
+        }
+        if let pp = self.proto_props {
+            self.mem.free_sized(pp as <void*>, (self.proto_props_cap as <usize>) * sizeof<u32>());
+            self.proto_props = null; self.proto_props_cap = 0;
+        }
+        if let sy = self.symbols {
+            self.mem.free_sized(sy as <void*>, (self.symbols_cap as <usize>) * sizeof<JsSymbolEntry>());
+            self.symbols = null; self.symbols_cap = 0;
+        }
+        if let ep = self.ext_pins {
+            self.mem.free_sized(ep as <void*>, (self.ext_pins_cap as <usize>) * sizeof<ExtPinEntry>());
+            self.ext_pins = null; self.ext_pins_cap = 0;
+        }
+        if let eph = self.ext_pin_ht {
+            self.mem.free_sized(eph as <void*>, (self.ext_pin_ht_cap as <usize>) * sizeof<u32>());
+            self.ext_pin_ht = null; self.ext_pin_ht_cap = 0;
+        }
+        self.objs_len = 0; self.arrs_len = 0; self.typeds_len = 0; self.strs_len = 0;
+        self.closures_len = 0; self.upvals_len = 0; self.classes_len = 0;
+        self.promises_len = 0; self.reactions_len = 0; self.all_states_len = 0;
+        self.async_frames_len = 0; self.jobs_head = 0; self.jobs_tail = 0;
+        self.maps_len = 0;
+        self.shapes_len = 0; self.edges_len = 0;
+        self.latoms_len = 0; self.latom_pool_len = 0;
+        self.host_class_count = 0; self.host_native_count = 0;
+        self.symbols_len = 0; self.ext_pins_len = 0;
+    }
+
+    // ─── Host Class, Native Callback, Symbol & External GC Pin Management ─────
+
+    fn register_host_class(void*? opaque, HostTraceFn? trace_fn, HostFinalizerFn? fin_fn) -> u16 {
+        if self.host_class_count >= 65000 { return 0; }
+        if self.host_class_count >= self.host_class_cap {
+            u16 ncap = self.host_class_cap == 0 ? 64 : (self.host_class_cap * 2);
+            if let np = self.mem.realloc_sized(self.host_classes as <void*>, (self.host_class_cap as <usize>) * sizeof<HostClassEntry>(), (ncap as <usize>) * sizeof<HostClassEntry>()) {
+                self.host_classes = np as <HostClassEntry*>;
+                self.host_class_cap = ncap;
+            } else { return 0; }
+        }
+        u16 id = self.host_class_count + 1;
+        self.host_classes[self.host_class_count as <u32>] = HostClassEntry(
+            opaque = opaque,
+            trace_fn = trace_fn,
+            finalizer_fn = fin_fn
+        );
+        self.host_class_count = id;
+        return id;
+    }
+
+    fn register_host_native(HostNativeFn fn_ptr, void*? user_data) -> u32 {
+        if self.host_native_count >= self.host_native_cap {
+            u32 ncap = self.host_native_cap == 0 ? 128 : self.host_native_cap * 2;
+            if let np = self.mem.realloc_sized(self.host_natives as <void*>, (self.host_native_cap as <usize>) * sizeof<HostNativeEntry>(), (ncap as <usize>) * sizeof<HostNativeEntry>()) {
+                self.host_natives = np as <HostNativeEntry*>;
+                self.host_native_cap = ncap;
+            } else { return 0xFFFFFFFFu; }
+        }
+        u32 idx = self.host_native_count;
+        self.host_natives[idx] = HostNativeEntry(fn_ptr = fn_ptr, user_data = user_data, prop_obj = NO_PROTO, is_ctor = 0);
+        self.host_native_count += 1;
+        return HOST_NATIVE_BASE + idx;
+    }
+
+    fn new_symbol(JsVal desc, bool is_global) -> u32 {
+        if self.symbols_len + 1 > self.symbols_cap {
+            u32 ncap = self.symbols_cap == 0 ? 32 : self.symbols_cap * 2;
+            if let np = self.mem.realloc_sized(self.symbols as <void*>, (self.symbols_cap as <usize>) * sizeof<JsSymbolEntry>(), (ncap as <usize>) * sizeof<JsSymbolEntry>()) {
+                self.symbols = np as <JsSymbolEntry*>;
+                self.symbols_cap = ncap;
+            } else { return 0; }
+        }
+        u32 id = self.symbols_len;
+        self.symbols[id] = JsSymbolEntry(desc = desc, is_global = is_global ? 1 : 0);
+        self.symbols_len += 1;
+        return id;
+    }
+
+    fn ext_pin_hash(JsVal v) -> u32 {
+        u64 x = v ^ (v >> 33);
+        x = x * 0xff51afd7ed558ccd;
+        return ((x ^ (x >> 33)) as <u32>);
+    }
+
+    fn ext_pin_rehash(u32 ncap) {
+        if let p = self.mem.alloc((ncap as <usize>) * sizeof<u32>()) {
+            u32* nht = p as <u32*>;
+            u32 mask = ncap - 1;
+            for (u32 i = 0; i < ncap; i++) { nht[i] = 0xFFFFFFFFu; }
+            u32 live = 0;
+            for (u32 i = 0; i < self.ext_pins_len; i++) {
+                if self.ext_pins[i].refcount > 0 {
+                    u32 slot = self.ext_pin_hash(self.ext_pins[i].val) & mask;
+                    while nht[slot] != 0xFFFFFFFFu { slot = (slot + 1) & mask; }
+                    nht[slot] = i;
+                    live += 1;
+                }
+            }
+            if let old = self.ext_pin_ht {
+                self.mem.free_sized(old as <void*>, (self.ext_pin_ht_cap as <usize>) * sizeof<u32>());
+            }
+            self.ext_pin_ht = nht;
+            self.ext_pin_ht_cap = ncap;
+            self.ext_pin_used = live;
+        }
+    }
+
+    fn pin_val(JsVal v) {
+        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) { return; }
+        u32 h = self.ext_pin_hash(v);
+        if self.ext_pin_ht != null && self.ext_pin_ht_cap > 0 {
+            u32 mask = self.ext_pin_ht_cap - 1;
+            u32 slot = h & mask;
+            u32 first_tomb = 0xFFFFFFFFu;
+            while true {
+                u32 idx = self.ext_pin_ht[slot];
+                if idx == 0xFFFFFFFFu {
+                    // Not found; insert into ext_pins
+                    u32 pid = 0;
+                    if self.ext_pin_free != 0xFFFFFFFFu {
+                        pid = self.ext_pin_free;
+                        self.ext_pin_free = self.ext_pins[pid].val as <u32>;
+                    } else {
+                        if self.ext_pins_len + 1 > self.ext_pins_cap {
+                            u32 ncap = self.ext_pins_cap == 0 ? 256 : self.ext_pins_cap * 2;
+                            if let np = self.mem.realloc_sized(self.ext_pins as <void*>, (self.ext_pins_cap as <usize>) * sizeof<ExtPinEntry>(), (ncap as <usize>) * sizeof<ExtPinEntry>()) {
+                                self.ext_pins = np as <ExtPinEntry*>;
+                                self.ext_pins_cap = ncap;
+                            } else { return; }
+                        }
+                        pid = self.ext_pins_len;
+                        self.ext_pins_len += 1;
+                    }
+                    self.ext_pins[pid] = ExtPinEntry(val = v, refcount = 1);
+                    if first_tomb != 0xFFFFFFFFu {
+                        self.ext_pin_ht[first_tomb] = pid;
+                    } else {
+                        self.ext_pin_ht[slot] = pid;
+                        self.ext_pin_used += 1;
+                    }
+                    if (self.ext_pin_used + 1) * 2 > self.ext_pin_ht_cap {
+                        u32 ncap = self.ext_pin_ht_cap * 2;
+                        self.ext_pin_rehash(ncap);
+                    }
+                    return;
+                }
+                if idx == 0xFFFFFFFEu {
+                    if first_tomb == 0xFFFFFFFFu { first_tomb = slot; }
+                } else if self.ext_pins[idx].val == v {
+                    self.ext_pins[idx].refcount += 1;
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        // First insert ever: initialize table and insert
+        if self.ext_pins_cap == 0 {
+            if let np = self.mem.alloc(256 * sizeof<ExtPinEntry>()) {
+                self.ext_pins = np as <ExtPinEntry*>;
+                self.ext_pins_cap = 256;
+            } else { return; }
+        }
+        u32 pid = self.ext_pins_len;
+        self.ext_pins[pid] = ExtPinEntry(val = v, refcount = 1);
+        self.ext_pins_len += 1;
+        self.ext_pin_rehash(512);
+    }
+
+    fn ext_pin_add_int_ref(JsVal v) {
+        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) { return; }
+        if self.ext_pin_ht == null || self.ext_pin_ht_cap == 0 { return; }
+        u32 mask = self.ext_pin_ht_cap - 1;
+        u32 slot = self.ext_pin_hash(v) & mask;
+        while true {
+            u32 idx = self.ext_pin_ht[slot];
+            if idx == 0xFFFFFFFFu { return; }
+            if idx != 0xFFFFFFFEu && self.ext_pins[idx].val == v {
+                self.ext_pins[idx].gc_int_refs += 1;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn unpin_val(JsVal v) {
+        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) { return; }
+        if self.ext_pin_ht == null || self.ext_pin_ht_cap == 0 { return; }
+        u32 mask = self.ext_pin_ht_cap - 1;
+        u32 slot = self.ext_pin_hash(v) & mask;
+        while true {
+            u32 idx = self.ext_pin_ht[slot];
+            if idx == 0xFFFFFFFFu { return; }
+            if idx != 0xFFFFFFFEu && self.ext_pins[idx].val == v {
+                if self.ext_pins[idx].refcount > 1 {
+                    self.ext_pins[idx].refcount -= 1;
+                } else {
+                    self.ext_pins[idx].refcount = 0;
+                    self.ext_pins[idx].val = self.ext_pin_free as <JsVal>;
+                    self.ext_pin_free = idx;
+                    self.ext_pin_ht[slot] = 0xFFFFFFFEu;
+                }
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    // ─── Dynamic Atom Lookup ──────────────────────────────────────────────────
+
+    fn latom_ht_rehash(u32 ncap) {
+        if let p = self.mem.alloc((ncap as <usize>) * sizeof<u32>()) {
+            u32* nht = p as <u32*>;
+            u32 mask = ncap - 1;
+            for (u32 i = 0; i < ncap; i++) { nht[i] = 0xFFFFFFFFu; }
+            for (u32 i = 0; i < self.latoms_len; i++) {
+                u32 slot = self.latoms[i].hash & mask;
+                while nht[slot] != 0xFFFFFFFFu { slot = (slot + 1) & mask; }
+                nht[slot] = i;
+            }
+            if let old = self.latom_ht {
+                self.mem.free_sized(old as <void*>, (self.latom_ht_cap as <usize>) * sizeof<u32>());
+            }
+            self.latom_ht = nht;
+            self.latom_ht_cap = ncap;
+        }
+    }
+
+    fn find_or_intern_atom(const SharedModule* m, const u8* s, u32 len) -> u32 {
+        u32 h = fnv1a_32(s, len);
+        if m != null && m->atom_ht != null && m->atom_ht_cap > 0 {
+            u32 mask = m->atom_ht_cap - 1;
+            u32 slot = h & mask;
+            while m->atom_ht[slot] != 0xFFFFFFFFu {
+                u32 id = m->atom_ht[slot];
+                AtomEntry* a = &m->atoms[id];
+                if a->hash == h && a->len == len {
+                    if len == 0 || memcmp((&m->str_pool[a->off]) as <const void*>, s as <const void*>, len as <usize>) == 0 {
+                        return id;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        } else if m != null {
+            for (u32 i = 0; i < m->atoms_len; i++) {
+                AtomEntry* a = &m->atoms[i];
+                if a->hash == h && a->len == len {
+                    if len == 0 || memcmp((&m->str_pool[a->off]) as <const void*>, s as <const void*>, len as <usize>) == 0 {
+                        return i;
+                    }
+                }
+            }
+        }
+        if self.latom_ht != null && self.latom_ht_cap > 0 {
+            u32 mask = self.latom_ht_cap - 1;
+            u32 slot = h & mask;
+            while self.latom_ht[slot] != 0xFFFFFFFFu {
+                u32 id = self.latom_ht[slot];
+                AtomEntry* a = &self.latoms[id];
+                if a->hash == h && a->len == len {
+                    if len == 0 || memcmp((&self.latom_pool[a->off]) as <const void*>, s as <const void*>, len as <usize>) == 0 {
+                        return id | ATOM_LOCAL_BIT;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        if self.latom_pool_len + len + 1 > self.latom_pool_cap {
+            u32 ncap = self.latom_pool_cap == 0 ? 512 : self.latom_pool_cap * 2;
+            while ncap < self.latom_pool_len + len + 1 { ncap *= 2; }
+            if let np = self.mem.realloc_sized(self.latom_pool as <void*>, self.latom_pool_cap as <usize>, ncap as <usize>) {
+                self.latom_pool = np as <u8*>;
+                self.latom_pool_cap = ncap;
+            } else { return 0; }
+        }
+        u32 off = self.latom_pool_len;
+        if len > 0 { memcpy((&self.latom_pool[off]) as <void*>, s as <const void*>, len as <usize>); }
+        self.latom_pool[off + len] = 0;
+        self.latom_pool_len += len + 1;
+
+        if self.latoms_len + 1 > self.latoms_cap {
+            u32 ncap = self.latoms_cap == 0 ? 32 : self.latoms_cap * 2;
+            if let np = self.mem.realloc_sized(self.latoms as <void*>, (self.latoms_cap as <usize>) * sizeof<AtomEntry>(), (ncap as <usize>) * sizeof<AtomEntry>()) {
+                self.latoms = np as <AtomEntry*>;
+                self.latoms_cap = ncap;
+            } else { return 0; }
+        }
+        u32 lid = self.latoms_len;
+        self.latoms[lid] = AtomEntry(off = off, len = len, hash = h);
+        self.latoms_len += 1;
+        if (self.latoms_len + 1) * 2 > self.latom_ht_cap {
+            u32 ncap = self.latom_ht_cap == 0 ? 64 : self.latom_ht_cap * 2;
+            while (self.latoms_len + 1) * 2 > ncap { ncap *= 2; }
+            self.latom_ht_rehash(ncap);
+        } else if self.latom_ht != null {
+            u32 mask = self.latom_ht_cap - 1;
+            u32 slot = h & mask;
+            while self.latom_ht[slot] != 0xFFFFFFFFu { slot = (slot + 1) & mask; }
+            self.latom_ht[slot] = lid;
+        }
+        return lid | ATOM_LOCAL_BIT;
+    }
+
+    const fn resolve_atom(const SharedModule* m, u32 atom_id, const u8*?* out_ptr, u32* out_len) {
+        if (atom_id & ATOM_LOCAL_BIT) != 0 {
+            u32 lid = atom_id & (~ATOM_LOCAL_BIT);
+            if self.latoms == null || lid >= self.latoms_len {
+                *out_ptr = null;
+                *out_len = 0;
+                return;
+            }
+            AtomEntry* a = &self.latoms[lid];
+            *out_ptr = &self.latom_pool[a->off];
+            *out_len = a->len;
+        } else {
+            if m == null || atom_id >= m->atoms_len {
+                *out_ptr = null;
+                *out_len = 0;
+                return;
+            }
+            *out_ptr = m->atom_ptr(atom_id);
+            *out_len = m->atom_len(atom_id);
+        }
+    }
+
+    // ─── Allocators (Budget-Aware & OOM-Safe) ─────────────────────────────────
+
+    fn new_object_with_proto(u32 proto_obj) -> u32 {
+        if self.mem.oom { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_obj != FREE_NONE {
+            id = self.free_obj;
+            self.free_obj = self.objs[id].next_free;
+        } else {
+            if self.objs_len + 1 > self.objs_cap {
+                u32 ncap = self.objs_cap == 0 ? 64 : self.objs_cap * 2;
+                if let np = self.mem.realloc_sized(self.objs as <void*>, (self.objs_cap as <usize>) * sizeof<JsObject>(), (ncap as <usize>) * sizeof<JsObject>()) {
+                    self.objs = np as <JsObject*>;
+                    self.objs_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.objs_len;
+            self.objs_len += 1;
+        }
+        JsObject* o = &self.objs[id];
+        o->shape_id = 0;
+        o->proto_obj = proto_obj;
+        o->overflow_cap = 0;
+        o->native_class_id = 0;
+        o->gc_mark = 0;
+        o->gc_alive = 1;
+        o->frozen = 0;
+        o->special_kind = OBJ_KIND_NORMAL;
+        o->next_free = FREE_NONE;
+        o->native_ptr = null;
+        o->overflow = null;
+        o->aux = null;
+        for (u32 i = 0; i < OBJ_INLINE_SLOTS; i++) { o->inline_slots[i] = JS_UNDEFINED; }
+        return id;
+    }
+
+    pub fn ensure_obj_aux(u32 obj_id) -> JsObjectAux*? {
+        if obj_id >= self.objs_len { return null; }
+        JsObject* o = &self.objs[obj_id];
+        if o->aux == null {
+            if let p = self.mem.zalloc(sizeof<JsObjectAux>()) {
+                JsObjectAux* ax = p as <JsObjectAux*>;
+                ax->extensible = 1;
+                ax->aux_val0 = JS_UNDEFINED;
+                ax->aux_val1 = JS_UNDEFINED;
+                ax->aux_val2 = JS_UNDEFINED;
+                o->aux = ax;
+            }
+        }
+        return o->aux;
+    }
+
+    fn obj_find_desc_idx(u32 obj_id, u32 atom_id) -> i32 {
+        if obj_id >= self.objs_len { return -1; }
+        JsObjectAux*? ax_opt = self.objs[obj_id].aux;
+        if let ax = ax_opt {
+            for (u32 i = 0; i < ax->descs_len; i++) {
+                if ax->descs[i].atom_id == atom_id { return i as <i32>; }
+            }
+        }
+        return -1;
+    }
+
+    fn obj_find_desc(u32 obj_id, u32 atom_id) -> JsPropDesc*? {
+        if obj_id >= self.objs_len { return null; }
+        JsObjectAux*? ax_opt = self.objs[obj_id].aux;
+        if let ax = ax_opt {
+            for (u32 i = 0; i < ax->descs_len; i++) {
+                if ax->descs[i].atom_id == atom_id { return &ax->descs[i]; }
+            }
+        }
+        return null;
+    }
+
+    fn obj_upsert_desc(u32 obj_id, u32 atom_id) -> JsPropDesc*? {
+        JsObjectAux*? ax_opt = self.ensure_obj_aux(obj_id);
+        if ax_opt == null { return null; }
+        JsObjectAux* ax = ax_opt as <JsObjectAux*>;
+        for (u32 i = 0; i < ax->descs_len; i++) {
+            if ax->descs[i].atom_id == atom_id { return &ax->descs[i]; }
+        }
+        if ax->descs_len + 1 > ax->descs_cap {
+            u32 ncap = ax->descs_cap == 0 ? 4 : ax->descs_cap * 2;
+            if let np = self.mem.realloc_sized(ax->descs as <void*>, (ax->descs_cap as <usize>) * sizeof<JsPropDesc>(), (ncap as <usize>) * sizeof<JsPropDesc>()) {
+                ax->descs = np as <JsPropDesc*>;
+                ax->descs_cap = ncap;
+            } else { return null; }
+        }
+        u32 idx = ax->descs_len;
+        ax->descs[idx] = JsPropDesc(atom_id = atom_id, flags = PROP_DEFAULT, getter = JS_UNDEFINED, setter = JS_UNDEFINED);
+        ax->descs_len += 1;
+        return &ax->descs[idx];
+    }
+
+    fn obj_define_accessor(u32 obj_id, u32 atom_id, bool is_setter, JsVal fn_val) {
+        if obj_id >= self.objs_len { return; }
+        // Ensure shape slot exists so key appears in property enumeration
+        JsObject* o = &self.objs[obj_id];
+        if self.shape_lookup(o->shape_id, atom_id) < 0 {
+            let (ns, nsl) = self.shape_transition(o->shape_id, atom_id);
+            if !self.mem.oom {
+                o = &self.objs[obj_id];
+                o->shape_id = ns;
+                self.obj_write_slot(o, nsl, JS_UNDEFINED);
+            }
+        }
+        if let d = self.obj_upsert_desc(obj_id, atom_id) {
+            d->flags = (d->flags | PROP_ACCESSOR) & (~PROP_DELETED);
+            if is_setter { d->setter = fn_val; }
+            else         { d->getter = fn_val; }
+            if let ax = self.objs[obj_id].aux { ax->has_accessor = 1; }
+        }
+    }
+
+    fn obj_delete_prop(u32 obj_id, u32 atom_id) -> bool {
+        if obj_id >= self.objs_len { return true; }
+        JsObject* o = &self.objs[obj_id];
+        if o->frozen != 0 { return false; }
+        if let d = self.obj_find_desc(obj_id, atom_id) {
+            if (d->flags & PROP_CONFIGURABLE) == 0 { return false; }
+            d->flags = (d->flags | PROP_DELETED) & (~PROP_ACCESSOR);
+            d->getter = JS_UNDEFINED;
+            d->setter = JS_UNDEFINED;
+            if let ax = self.objs[obj_id].aux { ax->has_deleted = 1; }
+            i32 sl = self.shape_lookup(o->shape_id, atom_id);
+            if sl >= 0 { self.obj_write_slot(o, sl as <u16>, JS_UNDEFINED); }
+            return true;
+        }
+        i32 sl = self.shape_lookup(o->shape_id, atom_id);
+        if sl < 0 { return true; }
+        self.obj_write_slot(o, sl as <u16>, JS_UNDEFINED);
+        if let d = self.obj_upsert_desc(obj_id, atom_id) {
+            d->flags = PROP_DELETED;
+            if let ax = self.objs[obj_id].aux { ax->has_deleted = 1; }
+        }
+        return true;
+    }
+
+    fn obj_has_own_prop(u32 obj_id, u32 atom_id) -> bool {
+        if obj_id >= self.objs_len { return false; }
+        if let d = self.obj_find_desc(obj_id, atom_id) {
+            if (d->flags & PROP_DELETED) != 0 { return false; }
+            if (d->flags & PROP_ACCESSOR) != 0 { return true; }
+        }
+        return self.shape_lookup(self.objs[obj_id].shape_id, atom_id) >= 0;
+    }
+
+    fn obj_has_prop(u32 obj_id, u32 atom_id) -> bool {
+        u32 cur = obj_id;
+        u32 guard = 0;
+        while cur != NO_PROTO && cur < self.objs_len && guard < 32 {
+            if self.obj_has_own_prop(cur, atom_id) { return true; }
+            cur = self.objs[cur].proto_obj;
+            guard += 1;
+        }
+        return false;
+    }
+
+    fn new_object() -> u32 { return self.new_object_with_proto(NO_PROTO); }
+
+    fn new_host_object(u16 host_class_id, void*? native_ptr) -> u32 {
+        u32 id = self.new_object();
+        if self.mem.oom { return 0; }
+        JsObject* o = &self.objs[id];
+        o->native_class_id = host_class_id;
+        o->native_ptr = native_ptr;
+        return id;
+    }
+
+    fn new_class(JsVal ctor_fn, u32 parent_class, u32 name_atom, u8 is_builtin_error) -> u32 {
+        if self.mem.oom { return 0; }
+        u32 parent_proto_obj = NO_PROTO;
+        u32 parent_static_obj = NO_PROTO;
+        if parent_class != NO_CLASS && parent_class < self.classes_len {
+            parent_proto_obj = self.classes[parent_class].proto_obj;
+            parent_static_obj = self.classes[parent_class].static_obj;
+        }
+        u32 proto_oid = self.new_object_with_proto(parent_proto_obj);
+        if self.mem.oom { return 0; }
+        u32 static_oid = self.new_object_with_proto(parent_static_obj);
+        if self.mem.oom { return 0; }
+        if self.classes_len + 1 > self.classes_cap {
+            u32 ncap = self.classes_cap == 0 ? 16 : self.classes_cap * 2;
+            if let np = self.mem.realloc_sized(self.classes as <void*>, (self.classes_cap as <usize>) * sizeof<JsClass>(), (ncap as <usize>) * sizeof<JsClass>()) {
+                self.classes = np as <JsClass*>;
+                self.classes_cap = ncap;
+            } else { return 0; }
+        }
+        u32 cid = self.classes_len;
+        self.classes[cid] = JsClass(
+            ctor_fn = ctor_fn, parent_class = parent_class, proto_obj = proto_oid,
+            static_obj = static_oid, name_atom = name_atom, is_builtin_error = is_builtin_error, gc_mark = 0, gc_alive = 1
+        );
+        self.classes_len += 1;
+        return cid;
+    }
+
+    fn func_prop_obj(JsVal fn_v, bool create, u32 fn_proto) -> u32 {
+        if !val_is_func(fn_v) { return NO_PROTO; }
+        u32 raw = val_as_u32(fn_v);
+        if (raw & FUNC_CLASS_BIT) != 0 {
+            u32 cid = raw & (~FUNC_CLASS_BIT);
+            return cid < self.classes_len ? self.classes[cid].static_obj : NO_PROTO;
+        }
+        if (raw & FUNC_NATIVE_BIT) != 0 {
+            u32 nid = raw & (~FUNC_NATIVE_BIT);
+            if nid >= HOST_NATIVE_BASE {
+                u32 hidx = nid - HOST_NATIVE_BASE;
+                if hidx < self.host_native_count {
+                    if self.host_natives[hidx].prop_obj == NO_PROTO && create {
+                        self.host_natives[hidx].prop_obj = self.new_object_with_proto(fn_proto);
+                    }
+                    return self.host_natives[hidx].prop_obj;
+                }
+            }
+            return NO_PROTO;
+        }
+        if (raw & FUNC_CLOSURE_BIT) != 0 {
+            u32 cid = raw & (~FUNC_CLOSURE_BIT);
+            if cid < self.closures_len {
+                if self.closures[cid].prop_obj == NO_PROTO && create {
+                    self.closures[cid].prop_obj = self.new_object_with_proto(fn_proto);
+                }
+                return self.closures[cid].prop_obj;
+            }
+            return NO_PROTO;
+        }
+        if (raw & FUNC_RESOLVER_BIT) != 0 { return NO_PROTO; }
+        u32 pidx = raw;
+        if pidx >= self.proto_props_cap {
+            if !create { return NO_PROTO; }
+            u32 ncap = self.proto_props_cap == 0 ? 64 : self.proto_props_cap * 2;
+            while ncap <= pidx { ncap *= 2; }
+            if let np = self.mem.realloc_sized(self.proto_props as <void*>, (self.proto_props_cap as <usize>) * sizeof<u32>(), (ncap as <usize>) * sizeof<u32>()) {
+                u32* arr = np as <u32*>;
+                for (u32 i = self.proto_props_cap; i < ncap; i++) { arr[i] = NO_PROTO; }
+                self.proto_props = arr;
+                self.proto_props_cap = ncap;
+            } else { return NO_PROTO; }
+        }
+        if self.proto_props[pidx] == NO_PROTO && create {
+            self.proto_props[pidx] = self.new_object_with_proto(fn_proto);
+        }
+        return self.proto_props[pidx];
+    }
+
+    fn is_instanceof(JsVal obj_v, JsVal cls_v) -> bool {
+        if !val_is_obj(obj_v) || !val_is_class(cls_v) { return false; }
+        u32 cid = val_as_u32(cls_v) & (~FUNC_CLASS_BIT);
+        if cid >= self.classes_len { return false; }
+        u32 target_proto = self.classes[cid].proto_obj;
+        u32 cur = self.objs[val_as_u32(obj_v)].proto_obj;
+        u32 guard = 0;
+        while cur != NO_PROTO && guard < 64 {
+            if cur == target_proto { return true; }
+            cur = self.objs[cur].proto_obj;
+            guard += 1;
+        }
+        return false;
+    }
+
+    fn new_array(u32 init_cap) -> u32 {
+        if self.mem.oom { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_arr != FREE_NONE {
+            id = self.free_arr;
+            self.free_arr = self.arrs[id].next_free;
+        } else {
+            if self.arrs_len + 1 > self.arrs_cap {
+                u32 ncap = self.arrs_cap == 0 ? 32 : self.arrs_cap * 2;
+                if let np = self.mem.realloc_sized(self.arrs as <void*>, (self.arrs_cap as <usize>) * sizeof<JsArray>(), (ncap as <usize>) * sizeof<JsArray>()) {
+                    self.arrs = np as <JsArray*>;
+                    self.arrs_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.arrs_len;
+            self.arrs_len += 1;
+        }
+        JsArray* a = &self.arrs[id];
+        a->len = 0; a->cap = 0; a->data = null; a->prop_obj = NO_PROTO;
+        a->gc_mark = 0; a->gc_alive = 1; a->next_free = FREE_NONE;
+        if init_cap > 0 {
+            if let dp = self.mem.alloc((init_cap as <usize>) * sizeof<JsVal>()) {
+                a->data = dp as <JsVal*>;
+                a->cap = init_cap;
+            }
+        }
+        return id;
+    }
+
+    fn new_array_len(u32 len) -> u32 {
+        u32 id = self.new_array(len);
+        if self.mem.oom || self.arrs == null { return 0; }
+        JsArray* a = &self.arrs[id];
+        if a->cap >= len {
+            a->len = len;
+            for (u32 i = 0; i < len; i++) { a->data[i] = JS_UNDEFINED; }
+        }
+        return id;
+    }
+
+    fn arr_push(u32 arr_id, JsVal v) {
+        if self.mem.oom || arr_id >= self.arrs_len { return; }
+        JsArray* a = &self.arrs[arr_id];
+        if a->len + 1 > a->cap {
+            u32 ncap = a->cap == 0 ? 8 : a->cap * 2;
+            if let np = self.mem.realloc_sized(a->data as <void*>, (a->cap as <usize>) * sizeof<JsVal>(), (ncap as <usize>) * sizeof<JsVal>()) {
+                a->data = np as <JsVal*>;
+                a->cap = ncap;
+            } else { return; }
+        }
+        a->data[a->len] = v;
+        a->len += 1;
+    }
+
+    fn arr_set(u32 arr_id, u32 idx, JsVal v) {
+        if self.mem.oom || arr_id >= self.arrs_len { return; }
+        JsArray* a = &self.arrs[arr_id];
+        if idx >= a->cap {
+            u32 ncap = a->cap == 0 ? 8 : a->cap * 2;
+            while ncap <= idx { ncap *= 2; }
+            if let np = self.mem.realloc_sized(a->data as <void*>, (a->cap as <usize>) * sizeof<JsVal>(), (ncap as <usize>) * sizeof<JsVal>()) {
+                a->data = np as <JsVal*>;
+                for (u32 i = a->cap; i < ncap; i++) { a->data[i] = JS_UNDEFINED; }
+                a->cap = ncap;
+            } else { return; }
+        }
+        if idx >= a->len {
+            for (u32 i = a->len; i < idx; i++) { a->data[i] = JS_UNDEFINED; }
+            a->len = idx + 1;
+        }
+        a->data[idx] = v;
+    }
+
+    fn typed_elem_size(u8 kind) -> u32 {
+        if kind == TYPED_INT16 || kind == TYPED_UINT16 { return 2; }
+        if kind == TYPED_INT32 || kind == TYPED_FLOAT32 || kind == TYPED_UINT32 { return 4; }
+        if kind == TYPED_FLOAT64 || kind == TYPED_BIGINT64 || kind == TYPED_BIGUINT64 { return 8; }
+        return 1;
+    }
+
+    fn new_typed_array(u8 kind, u32 len) -> u32 {
+        if self.mem.oom { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_typed != FREE_NONE {
+            id = self.free_typed;
+            self.free_typed = self.typeds[id].next_free;
+        } else {
+            if self.typeds_len + 1 > self.typeds_cap {
+                u32 ncap = self.typeds_cap == 0 ? 16 : self.typeds_cap * 2;
+                if let np = self.mem.realloc_sized(self.typeds as <void*>, (self.typeds_cap as <usize>) * sizeof<JsTypedArray>(), (ncap as <usize>) * sizeof<JsTypedArray>()) {
+                    self.typeds = np as <JsTypedArray*>;
+                    self.typeds_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.typeds_len;
+            self.typeds_len += 1;
+        }
+        u32 elem_sz = self.typed_elem_size(kind);
+        u32 blen = len * elem_sz;
+        u8*? buf = null;
+        if blen > 0 {
+            if let bp = self.mem.zalloc(blen as <usize>) { buf = bp as <u8*>; }
+            else { blen = 0; len = 0; }
+        }
+        self.typeds[id] = JsTypedArray(
+            data = buf, len = len, byte_len = blen, kind = kind,
+            gc_mark = 0, gc_alive = 1, owns_data = 1, next_free = FREE_NONE,
+            buf_id = FREE_NONE, byte_offset = 0
+        );
+        return id;
+    }
+
+    fn new_typed_view(u8 kind, u32 backing_id, u32 byte_offset, u32 elem_len) -> u32 {
+        if self.mem.oom || backing_id >= self.typeds_len { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_typed != FREE_NONE {
+            id = self.free_typed;
+            self.free_typed = self.typeds[id].next_free;
+        } else {
+            if self.typeds_len + 1 > self.typeds_cap {
+                u32 ncap = self.typeds_cap == 0 ? 16 : self.typeds_cap * 2;
+                if let np = self.mem.realloc_sized(self.typeds as <void*>, (self.typeds_cap as <usize>) * sizeof<JsTypedArray>(), (ncap as <usize>) * sizeof<JsTypedArray>()) {
+                    self.typeds = np as <JsTypedArray*>;
+                    self.typeds_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.typeds_len;
+            self.typeds_len += 1;
+        }
+        JsTypedArray* b = &self.typeds[backing_id];
+        u32 elem_sz = self.typed_elem_size(kind);
+        u32 blen = elem_len * elem_sz;
+        u8*? dptr = b->data != null ? (&b->data[byte_offset]) : null;
+        self.typeds[id] = JsTypedArray(
+            data = dptr, len = elem_len, byte_len = blen, kind = kind,
+            gc_mark = 0, gc_alive = 1, owns_data = 0, next_free = FREE_NONE,
+            buf_id = backing_id, byte_offset = byte_offset
+        );
+        return id;
+    }
+
+    const fn typed_get(u32 tid, u32 idx) -> JsVal {
+        JsTypedArray* t = &self.typeds[tid];
+        if idx >= t->len || t->data == null { return JS_UNDEFINED; }
+        switch t->kind {
+            case TYPED_UINT8, TYPED_UINT8C: return val_i32(t->data[idx] as <i32>);
+            case TYPED_INT8:    return val_i32(((t->data as <i8*>)[idx]) as <i32>);
+            case TYPED_INT16:   return val_i32(((t->data as <i16*>)[idx]) as <i32>);
+            case TYPED_UINT16:  return val_i32(((t->data as <u16*>)[idx]) as <i32>);
+            case TYPED_INT32:   return val_i32((t->data as <i32*>)[idx]);
+            case TYPED_UINT32:  return val_num(((t->data as <u32*>)[idx]) as <f64>);
+            case TYPED_FLOAT32: return val_f64(((t->data as <f32*>)[idx]) as <f64>);
+            case TYPED_BIGINT64:  return val_num(((t->data as <i64*>)[idx]) as <f64>);
+            case TYPED_BIGUINT64: return val_num(((t->data as <u64*>)[idx]) as <f64>);
+            case TYPED_FLOAT64:   return val_f64((t->data as <f64*>)[idx]);
+            default:              return JS_UNDEFINED;
+        }
+    }
+
+    fn typed_set(u32 tid, u32 idx, JsVal v) {
+        JsTypedArray* t = &self.typeds[tid];
+        if idx >= t->len || t->data == null { return; }
+        switch t->kind {
+            case TYPED_UINT8:   t->data[idx] = (val_to_i32(v) & 255) as <u8>;
+            case TYPED_UINT8C:
+                f64 dv = val_as_f64(v);
+                if dv != dv || dv <= 0.0 { t->data[idx] = 0; }
+                else if dv >= 255.0 { t->data[idx] = 255; }
+                else { t->data[idx] = (dv + 0.5) as <u8>; }
+            case TYPED_INT8:    (t->data as <i8*>)[idx] = val_to_i32(v) as <i8>;
+            case TYPED_INT16:   (t->data as <i16*>)[idx] = val_to_i32(v) as <i16>;
+            case TYPED_UINT16:  (t->data as <u16*>)[idx] = val_to_i32(v) as <u16>;
+            case TYPED_INT32:   (t->data as <i32*>)[idx] = val_to_i32(v);
+            case TYPED_UINT32:  (t->data as <u32*>)[idx] = (val_to_i32(v)) as <u32>;
+            case TYPED_FLOAT32: (t->data as <f32*>)[idx] = val_as_f64(v) as <f32>;
+            case TYPED_BIGINT64:  (t->data as <i64*>)[idx] = val_as_f64(v) as <i64>;
+            case TYPED_BIGUINT64: (t->data as <u64*>)[idx] = val_as_f64(v) as <u64>;
+            case TYPED_FLOAT64:   (t->data as <f64*>)[idx] = val_as_f64(v);
+            default: {}
+        }
+    }
+
+    fn new_local_str(const u8* data, u32 len) -> u32 {
+        if self.mem.oom { return 0; }
+        u32 cap = len + 1;
+        void*? bp = self.mem.alloc(cap as <usize>);
+        if bp == null { return 0; }
+        u8* buf = bp as <u8*>;
+        if len > 0 { memcpy(buf as <void*>, data as <const void*>, len as <usize>); }
+        buf[len] = 0;
+        return self.adopt_local_str(buf, len, cap);
+    }
+
+    fn adopt_local_str(u8* buf, u32 len, u32 cap) -> u32 {
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_str != FREE_NONE {
+            id = self.free_str;
+            self.free_str = self.strs[id].next_free;
+        } else {
+            if self.strs_len + 1 > self.strs_cap {
+                u32 ncap = self.strs_cap == 0 ? 32 : self.strs_cap * 2;
+                if let np = self.mem.realloc_sized(self.strs as <void*>, (self.strs_cap as <usize>) * sizeof<LocalStr>(), (ncap as <usize>) * sizeof<LocalStr>()) {
+                    self.strs = np as <LocalStr*>;
+                    self.strs_cap = ncap;
+                } else {
+                    self.mem.free_sized(buf as <void*>, cap as <usize>);
+                    return 0;
+                }
+            }
+            id = self.strs_len;
+            self.strs_len += 1;
+        }
+        self.strs[id] = LocalStr(
+            data = buf, len = len, cap = cap, hash = fnv1a_32(buf, len),
+            gc_mark = 0, gc_alive = 1, next_free = FREE_NONE
+        );
+        return id;
+    }
+
+    fn new_upval(u32 stack_slot) -> u32 {
+        if self.mem.oom { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_upval != FREE_NONE {
+            id = self.free_upval;
+            self.free_upval = self.upvals[id].next_free;
+        } else {
+            if self.upvals_len + 1 > self.upvals_cap {
+                u32 ncap = self.upvals_cap == 0 ? 32 : self.upvals_cap * 2;
+                if let np = self.mem.realloc_sized(self.upvals as <void*>, (self.upvals_cap as <usize>) * sizeof<JsUpval>(), (ncap as <usize>) * sizeof<JsUpval>()) {
+                    self.upvals = np as <JsUpval*>;
+                    self.upvals_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.upvals_len;
+            self.upvals_len += 1;
+        }
+        self.upvals[id] = JsUpval(
+            is_open = true, gc_mark = 0, gc_alive = 1,
+            stack_slot = stack_slot, next_free = FREE_NONE, closed_val = JS_UNDEFINED
+        );
+        return id;
+    }
+
+    fn new_closure(u32 proto_idx, u16 upval_count) -> u32 {
+        if self.mem.oom { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_clo != FREE_NONE {
+            id = self.free_clo;
+            self.free_clo = self.closures[id].next_free;
+        } else {
+            if self.closures_len + 1 > self.closures_cap {
+                u32 ncap = self.closures_cap == 0 ? 32 : self.closures_cap * 2;
+                if let np = self.mem.realloc_sized(self.closures as <void*>, (self.closures_cap as <usize>) * sizeof<JsClosure>(), (ncap as <usize>) * sizeof<JsClosure>()) {
+                    self.closures = np as <JsClosure*>;
+                    self.closures_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.closures_len;
+            self.closures_len += 1;
+        }
+        u32*? uarr = null;
+        if upval_count > (CLO_INLINE_UPVALS as <u16>) {
+            if let up = self.mem.alloc((upval_count as <usize>) * sizeof<u32>()) {
+                uarr = up as <u32*>;
+            } else { upval_count = 0; }
+        }
+        self.closures[id] = JsClosure(
+            proto_idx = proto_idx, upval_count = upval_count,
+            gc_mark = 0, gc_alive = 1, next_free = FREE_NONE, upval_ids = uarr
+        );
+        return id;
+    }
+
+    // ─── Promises, Async Frames & Microtask Queue (Phase 3A) ──────────────────
+
+    fn new_promise() -> u32 {
+        if self.mem.oom { return 0; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_promise != FREE_NONE {
+            id = self.free_promise;
+            self.free_promise = self.promises[id].next_free;
+        } else {
+            if self.promises_len + 1 > self.promises_cap {
+                u32 ncap = self.promises_cap == 0 ? 32 : self.promises_cap * 2;
+                if let np = self.mem.realloc_sized(self.promises as <void*>, (self.promises_cap as <usize>) * sizeof<JsPromise>(), (ncap as <usize>) * sizeof<JsPromise>()) {
+                    self.promises = np as <JsPromise*>;
+                    self.promises_cap = ncap;
+                } else { return 0; }
+            }
+            id = self.promises_len;
+            self.promises_len += 1;
+        }
+        self.promises[id] = JsPromise(
+            state = PROMISE_PENDING, gc_mark = 0, gc_alive = 1, handled = 0,
+            reactions_head = FREE_NONE, reactions_tail = FREE_NONE,
+            next_free = FREE_NONE, result = JS_UNDEFINED
+        );
+        return id;
+    }
+
+    fn new_reaction(u8 kind, u32 target_promise, u32 aux_id, u32 slot_idx, JsVal on_ful, JsVal on_rej) -> u32 {
+        if self.mem.oom { return FREE_NONE; }
+        u32 id = 0;
+        if self.free_reaction != FREE_NONE {
+            id = self.free_reaction;
+            self.free_reaction = self.reactions[id].next_free;
+        } else {
+            if self.reactions_len + 1 > self.reactions_cap {
+                u32 ncap = self.reactions_cap == 0 ? 32 : self.reactions_cap * 2;
+                if let np = self.mem.realloc_sized(self.reactions as <void*>, (self.reactions_cap as <usize>) * sizeof<PromiseReaction>(), (ncap as <usize>) * sizeof<PromiseReaction>()) {
+                    self.reactions = np as <PromiseReaction*>;
+                    self.reactions_cap = ncap;
+                } else { return FREE_NONE; }
+            }
+            id = self.reactions_len;
+            self.reactions_len += 1;
+        }
+        self.reactions[id] = PromiseReaction(
+            kind = kind, gc_mark = 0, gc_alive = 1, pad = 0,
+            target_promise = target_promise, aux_id = aux_id, slot_idx = slot_idx,
+            next_reaction = FREE_NONE, next_free = FREE_NONE,
+            on_fulfilled = on_ful, on_rejected = on_rej
+        );
+        return id;
+    }
+
+    fn new_all_state(u32 arr_id, u32 out_promise, u32 remaining) -> u32 {
+        if self.mem.oom { return FREE_NONE; }
+        u32 id = 0;
+        if self.free_all_state != FREE_NONE {
+            id = self.free_all_state;
+            self.free_all_state = self.all_states[id].next_free;
+        } else {
+            if self.all_states_len + 1 > self.all_states_cap {
+                u32 ncap = self.all_states_cap == 0 ? 16 : self.all_states_cap * 2;
+                if let np = self.mem.realloc_sized(self.all_states as <void*>, (self.all_states_cap as <usize>) * sizeof<JsPromiseAllState>(), (ncap as <usize>) * sizeof<JsPromiseAllState>()) {
+                    self.all_states = np as <JsPromiseAllState*>;
+                    self.all_states_cap = ncap;
+                } else { return FREE_NONE; }
+            }
+            id = self.all_states_len;
+            self.all_states_len += 1;
+        }
+        self.all_states[id] = JsPromiseAllState(
+            arr_id = arr_id, out_promise = out_promise, remaining = remaining,
+            settled = 0, gc_mark = 0, gc_alive = 1, pad = 0, next_free = FREE_NONE
+        );
+        return id;
+    }
+
+    fn new_async_frame(u32 proto_idx, u32 closure_id, JsVal this_val, u32 result_promise) -> u32 {
+        if self.mem.oom { return FREE_NONE; }
+        self.alloc_since_gc += 1;
+        u32 id = 0;
+        if self.free_async_frame != FREE_NONE {
+            id = self.free_async_frame;
+            self.free_async_frame = self.async_frames[id].next_free;
+        } else {
+            if self.async_frames_len + 1 > self.async_frames_cap {
+                u32 ncap = self.async_frames_cap == 0 ? 16 : self.async_frames_cap * 2;
+                if let np = self.mem.realloc_sized(self.async_frames as <void*>, (self.async_frames_cap as <usize>) * sizeof<JsAsyncFrame>(), (ncap as <usize>) * sizeof<JsAsyncFrame>()) {
+                    self.async_frames = np as <JsAsyncFrame*>;
+                    self.async_frames_cap = ncap;
+                } else { return FREE_NONE; }
+            }
+            id = self.async_frames_len;
+            self.async_frames_len += 1;
+        }
+        self.async_frames[id] = JsAsyncFrame(
+            proto_idx = proto_idx, closure_id = closure_id, pc = 0,
+            result_promise = result_promise, this_val = this_val,
+            saved_regs = null, saved_trys = null,
+            saved_reg_count = 0, saved_try_count = 0, resume_reg = 0,
+            state = 0, gc_mark = 0, gc_alive = 1, pad = 0, next_free = FREE_NONE
+        );
+        return id;
+    }
+
+    fn free_async_frame_buffers(JsAsyncFrame* af) {
+        if let sr = af->saved_regs {
+            self.mem.free_sized(sr as <void*>, (af->saved_reg_count as <usize>) * sizeof<JsVal>());
+            af->saved_regs = null;
+        }
+        if let st = af->saved_trys {
+            self.mem.free_sized(st as <void*>, (af->saved_try_count as <usize>) * sizeof<AsyncTrySave>());
+            af->saved_trys = null;
+        }
+        af->saved_reg_count = 0;
+        af->saved_try_count = 0;
+    }
+
+    fn enqueue_job(u8 kind, u8 is_rejected, u32 target_id, JsVal val) {
+        if self.mem.oom { return; }
+        if self.jobs_head == self.jobs_tail {
+            self.jobs_head = 0;
+            self.jobs_tail = 0;
+        }
+        if self.jobs_tail >= self.jobs_cap {
+            u32 active = self.jobs_tail - self.jobs_head;
+            if self.jobs_head > 0 && active * 2 <= self.jobs_cap {
+                memmove(self.jobs as <void*>, (&self.jobs[self.jobs_head]) as <const void*>, (active as <usize>) * sizeof<Microtask>());
+                self.jobs_head = 0;
+                self.jobs_tail = active;
+            } else {
+                u32 ncap = self.jobs_cap == 0 ? 64 : self.jobs_cap * 2;
+                if let np = self.mem.realloc_sized(self.jobs as <void*>, (self.jobs_cap as <usize>) * sizeof<Microtask>(), (ncap as <usize>) * sizeof<Microtask>()) {
+                    self.jobs = np as <Microtask*>;
+                    self.jobs_cap = ncap;
+                } else { return; }
+            }
+        }
+        self.jobs[self.jobs_tail] = Microtask(
+            kind = kind, is_rejected = is_rejected, pad = 0, target_id = target_id, val = val
+        );
+        self.jobs_tail += 1;
+    }
+
+    const fn has_pending_jobs() -> bool {
+        return self.jobs_head < self.jobs_tail;
+    }
+
+    fn dequeue_job(Microtask* out) -> bool {
+        if self.jobs_head >= self.jobs_tail { return false; }
+        *out = self.jobs[self.jobs_head];
+        self.jobs_head += 1;
+        if self.jobs_head == self.jobs_tail {
+            self.jobs_head = 0;
+            self.jobs_tail = 0;
+        }
+        return true;
+    }
+
+    // ─── Native O(1) Insertion-Ordered Map & Set Collections (Phase 4A) ───────
+
+    fn free_map_buffers(JsMap* mp) {
+        if let ent = mp->entries {
+            self.mem.free_sized(ent as <void*>, (mp->entries_cap as <usize>) * sizeof<MapEntry>());
+            mp->entries = null;
+        }
+        if let bk = mp->buckets {
+            self.mem.free_sized(bk as <void*>, (mp->buckets_cap as <usize>) * sizeof<i32>());
+            mp->buckets = null;
+        }
+        mp->entries_len = 0; mp->entries_cap = 0;
+        mp->buckets_cap = 0; mp->size = 0;
+    }
+
+    fn new_map_obj(bool is_set) -> u32 {
+        if self.mem.oom { return 0; }
+        u32 mid = 0;
+        if self.free_map != FREE_NONE {
+            mid = self.free_map;
+            self.free_map = self.maps[mid].next_free;
+        } else {
+            if self.maps_len + 1 > self.maps_cap {
+                u32 ncap = self.maps_cap == 0 ? 16 : self.maps_cap * 2;
+                if let np = self.mem.realloc_sized(self.maps as <void*>, (self.maps_cap as <usize>) * sizeof<JsMap>(), (ncap as <usize>) * sizeof<JsMap>()) {
+                    self.maps = np as <JsMap*>;
+                    self.maps_cap = ncap;
+                } else { return 0; }
+            }
+            mid = self.maps_len;
+            self.maps_len += 1;
+        }
+        self.maps[mid] = JsMap(
+            entries = null, entries_len = 0, entries_cap = 0, size = 0,
+            buckets = null, buckets_cap = 0, is_set = is_set ? 1 : 0,
+            gc_mark = 0, gc_alive = 1, pad = 0, next_free = FREE_NONE
+        );
+        u32 oid = self.new_object();
+        if self.mem.oom { return 0; }
+        JsObject* o = &self.objs[oid];
+        o->special_kind = is_set ? OBJ_KIND_SET : OBJ_KIND_MAP;
+        o->native_ptr = (mid as <usize>) as <void*?>;
+        return oid;
+    }
+
+    const fn map_hash_key(const SharedModule* m, JsVal k) -> u32 {
+        if val_is_str(k) {
+            u32 raw = val_as_u32(k);
+            if (raw & STR_SHARED_BIT) != 0 {
+                return m->atoms[raw & (~STR_SHARED_BIT)].hash;
+            }
+            return self.strs[raw].hash;
+        }
+        if val_is_i32(k) {
+            u32 x = val_as_u32(k);
+            x = (x ^ (x >> 16)) * 0x45d9f3bu;
+            return x ^ (x >> 16);
+        }
+        if val_is_f64(k) {
+            f64 d = val_raw_f64(k);
+            if d == 0.0 { return 0u; }
+            if d != d { return 0x7FF80000u; }
+            if d >= -2147483648.0 && d <= 2147483647.0 {
+                i32 iv = d as <i32>;
+                if (iv as <f64>) == d {
+                    u32 x = iv as <u32>;
+                    x = (x ^ (x >> 16)) * 0x45d9f3bu;
+                    return x ^ (x >> 16);
+                }
+            }
+            u64 bits = k;
+            u32 lo = (bits & 0xFFFFFFFFull) as <u32>;
+            u32 hi = (bits >> 32) as <u32>;
+            return (lo ^ hi) * 2654435761u;
+        }
+        u32 lo = (k & 0xFFFFFFFFull) as <u32>;
+        u32 hi = (k >> 32) as <u32>;
+        return (lo ^ (hi * 31u)) * 2654435761u;
+    }
+
+    const fn map_keys_equal(const SharedModule* m, JsVal a, JsVal b) -> bool {
+        if a == b { return true; }
+        if val_is_str(a) && val_is_str(b) {
+            u32 ra = val_as_u32(a); u32 rb = val_as_u32(b);
+            if ((ra & STR_SHARED_BIT) != 0) && ((rb & STR_SHARED_BIT) != 0) { return false; }
+            const u8*? ap = null; u32 alen = 0;
+            const u8*? bp = null; u32 blen = 0;
+            if (ra & STR_SHARED_BIT) != 0 { ap = m->atom_ptr(ra & (~STR_SHARED_BIT)); alen = m->atom_len(ra & (~STR_SHARED_BIT)); }
+            else { ap = self.strs[ra].data as <const u8*>; alen = self.strs[ra].len; }
+            if (rb & STR_SHARED_BIT) != 0 { bp = m->atom_ptr(rb & (~STR_SHARED_BIT)); blen = m->atom_len(rb & (~STR_SHARED_BIT)); }
+            else { bp = self.strs[rb].data as <const u8*>; blen = self.strs[rb].len; }
+            if alen != blen { return false; }
+            return alen == 0 || memcmp(ap as <const void*>, bp as <const void*>, alen as <usize>) == 0;
+        }
+        if val_is_num(a) && val_is_num(b) {
+            f64 da = val_as_f64(a); f64 db = val_as_f64(b);
+            if da != da && db != db { return true; }
+            return da == db;
+        }
+        return false;
+    }
+
+    fn map_rehash(JsMap* mp, u32 new_bcap) {
+        void*? bp = self.mem.alloc((new_bcap as <usize>) * sizeof<i32>());
+        if bp == null { return; }
+        i32* nb = bp as <i32*>;
+        for (u32 i = 0; i < new_bcap; i++) { nb[i] = -1; }
+        if let old_b = mp->buckets {
+            self.mem.free_sized(old_b as <void*>, (mp->buckets_cap as <usize>) * sizeof<i32>());
+        }
+        mp->buckets = nb;
+        mp->buckets_cap = new_bcap;
+
+        u32 mask = new_bcap - 1;
+        u32 w = 0;
+        for (u32 r = 0; r < mp->entries_len; r++) {
+            if mp->entries[r].alive != 0 {
+                if w != r { mp->entries[w] = mp->entries[r]; }
+                u32 idx = mp->entries[w].hash & mask;
+                while nb[idx] != -1 { idx = (idx + 1) & mask; }
+                nb[idx] = w as <i32>;
+                w += 1;
+            }
+        }
+        mp->entries_len = w;
+    }
+
+    fn map_find_entry(const SharedModule* m, JsMap* mp, JsVal key, u32 h) -> i32 {
+        if mp->buckets_cap == 0 || mp->size == 0 { return -1; }
+        u32 mask = mp->buckets_cap - 1;
+        u32 idx = h & mask;
+        i32* bk = mp->buckets as <i32*>;
+        while true {
+            i32 ei = bk[idx];
+            if ei == -1 { return -1; }
+            if ei >= 0 {
+                MapEntry* e = &mp->entries[ei as <u32>];
+                if e->alive != 0 && e->hash == h && self.map_keys_equal(m, e->key, key) {
+                    return ei;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+        return -1;
+    }
+
+    fn map_set(const SharedModule* m, u32 mid, JsVal key, JsVal val) {
+        if self.mem.oom || mid >= self.maps_len { return; }
+        JsMap* mp = &self.maps[mid];
+        u32 h = self.map_hash_key(m, key);
+        i32 existing = self.map_find_entry(m, mp, key, h);
+        if existing >= 0 {
+            mp->entries[existing as <u32>].val = val;
+            return;
+        }
+        if mp->buckets_cap == 0 || (mp->entries_len + 1) * 2 >= mp->buckets_cap {
+            u32 ncap = mp->buckets_cap == 0 ? 16 : (mp->size * 4 > mp->buckets_cap ? mp->buckets_cap * 2 : mp->buckets_cap);
+            if ncap < 16 { ncap = 16; }
+            self.map_rehash(mp, ncap);
+            if self.mem.oom { return; }
+        }
+        if mp->entries_len + 1 > mp->entries_cap {
+            u32 ecap = mp->entries_cap == 0 ? 8 : mp->entries_cap * 2;
+            if let np = self.mem.realloc_sized(mp->entries as <void*>, (mp->entries_cap as <usize>) * sizeof<MapEntry>(), (ecap as <usize>) * sizeof<MapEntry>()) {
+                mp->entries = np as <MapEntry*>;
+                mp->entries_cap = ecap;
+            } else { return; }
+        }
+        u32 ei = mp->entries_len;
+        mp->entries[ei] = MapEntry(key = key, val = val, alive = 1, pad0 = 0, pad1 = 0, hash = h);
+        mp->entries_len += 1;
+        mp->size += 1;
+
+        u32 mask = mp->buckets_cap - 1;
+        u32 idx = h & mask;
+        i32* bk = mp->buckets as <i32*>;
+        while bk[idx] >= 0 { idx = (idx + 1) & mask; }
+        bk[idx] = ei as <i32>;
+    }
+
+    fn map_get(const SharedModule* m, u32 mid, JsVal key) -> JsVal {
+        if mid >= self.maps_len { return JS_UNDEFINED; }
+        JsMap* mp = &self.maps[mid];
+        u32 h = self.map_hash_key(m, key);
+        i32 ei = self.map_find_entry(m, mp, key, h);
+        return ei >= 0 ? mp->entries[ei as <u32>].val : JS_UNDEFINED;
+    }
+
+    fn map_has(const SharedModule* m, u32 mid, JsVal key) -> bool {
+        if mid >= self.maps_len { return false; }
+        JsMap* mp = &self.maps[mid];
+        u32 h = self.map_hash_key(m, key);
+        return self.map_find_entry(m, mp, key, h) >= 0;
+    }
+
+    fn map_delete(const SharedModule* m, u32 mid, JsVal key) -> bool {
+        if mid >= self.maps_len { return false; }
+        JsMap* mp = &self.maps[mid];
+        if mp->buckets_cap == 0 || mp->size == 0 { return false; }
+        u32 h = self.map_hash_key(m, key);
+        u32 mask = mp->buckets_cap - 1;
+        u32 idx = h & mask;
+        i32* bk = mp->buckets as <i32*>;
+        while true {
+            i32 ei = bk[idx];
+            if ei == -1 { return false; }
+            if ei >= 0 {
+                MapEntry* e = &mp->entries[ei as <u32>];
+                if e->alive != 0 && e->hash == h && self.map_keys_equal(m, e->key, key) {
+                    e->alive = 0;
+                    e->key = JS_UNDEFINED;
+                    e->val = JS_UNDEFINED;
+                    bk[idx] = -2;
+                    mp->size -= 1;
+                    return true;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+        return false;
+    }
+
+    fn map_clear(u32 mid) {
+        if mid >= self.maps_len { return; }
+        JsMap* mp = &self.maps[mid];
+        mp->entries_len = 0;
+        mp->size = 0;
+        if let bk = mp->buckets {
+            for (u32 i = 0; i < mp->buckets_cap; i++) { bk[i] = -1; }
+        }
+    }
+
+    fn obj_spread_from(u32 dst_oid, u32 src_oid) {
+        if self.mem.oom || dst_oid >= self.objs_len || src_oid >= self.objs_len { return; }
+        u32[64] atoms;
+        u16[64] slots;
+        u32 n = 0;
+        u32 cur = self.objs[src_oid].shape_id;
+        while cur != 0 && n < 64 {
+            Shape* s = &self.shapes[cur];
+            atoms[n] = s->atom_id;
+            slots[n] = s->slot_idx;
+            n += 1;
+            cur = s->parent_id;
+        }
+        i32 k = (n as <i32>) - 1;
+        while k >= 0 {
+            JsVal v = self.obj_read_slot(&self.objs[src_oid], slots[k as <u32>]);
+            self.obj_set_prop_direct(dst_oid, atoms[k as <u32>], v);
+            if self.mem.oom { return; }
+            k -= 1;
+        }
+    }
+
+    // ─── Shapes, Prototype Chain Lookup & Monomorphic IC ──────────────────────
+
+    const fn shape_lookup(u32 shape_id, u32 atom_id) -> i32 {
+        u32 cur = shape_id;
+        while cur != 0 {
+            Shape* s = &self.shapes[cur];
+            if s->atom_id == atom_id { return s->slot_idx as <i32>; }
+            cur = s->parent_id;
+        }
+        return -1;
+    }
+
+    fn edge_ht_rehash(u32 ncap) {
+        if let np = self.mem.alloc((ncap as <usize>) * sizeof<u32>()) {
+            u32* nht = np as <u32*>;
+            for (u32 i = 0; i < ncap; i++) { nht[i] = 0xFFFFFFFFu; }
+            u32 mask = ncap - 1;
+            for (u32 i = 0; i < self.edges_len; i++) {
+                u32 h = (self.edges[i].from_shape * 2654435761u) ^ (self.edges[i].atom_id * 2246822519u);
+                u32 slot = h & mask;
+                while nht[slot] != 0xFFFFFFFFu { slot = (slot + 1) & mask; }
+                nht[slot] = i;
+            }
+            if let old = self.edge_ht {
+                self.mem.free_sized(old as <void*>, (self.edge_ht_cap as <usize>) * sizeof<u32>());
+            }
+            self.edge_ht = nht;
+            self.edge_ht_cap = ncap;
+        }
+    }
+
+    fn shape_transition(u32 from_shape, u32 atom_id) -> (u32, u16) {
+        u32 h = (from_shape * 2654435761u) ^ (atom_id * 2246822519u);
+        if self.edge_ht != null && self.edge_ht_cap > 0 {
+            u32 mask = self.edge_ht_cap - 1;
+            u32 slot = h & mask;
+            while self.edge_ht[slot] != 0xFFFFFFFFu {
+                ShapeEdge* e = &self.edges[self.edge_ht[slot]];
+                if e->from_shape == from_shape && e->atom_id == atom_id {
+                    return (e->to_shape, e->slot_idx);
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        if self.shapes_len + 1 > self.shapes_cap {
+            u32 ncap = self.shapes_cap * 2;
+            if let np = self.mem.realloc_sized(self.shapes as <void*>, (self.shapes_cap as <usize>) * sizeof<Shape>(), (ncap as <usize>) * sizeof<Shape>()) {
+                self.shapes = np as <Shape*>;
+                self.shapes_cap = ncap;
+            } else { return (from_shape, 0 as <u16>); }
+        }
+        u16 new_slot = self.shapes[from_shape].prop_count;
+        u32 new_shape_id = self.shapes_len;
+        self.shapes[new_shape_id] = Shape(
+            parent_id = from_shape, atom_id = atom_id,
+            slot_idx = new_slot, prop_count = new_slot + 1
+        );
+        self.shapes_len += 1;
+
+        if self.edges_len + 1 > self.edges_cap {
+            u32 ncap = self.edges_cap == 0 ? 32 : self.edges_cap * 2;
+            if let np = self.mem.realloc_sized(self.edges as <void*>, (self.edges_cap as <usize>) * sizeof<ShapeEdge>(), (ncap as <usize>) * sizeof<ShapeEdge>()) {
+                self.edges = np as <ShapeEdge*>;
+                self.edges_cap = ncap;
+            } else { return (new_shape_id, new_slot); }
+        }
+        u32 eid = self.edges_len;
+        self.edges[eid] = ShapeEdge(
+            from_shape = from_shape, atom_id = atom_id,
+            to_shape = new_shape_id, slot_idx = new_slot
+        );
+        self.edges_len += 1;
+        if (self.edges_len + 1) * 2 > self.edge_ht_cap {
+            u32 ncap = self.edge_ht_cap == 0 ? 64 : self.edge_ht_cap * 2;
+            while ncap < (self.edges_len + 1) * 2 { ncap *= 2; }
+            self.edge_ht_rehash(ncap);
+        } else if self.edge_ht != null {
+            u32 mask = self.edge_ht_cap - 1;
+            u32 slot = h & mask;
+            while self.edge_ht[slot] != 0xFFFFFFFFu { slot = (slot + 1) & mask; }
+            self.edge_ht[slot] = eid;
+        }
+        return (new_shape_id, new_slot);
+    }
+
+    fn obj_read_slot(JsObject* o, u16 slot) -> JsVal {
+        if (slot as <u32>) < OBJ_INLINE_SLOTS { return o->inline_slots[slot]; }
+        u16 ov_idx = slot - (OBJ_INLINE_SLOTS as <u16>);
+        if ov_idx < o->overflow_cap && o->overflow != null { return o->overflow[ov_idx]; }
+        return JS_UNDEFINED;
+    }
+
+    fn obj_write_slot(JsObject* o, u16 slot, JsVal v) {
+        if (slot as <u32>) < OBJ_INLINE_SLOTS { o->inline_slots[slot] = v; return; }
+        u16 ov_idx = slot - (OBJ_INLINE_SLOTS as <u16>);
+        if ov_idx >= o->overflow_cap {
+            u16 ncap = o->overflow_cap == 0 ? 8 : o->overflow_cap * 2;
+            while ncap <= ov_idx { ncap *= 2; }
+            if let np = self.mem.realloc_sized(o->overflow as <void*>, (o->overflow_cap as <usize>) * sizeof<JsVal>(), (ncap as <usize>) * sizeof<JsVal>()) {
+                o->overflow = np as <JsVal*>;
+                for (u16 i = o->overflow_cap; i < ncap; i++) { o->overflow[i] = JS_UNDEFINED; }
+                o->overflow_cap = ncap;
+            } else { return; }
+        }
+        o->overflow[ov_idx] = v;
+    }
+
+    fn obj_set_prop_direct(u32 obj_id, u32 atom_id, JsVal v) {
+        if self.mem.oom || obj_id >= self.objs_len { return; }
+        JsObject* o = &self.objs[obj_id];
+        if o->frozen != 0 { return; }
+        if o->aux != null {
+            if let d = self.obj_find_desc(obj_id, atom_id) {
+                if (d->flags & PROP_DELETED) != 0 {
+                    d->flags = PROP_DEFAULT;
+                } else if (d->flags & PROP_WRITABLE) == 0 && (d->flags & PROP_ACCESSOR) == 0 {
+                    return;
+                }
+            }
+        }
+        i32 slot = self.shape_lookup(o->shape_id, atom_id);
+        if slot >= 0 { self.obj_write_slot(o, slot as <u16>, v); return; }
+        if o->aux != null && o->aux->extensible == 0 { return; }
+        let (new_shape, new_slot) = self.shape_transition(o->shape_id, atom_id);
+        if self.mem.oom { return; }
+        o = &self.objs[obj_id];
+        o->shape_id = new_shape;
+        self.obj_write_slot(o, new_slot, v);
+    }
+
+    fn obj_get_prop_no_ic(u32 obj_id, u32 atom_id) -> JsVal {
+        u32 cur = obj_id;
+        u32 guard = 0;
+        while cur != NO_PROTO && cur < self.objs_len && guard < 32 {
+            JsObject* o = &self.objs[cur];
+            bool is_del = false;
+            if o->aux != null {
+                if let d = self.obj_find_desc(cur, atom_id) {
+                    if (d->flags & PROP_DELETED) != 0 { is_del = true; }
+                }
+            }
+            if !is_del {
+                i32 slot = self.shape_lookup(o->shape_id, atom_id);
+                if slot >= 0 { return self.obj_read_slot(o, slot as <u16>); }
+            }
+            cur = o->proto_obj;
+            guard += 1;
+        }
+        return JS_UNDEFINED;
+    }
+
+    fn obj_get_prop_slow(u32 obj_id, u32 atom_id, IcEntry* ic) -> JsVal {
+        if obj_id >= self.objs_len { return JS_UNDEFINED; }
+        JsObject* recv = &self.objs[obj_id];
+        bool can_ic = (recv->aux == null);
+        bool recv_del = false;
+        if recv->aux != null {
+            if let d = self.obj_find_desc(obj_id, atom_id) {
+                if (d->flags & PROP_DELETED) != 0 { recv_del = true; }
+            }
+        }
+        if !recv_del {
+            i32 slot = self.shape_lookup(recv->shape_id, atom_id);
+            if slot >= 0 {
+                if can_ic {
+                    ic->shape_id = recv->shape_id;
+                    ic->proto_guard = recv->proto_obj;
+                    ic->holder_obj = NO_PROTO;
+                    ic->slot_idx = slot as <u16>;
+                }
+                return self.obj_read_slot(recv, slot as <u16>);
+            }
+        }
+        u32 cur = recv->proto_obj;
+        u32 guard = 0;
+        while cur != NO_PROTO && cur < self.objs_len && guard < 32 {
+            JsObject* po = &self.objs[cur];
+            if po->aux != null { can_ic = false; }
+            bool pdel = false;
+            if po->aux != null {
+                if let d = self.obj_find_desc(cur, atom_id) {
+                    if (d->flags & PROP_DELETED) != 0 { pdel = true; }
+                }
+            }
+            if !pdel {
+                i32 pslot = self.shape_lookup(po->shape_id, atom_id);
+                if pslot >= 0 {
+                    if can_ic {
+                        ic->shape_id = recv->shape_id;
+                        ic->proto_guard = recv->proto_obj;
+                        ic->holder_obj = cur;
+                        ic->slot_idx = pslot as <u16>;
+                    }
+                    return self.obj_read_slot(po, pslot as <u16>);
+                }
+            }
+            cur = po->proto_obj;
+            guard += 1;
+        }
+        return JS_UNDEFINED;
+    }
+
+    fn obj_set_prop_slow(u32 obj_id, u32 atom_id, JsVal v, IcEntry* ic) {
+        if self.mem.oom || obj_id >= self.objs_len { return; }
+        JsObject* o = &self.objs[obj_id];
+        if o->frozen != 0 { return; }
+        bool can_ic = (o->aux == null);
+        if o->aux != null {
+            if let d = self.obj_find_desc(obj_id, atom_id) {
+                if (d->flags & PROP_DELETED) != 0 { d->flags = PROP_DEFAULT; }
+                else if (d->flags & PROP_WRITABLE) == 0 && (d->flags & PROP_ACCESSOR) == 0 { return; }
+            }
+        }
+        u32 cur_shape = o->shape_id;
+        i32 slot = self.shape_lookup(cur_shape, atom_id);
+        if slot >= 0 {
+            if can_ic {
+                ic->shape_id = cur_shape;
+                ic->holder_obj = NO_PROTO;
+                ic->slot_idx = slot as <u16>;
+            }
+            self.obj_write_slot(o, slot as <u16>, v);
+            return;
+        }
+        if o->aux != null && o->aux->extensible == 0 { return; }
+        let (new_shape, new_slot) = self.shape_transition(cur_shape, atom_id);
+        if self.mem.oom { return; }
+        o = &self.objs[obj_id];
+        o->shape_id = new_shape;
+        if can_ic {
+            ic->holder_obj = NO_PROTO;
+            ic->trans_from = cur_shape;
+            ic->trans_to = new_shape;
+            ic->trans_slot = new_slot;
+        }
+        self.obj_write_slot(o, new_slot, v);
+    }
+
+    // ─── Iterative Mark-Sweep GC with Host External Trace & Finalizer Hooks ───
+
+    fn gc_push(JsVal v) {
+        if self.mark_sp + 1 > self.mark_cap {
+            u32 ncap = self.mark_cap == 0 ? 1024 : self.mark_cap * 2;
+            if let np = self.mem.realloc_sized(self.mark_stack as <void*>, (self.mark_cap as <usize>) * sizeof<JsVal>(), (ncap as <usize>) * sizeof<JsVal>()) {
+                self.mark_stack = np as <JsVal*>;
+                self.mark_cap = ncap;
+            } else { return; }
+        }
+        self.mark_stack[self.mark_sp] = v;
+        self.mark_sp += 1;
+    }
+
+    fn gc_mark_val(JsVal v) {
+        if val_is_obj(v) {
+            u32 id = val_as_u32(v);
+            if id < self.objs_len && self.objs[id].gc_alive != 0 && self.objs[id].gc_mark == 0 {
+                self.objs[id].gc_mark = 1;
+                self.gc_push(v);
+            }
+        } else if val_is_arr(v) {
+            u32 id = val_as_u32(v);
+            if id < self.arrs_len && self.arrs[id].gc_alive != 0 && self.arrs[id].gc_mark == 0 {
+                self.arrs[id].gc_mark = 1;
+                self.gc_push(v);
+            }
+        } else if val_is_typed(v) {
+            u32 id = val_as_u32(v);
+            if id < self.typeds_len && self.typeds[id].gc_alive != 0 && self.typeds[id].gc_mark == 0 {
+                self.typeds[id].gc_mark = 1;
+                if self.typeds[id].buf_id != FREE_NONE { self.gc_push(v); }
+            }
+        } else if val_is_str(v) {
+            u32 raw = val_as_u32(v);
+            if (raw & STR_SHARED_BIT) == 0 && raw < self.strs_len && self.strs[raw].gc_alive != 0 {
+                self.strs[raw].gc_mark = 1;
+            }
+        } else if val_is_closure(v) {
+            u32 id = val_as_u32(v) & (~FUNC_CLOSURE_BIT);
+            if id < self.closures_len && self.closures[id].gc_alive != 0 && self.closures[id].gc_mark == 0 {
+                self.closures[id].gc_mark = 1;
+                self.gc_push(v);
+            }
+        } else if val_is_class(v) {
+            u32 cid = val_as_u32(v) & (~FUNC_CLASS_BIT);
+            if cid < self.classes_len && self.classes[cid].proto_obj != NO_PROTO {
+                self.gc_mark_val(val_obj(self.classes[cid].proto_obj));
+            }
+        } else if val_is_promise(v) {
+            u32 pid = val_as_u32(v);
+            if pid < self.promises_len && self.promises[pid].gc_alive != 0 && self.promises[pid].gc_mark == 0 {
+                self.promises[pid].gc_mark = 1;
+                self.gc_push(v);
+            }
+        } else if val_is_resolver(v) {
+            u32 pid = val_as_u32(v) & FUNC_RESOLVER_ID_MASK;
+            self.gc_mark_val(val_promise(pid));
+        }
+    }
+
+    fn gc_mark_async_frame(u32 aid) {
+        if aid >= self.async_frames_len { return; }
+        JsAsyncFrame* af = &self.async_frames[aid];
+        if af->gc_alive == 0 || af->gc_mark != 0 { return; }
+        af->gc_mark = 1;
+        self.gc_mark_val(val_promise(af->result_promise));
+        self.gc_mark_val(af->this_val);
+        if af->closure_id != FREE_NONE {
+            self.gc_mark_val(val_closure(af->closure_id));
+        }
+        if let sr = af->saved_regs {
+            for (u8 i = 0; i < af->saved_reg_count; i++) {
+                self.gc_mark_val(sr[i]);
+            }
+        }
+    }
+
+    fn gc_mark_reaction(u32 rid) {
+        if rid >= self.reactions_len { return; }
+        PromiseReaction* rx = &self.reactions[rid];
+        if rx->gc_alive == 0 || rx->gc_mark != 0 { return; }
+        rx->gc_mark = 1;
+        if rx->target_promise != FREE_NONE {
+            self.gc_mark_val(val_promise(rx->target_promise));
+        }
+        self.gc_mark_val(rx->on_fulfilled);
+        self.gc_mark_val(rx->on_rejected);
+        if rx->kind == REACT_ASYNC_RESUME {
+            self.gc_mark_async_frame(rx->aux_id);
+        } else if rx->kind == REACT_ALL {
+            u32 asid = rx->aux_id;
+            if asid < self.all_states_len && self.all_states[asid].gc_alive != 0 && self.all_states[asid].gc_mark == 0 {
+                self.all_states[asid].gc_mark = 1;
+                self.gc_mark_val(val_arr(self.all_states[asid].arr_id));
+                self.gc_mark_val(val_promise(self.all_states[asid].out_promise));
+            }
+        }
+    }
+
+    fn gc_drain_mark_stack() {
+        for (u32 c = 0; c < self.classes_len; c++) {
+            if self.classes[c].proto_obj != NO_PROTO {
+                self.gc_mark_val(val_obj(self.classes[c].proto_obj));
+            }
+            if self.classes[c].static_obj != NO_PROTO {
+                self.gc_mark_val(val_obj(self.classes[c].static_obj));
+            }
+            self.gc_mark_val(self.classes[c].ctor_fn);
+        }
+        // Trace Symbols descriptions, host native prop objects, and external C host GC pins!
+        for (u32 s = 0; s < self.symbols_len; s++) {
+            self.gc_mark_val(self.symbols[s].desc);
+        }
+        for (u32 hn = 0; hn < self.host_native_count; hn++) {
+            if self.host_natives[hn].prop_obj != NO_PROTO {
+                self.gc_mark_val(val_obj(self.host_natives[hn].prop_obj));
+            }
+        }
+        if let pp = self.proto_props {
+            for (u32 i = 0; i < self.proto_props_cap; i++) {
+                if pp[i] != NO_PROTO {
+                    self.gc_mark_val(val_obj(pp[i]));
+                }
+            }
+        }
+        // Trial-deletion cycle breaking for QuickJS-style host wrappers (e.g. detached DOM subtrees):
+        // Subtract internal edges reported by host `gc_mark` from `ext_pins` refcounts so only
+        // true external roots (`refcount > gc_int_refs`) act as GC roots; internal cycles are traced
+        // normally from reachable parents and collected when detached!
+        for (u32 ep = 0; ep < self.ext_pins_len; ep++) {
+            self.ext_pins[ep].gc_int_refs = 0;
+        }
+        if self.host_class_count > 0 {
+            for (u32 oi = 0; oi < self.objs_len; oi++) {
+                JsObject* ho = &self.objs[oi];
+                if ho->gc_alive != 0 && ho->native_class_id > 0 && ho->native_class_id <= self.host_class_count && ho->native_ptr != null {
+                    HostClassEntry* hc = &self.host_classes[(ho->native_class_id - 1) as <u32>];
+                    if let tf = hc->trace_fn {
+                        tf(hc->opaque, ho->native_ptr, host_count_trampoline, (&self) as <void*>);
+                    }
+                }
+            }
+        }
+        for (u32 ep = 0; ep < self.ext_pins_len; ep++) {
+            if self.ext_pins[ep].refcount > self.ext_pins[ep].gc_int_refs {
+                self.gc_mark_val(self.ext_pins[ep].val);
+            }
+        }
+        // Trace all pending microtasks as GC roots
+        for (u32 j = self.jobs_head; j < self.jobs_tail; j++) {
+            Microtask* mt = &self.jobs[j];
+            self.gc_mark_val(mt->val);
+            if mt->kind == JOB_REACTION {
+                self.gc_mark_reaction(mt->target_id);
+            } else if mt->kind == JOB_ASYNC_RESUME {
+                self.gc_mark_async_frame(mt->target_id);
+            }
+        }
+        while self.mark_sp > 0 {
+            self.mark_sp -= 1;
+            JsVal v = self.mark_stack[self.mark_sp];
+            if val_is_obj(v) {
+                JsObject* o = &self.objs[val_as_u32(v)];
+                if o->proto_obj != NO_PROTO {
+                    self.gc_mark_val(val_obj(o->proto_obj));
+                }
+                if let ax = o->aux {
+                    if o->special_kind != OBJ_KIND_WEAKREF {
+                        self.gc_mark_val(ax->aux_val0);
+                    }
+                    self.gc_mark_val(ax->aux_val1);
+                    self.gc_mark_val(ax->aux_val2);
+                    for (u32 di = 0; di < ax->descs_len; di++) {
+                        if (ax->descs[di].flags & PROP_ACCESSOR) != 0 {
+                            self.gc_mark_val(ax->descs[di].getter);
+                            self.gc_mark_val(ax->descs[di].setter);
+                        }
+                    }
+                }
+                // Trace C host wrapper outgoing JS edges (e.g. DOM listeners, child wrappers)!
+                if o->native_class_id > 0 && o->native_class_id <= self.host_class_count {
+                    HostClassEntry* hc = &self.host_classes[(o->native_class_id - 1) as <u32>];
+                    if let tf = hc->trace_fn {
+                        tf(hc->opaque, o->native_ptr, host_mark_trampoline, (&self) as <void*>);
+                    }
+                }
+                // Trace Map / Set collection entries
+                if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_SET
+                    || o->special_kind == OBJ_KIND_WEAKMAP || o->special_kind == OBJ_KIND_WEAKSET {
+                    u32 mid = (o->native_ptr as <usize>) as <u32>;
+                    if mid < self.maps_len && self.maps[mid].gc_alive != 0 && self.maps[mid].gc_mark == 0 {
+                        self.maps[mid].gc_mark = 1;
+                        JsMap* mp = &self.maps[mid];
+                        for (u32 mi = 0; mi < mp->entries_len; mi++) {
+                            if mp->entries[mi].alive != 0 {
+                                self.gc_mark_val(mp->entries[mi].key);
+                                if mp->is_set == 0 { self.gc_mark_val(mp->entries[mi].val); }
+                            }
+                        }
+                    }
+                }
+                u16 nprops = self.shapes[o->shape_id].prop_count;
+                u32 inline_n = (nprops as <u32>) < OBJ_INLINE_SLOTS ? (nprops as <u32>) : OBJ_INLINE_SLOTS;
+                for (u32 i = 0; i < inline_n; i++) { self.gc_mark_val(o->inline_slots[i]); }
+                if (nprops as <u32>) > OBJ_INLINE_SLOTS && o->overflow != null {
+                    u32 ov_n = (nprops as <u32>) - OBJ_INLINE_SLOTS;
+                    if ov_n > (o->overflow_cap as <u32>) { ov_n = o->overflow_cap as <u32>; }
+                    for (u32 i = 0; i < ov_n; i++) { self.gc_mark_val(o->overflow[i]); }
+                }
+            } else if val_is_typed(v) {
+                JsTypedArray* t = &self.typeds[val_as_u32(v)];
+                if t->buf_id != FREE_NONE { self.gc_mark_val(val_typed(t->buf_id)); }
+            } else if val_is_arr(v) {
+                JsArray* a = &self.arrs[val_as_u32(v)];
+                if a->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(a->prop_obj)); }
+                for (u32 i = 0; i < a->len; i++) { self.gc_mark_val(a->data[i]); }
+            } else if val_is_closure(v) {
+                JsClosure* c = &self.closures[val_as_u32(v) & (~FUNC_CLOSURE_BIT)];
+                if c->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(c->prop_obj)); }
+                if c->upval_count > 0 {
+                    u32* uarr = c->upval_ptr();
+                    for (u16 i = 0; i < c->upval_count; i++) {
+                        u32 uid = uarr[i];
+                        if uid < self.upvals_len && self.upvals[uid].gc_alive != 0 {
+                            self.upvals[uid].gc_mark = 1;
+                            if !self.upvals[uid].is_open {
+                                self.gc_mark_val(self.upvals[uid].closed_val);
+                            }
+                        }
+                    }
+                }
+            } else if val_is_promise(v) {
+                JsPromise* p = &self.promises[val_as_u32(v)];
+                self.gc_mark_val(p->result);
+                u32 rid = p->reactions_head;
+                while rid != FREE_NONE && rid < self.reactions_len {
+                    self.gc_mark_reaction(rid);
+                    rid = self.reactions[rid].next_reaction;
+                }
+            }
+        }
+    }
+
+    fn gc_sweep() {
+        u32 live = 0;
+        for (u32 i = 0; i < self.objs_len; i++) {
+            JsObject* o = &self.objs[i];
+            if o->gc_alive != 0 {
+                if o->gc_mark != 0 {
+                    // Clear WeakRef target if target was not marked
+                    if o->special_kind == OBJ_KIND_WEAKREF && o->aux != null {
+                        JsVal tv = o->aux->aux_val0;
+                        if val_is_obj(tv) {
+                            u32 tid = val_as_u32(tv);
+                            if tid < self.objs_len && self.objs[tid].gc_mark == 0 {
+                                o->aux->aux_val0 = JS_UNDEFINED;
+                            }
+                        }
+                    }
+                    o->gc_mark = 0; live += 1;
+                } else {
+                    self.finalize_host_object(o);
+                    self.free_obj_aux(o);
+                    if let ov = o->overflow {
+                        self.mem.free_sized(ov as <void*>, (o->overflow_cap as <usize>) * sizeof<JsVal>());
+                        o->overflow = null;
+                    }
+                    o->overflow_cap = 0; o->gc_alive = 0;
+                    o->next_free = self.free_obj; self.free_obj = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.arrs_len; i++) {
+            JsArray* a = &self.arrs[i];
+            if a->gc_alive != 0 {
+                if a->gc_mark != 0 { a->gc_mark = 0; live += 1; }
+                else {
+                    if let d = a->data {
+                        self.mem.free_sized(d as <void*>, (a->cap as <usize>) * sizeof<JsVal>());
+                        a->data = null;
+                    }
+                    a->len = 0; a->cap = 0; a->gc_alive = 0;
+                    a->next_free = self.free_arr; self.free_arr = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.typeds_len; i++) {
+            JsTypedArray* t = &self.typeds[i];
+            if t->gc_alive != 0 {
+                if t->gc_mark != 0 { t->gc_mark = 0; live += 1; }
+                else {
+                    if t->owns_data != 0 {
+                        if let d = t->data {
+                            self.mem.free_sized(d as <void*>, t->byte_len as <usize>);
+                            t->data = null;
+                        }
+                    } else {
+                        t->data = null;
+                    }
+                    t->len = 0; t->byte_len = 0; t->gc_alive = 0;
+                    t->next_free = self.free_typed; self.free_typed = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.strs_len; i++) {
+            LocalStr* s = &self.strs[i];
+            if s->gc_alive != 0 {
+                if s->gc_mark != 0 { s->gc_mark = 0; live += 1; }
+                else {
+                    if let d = s->data {
+                        self.mem.free_sized(d as <void*>, s->cap as <usize>);
+                        s->data = null;
+                    }
+                    s->len = 0; s->cap = 0; s->gc_alive = 0;
+                    s->next_free = self.free_str; self.free_str = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.closures_len; i++) {
+            JsClosure* c = &self.closures[i];
+            if c->gc_alive != 0 {
+                if c->gc_mark != 0 { c->gc_mark = 0; live += 1; }
+                else {
+                    if let u = c->upval_ids {
+                        self.mem.free_sized(u as <void*>, (c->upval_count as <usize>) * sizeof<u32>());
+                        c->upval_ids = null;
+                    }
+                    c->upval_count = 0; c->gc_alive = 0;
+                    c->next_free = self.free_clo; self.free_clo = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.upvals_len; i++) {
+            JsUpval* u = &self.upvals[i];
+            if u->gc_alive != 0 {
+                if u->gc_mark != 0 || u->is_open { u->gc_mark = 0; live += 1; }
+                else {
+                    u->gc_alive = 0;
+                    u->next_free = self.free_upval; self.free_upval = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.promises_len; i++) {
+            JsPromise* p = &self.promises[i];
+            if p->gc_alive != 0 {
+                if p->gc_mark != 0 { p->gc_mark = 0; live += 1; }
+                else {
+                    p->gc_alive = 0;
+                    p->reactions_head = FREE_NONE; p->reactions_tail = FREE_NONE;
+                    p->result = JS_UNDEFINED;
+                    p->next_free = self.free_promise; self.free_promise = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.reactions_len; i++) {
+            PromiseReaction* r = &self.reactions[i];
+            if r->gc_alive != 0 {
+                if r->gc_mark != 0 { r->gc_mark = 0; live += 1; }
+                else {
+                    r->gc_alive = 0;
+                    r->next_reaction = FREE_NONE;
+                    r->next_free = self.free_reaction; self.free_reaction = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.all_states_len; i++) {
+            JsPromiseAllState* al = &self.all_states[i];
+            if al->gc_alive != 0 {
+                if al->gc_mark != 0 { al->gc_mark = 0; live += 1; }
+                else {
+                    al->gc_alive = 0;
+                    al->next_free = self.free_all_state; self.free_all_state = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.async_frames_len; i++) {
+            JsAsyncFrame* af = &self.async_frames[i];
+            if af->gc_alive != 0 {
+                if af->gc_mark != 0 { af->gc_mark = 0; live += 1; }
+                else {
+                    self.free_async_frame_buffers(af);
+                    af->gc_alive = 0;
+                    af->next_free = self.free_async_frame; self.free_async_frame = i;
+                }
+            }
+        }
+        for (u32 i = 0; i < self.maps_len; i++) {
+            JsMap* mp = &self.maps[i];
+            if mp->gc_alive != 0 {
+                if mp->gc_mark != 0 { mp->gc_mark = 0; live += 1; }
+                else {
+                    self.free_map_buffers(mp);
+                    mp->gc_alive = 0;
+                    mp->next_free = self.free_map; self.free_map = i;
+                }
+            }
+        }
+        self.live_objects = live;
+        self.alloc_since_gc = 0;
+        self.gc_runs += 1;
+        u32 next_thr = live * 2;
+        if next_thr < 24576 { next_thr = 24576; }
+        self.gc_threshold = next_thr;
+    }
+
+    const fn byte_footprint() -> usize {
+        return self.mem.live_bytes;
+    }
+}

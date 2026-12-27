@@ -1,0 +1,408 @@
+/*
+ * Pure C11 Host Embedding Acceptance Test for XJS (Aster Integration Contract)
+ * projects/xjs/tests/c_host_test.c
+ *
+ * Verifies 5 critical Aster requirements with ZERO CX dependencies:
+ *   1. Custom host allocator accounting: live_bytes == 0 && live_blocks == 0 after destroy
+ *   2. Tight memory budget (256 KiB) OOM containment without crash or memory leak
+ *   3. Cross-boundary DOM Wrapper + self-capturing JS listener cycle GC reclamation & finalizer
+ *   4. Zero-copy TypedArray raw byte pointer access from C host functions (Canvas/RingBuffer)
+ *   5. Bidirectional JS -> C -> JS re-entrant callbacks & exception propagation across C/JS boundary
+ */
+
+#include "xjs.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ─── 1. Strict Budget & Zero-Leak Test Allocator (mirrors Aster test_memory.h) ── */
+typedef struct TestAlloc {
+    size_t live_bytes;
+    size_t peak_bytes;
+    size_t live_blocks;
+    size_t total_allocs;
+} TestAlloc;
+
+static void *ta_alloc(void *opaque, size_t size) {
+    TestAlloc *a = (TestAlloc *)opaque;
+    void *p = malloc(size);
+    if (!p) return NULL;
+    a->live_bytes += size;
+    a->live_blocks += 1;
+    a->total_allocs += 1;
+    if (a->live_bytes > a->peak_bytes) a->peak_bytes = a->live_bytes;
+    return p;
+}
+
+static void *ta_realloc(void *opaque, void *ptr, size_t old_size, size_t new_size) {
+    TestAlloc *a = (TestAlloc *)opaque;
+    if (!ptr) return ta_alloc(opaque, new_size);
+    void *np = realloc(ptr, new_size);
+    if (!np) return NULL;
+    a->live_bytes = a->live_bytes - old_size + new_size;
+    if (a->live_bytes > a->peak_bytes) a->peak_bytes = a->live_bytes;
+    return np;
+}
+
+static void ta_free(void *opaque, void *ptr, size_t old_size) {
+    TestAlloc *a = (TestAlloc *)opaque;
+    if (!ptr) return;
+    assert(a->live_bytes >= old_size);
+    assert(a->live_blocks > 0);
+    a->live_bytes -= old_size;
+    a->live_blocks -= 1;
+    free(ptr);
+}
+
+static XjsConfig make_cfg(TestAlloc *ta, size_t limit) {
+    XjsConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.allocator.opaque  = ta;
+    cfg.allocator.alloc   = ta_alloc;
+    cfg.allocator.realloc = ta_realloc;
+    cfg.allocator.free    = ta_free;
+    cfg.memory_limit      = limit;
+    cfg.quiet_print       = false;
+    return cfg;
+}
+
+/* ─── 2. Simulated Aster DOM Node Wrapper with Self-Capturing JS Listener ─── */
+typedef struct DomNode {
+    int     id;
+    int     clicks;
+    XjsVal  on_click_cb; /* Owned JS closure held inside C struct -> MUST be traced by GC! */
+} DomNode;
+
+typedef struct DomHostState {
+    uint16_t class_id;
+    int      finalized_count;
+} DomHostState;
+
+static void dom_trace(void *opaque, void *native_ptr, XjsMarkFn mark, void *mark_ctx) {
+    (void)opaque;
+    DomNode *n = (DomNode *)native_ptr;
+    if (n && !xjs_is_undefined(n->on_click_cb)) {
+        mark(mark_ctx, n->on_click_cb);
+    }
+}
+
+static void dom_finalizer(void *opaque, void *native_ptr) {
+    DomHostState *st = (DomHostState *)opaque;
+    DomNode *n = (DomNode *)native_ptr;
+    if (n) {
+        free(n);
+        st->finalized_count += 1;
+    }
+}
+
+/* JS method: node.onClick(fn) */
+static XjsVal dom_set_onclick(XjsVm *vm, void *user_data, XjsVal this_val, int argc, const XjsVal *argv) {
+    DomHostState *st = (DomHostState *)user_data;
+    DomNode *n = (DomNode *)xjs_get_native_ptr(vm, this_val, st->class_id);
+    assert(n != NULL);
+    if (argc >= 1 && xjs_is_function(argv[0])) {
+        n->on_click_cb = argv[0];
+    }
+    return xjs_undefined();
+}
+
+/* JS method: node.dispatchClick(delta) -> C re-entrantly calls JS closure! */
+static XjsVal dom_dispatch_click(XjsVm *vm, void *user_data, XjsVal this_val, int argc, const XjsVal *argv) {
+    DomHostState *st = (DomHostState *)user_data;
+    DomNode *n = (DomNode *)xjs_get_native_ptr(vm, this_val, st->class_id);
+    assert(n != NULL);
+    if (!xjs_is_function(n->on_click_cb)) return xjs_i32(0);
+
+    XjsVal out = xjs_undefined();
+    XjsVal arg0 = argc >= 1 ? argv[0] : xjs_i32(1);
+    XjsStatus st_rc = xjs_call(vm, n->on_click_cb, this_val, 1, &arg0, &out);
+    if (st_rc == XJS_ERR_EXCEPTION) {
+        /* Exception stays pending on VM and unwinds into outer JS try/catch! */
+        return xjs_undefined();
+    }
+    assert(st_rc == XJS_OK);
+    return out;
+}
+
+/* JS native: sumBytes(uint8Array) -> Zero-copy C read of JS TypedArray! */
+static XjsVal host_sum_bytes(XjsVm *vm, void *user_data, XjsVal this_val, int argc, const XjsVal *argv) {
+    (void)user_data; (void)this_val;
+    if (argc < 1 || !xjs_is_typed_array(argv[0])) {
+        xjs_throw(vm, xjs_string(vm, "expected TypedArray", 19));
+        return xjs_undefined();
+    }
+    size_t blen = 0;
+    uint8_t *ptr = xjs_typed_data(vm, argv[0], &blen);
+    assert(ptr != NULL);
+    int32_t sum = 0;
+    for (size_t i = 0; i < blen; i++) {
+        sum += ptr[i];
+    }
+    return xjs_i32(sum);
+}
+
+static void test_dom_cycle_gc_and_callbacks(void) {
+    printf("[c_host_test] 1. Custom allocator + DOM Wrapper self-capturing cycle GC + C<->JS callbacks...\n");
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024); /* Aster 8 MiB budget */
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm != NULL);
+
+    DomHostState dom_st = {0};
+    dom_st.class_id = xjs_register_host_class(vm, &dom_st, dom_trace, dom_finalizer);
+    assert(dom_st.class_id == 1);
+
+    XjsVal fn_on       = xjs_new_native_function(vm, dom_set_onclick, &dom_st);
+    XjsVal fn_dispatch = xjs_new_native_function(vm, dom_dispatch_click, &dom_st);
+
+    /* Create a native DomNode wrapped as JS object */
+    DomNode *raw_node = (DomNode *)calloc(1, sizeof(DomNode));
+    raw_node->id = 42;
+    raw_node->on_click_cb = xjs_undefined();
+    XjsVal js_node = xjs_new_host_object(vm, dom_st.class_id, raw_node);
+    assert(xjs_obj_set(vm, js_node, "clicks", xjs_i32(0)));
+    assert(xjs_obj_set(vm, js_node, "onClick", fn_on));
+    assert(xjs_obj_set(vm, js_node, "dispatchClick", fn_dispatch));
+    assert(xjs_set_global(vm, "btn", js_node));
+
+    /* JS installs a self-capturing closure: DomNode (C) -> closure (JS) -> btn (JS) -> DomNode (C)! */
+    const char *s1 =
+        "let target = btn;"
+        "target.onClick(delta => { target.clicks += delta; return target.clicks; });"
+        "btn.dispatchClick(5) + btn.dispatchClick(7);";
+    XjsVal r1 = xjs_undefined();
+    assert(xjs_eval(vm, s1, strlen(s1), &r1) == XJS_OK);
+    assert(xjs_as_i32(r1) == 17); /* 5 + 12 = 17 */
+
+    /* Trigger GC while global `btn` is still rooted: DomNode AND its traced closure MUST survive! */
+    xjs_gc_collect(vm);
+    assert(dom_st.finalized_count == 0);
+
+    /* Verify closure survived GC and still works! */
+    const char *s2 = "btn.dispatchClick(3);";
+    XjsVal r2 = xjs_undefined();
+    assert(xjs_eval(vm, s2, strlen(s2), &r2) == XJS_OK);
+    assert(xjs_as_i32(r2) == 15); /* 12 + 3 = 15 */
+
+    /* Drop global root -> now only the C<->JS cycle remains -> GC MUST collect & finalize DomNode! */
+    assert(xjs_set_global(vm, "btn", xjs_null()));
+    xjs_gc_collect(vm);
+    assert(dom_st.finalized_count == 1);
+
+    XjsStats st;
+    xjs_stats(vm, &st);
+    printf("  -> cycle reclaimed! finalized=%d, peak=%zu KB, gc_runs=%u\n",
+           dom_st.finalized_count, st.peak_bytes / 1024, st.gc_runs);
+
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    printf("  -> host allocator verified: live_bytes=0, live_blocks=0 (peak=%zu KB)\n", ta.peak_bytes / 1024);
+}
+
+static void test_zero_copy_typed_array_and_exceptions(void) {
+    printf("[c_host_test] 2. Zero-copy TypedArray C access & cross-boundary exception propagation...\n");
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm != NULL);
+
+    assert(xjs_set_global(vm, "sumBytes", xjs_new_native_function(vm, host_sum_bytes, NULL)));
+
+    const char *s1 =
+        "const buf = new Uint8Array(1024);"
+        "for (let i = 0; i < 1024; i++) buf[i] = i & 255;"
+        "sumBytes(buf);";
+    XjsVal r1 = xjs_undefined();
+    assert(xjs_eval(vm, s1, strlen(s1), &r1) == XJS_OK);
+    /* 4 * (0 + 1 + ... + 255) = 4 * 32640 = 130560 */
+    assert(xjs_as_i32(r1) == 130560);
+
+    /* C host throws an exception -> caught inside JS try/catch! */
+    const char *s2 = "let msg = ''; try { sumBytes(123); } catch (e) { msg = e; } msg;";
+    XjsVal r2 = xjs_undefined();
+    assert(xjs_eval(vm, s2, strlen(s2), &r2) == XJS_OK);
+    size_t mlen = 0;
+    const char *ms = xjs_as_cstr(vm, r2, &mlen);
+    assert(ms != NULL && mlen == 19 && strcmp(ms, "expected TypedArray") == 0);
+
+    /* Uncaught JS TypeError -> inspected cleanly by C host! */
+    const char *s3 = "throw new TypeError('bad host arg');";
+    assert(xjs_eval(vm, s3, strlen(s3), NULL) == XJS_ERR_EXCEPTION);
+    assert(xjs_has_exception(vm));
+    XjsVal exc = xjs_get_exception(vm);
+    XjsVal emsg = xjs_obj_get(vm, exc, "message");
+    const char *es = xjs_as_cstr(vm, emsg, &mlen);
+    assert(es != NULL && strcmp(es, "bad host arg") == 0);
+    xjs_clear_exception(vm);
+    assert(!xjs_has_exception(vm));
+
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    printf("  -> zero-copy TypedArray sum=130560 & bidirectional exceptions OK (0 leaks)\n");
+}
+
+static void test_tight_budget_oom_containment(void) {
+    printf("[c_host_test] 3. Tight 256 KiB memory budget OOM containment (Aster 8 MiB gate)...\n");
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 256 * 1024); /* Strict 256 KiB cap */
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm != NULL);
+
+    /* Deliberately retain arrays so GC cannot free them -> must hit XJS_ERR_OOM cleanly! */
+    const char *oom_script =
+        "const hold = [];"
+        "for (let i = 0; i < 10000; i++) {"
+        "  hold.push(new Uint8Array(4096));"
+        "}"
+        "hold.length;";
+    XjsStatus rc = xjs_eval(vm, oom_script, strlen(oom_script), NULL);
+    assert(rc == XJS_ERR_OOM);
+
+    XjsStats st;
+    xjs_stats(vm, &st);
+    assert(st.oom_triggered == true);
+    assert(ta.peak_bytes <= 256 * 1024);
+    printf("  -> OOM cleanly contained! status=XJS_ERR_OOM, peak=%zu B <= limit=%zu B\n",
+           ta.peak_bytes, st.memory_limit);
+
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    printf("  -> post-OOM teardown verified: live_bytes=0, live_blocks=0!\n");
+}
+
+/* ─── Simulated Aster Async C11 Fetch / Event Loop ──────────────────────── */
+typedef struct {
+    XjsVal pending_promises[8];
+    int32_t pending_ids[8];
+    int count;
+} FetchQueue;
+
+static void fetch_queue_trace(void *opaque, void *native_ptr, XjsMarkFn mark, void *mark_ctx) {
+    (void)opaque;
+    FetchQueue *fq = (FetchQueue *)native_ptr;
+    for (int i = 0; i < fq->count; i++) {
+        mark(mark_ctx, fq->pending_promises[i]);
+    }
+}
+
+static XjsVal host_fetch(XjsVm *vm, void *user_data, XjsVal this_val, int argc, const XjsVal *argv) {
+    (void)this_val;
+    FetchQueue *fq = (FetchQueue *)user_data;
+    assert(fq->count < 8);
+    int32_t id = argc >= 1 ? xjs_as_i32(argv[0]) : 0;
+    XjsVal p = xjs_new_promise(vm);
+    assert(xjs_is_promise(p));
+    fq->pending_promises[fq->count] = p;
+    fq->pending_ids[fq->count] = id;
+    fq->count += 1;
+    return p;
+}
+
+static void test_host_async_event_loop(void) {
+    printf("[c_host_test] 4. Host-driven Promise / async-await event loop + suspended-frame GC...\n");
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm != NULL);
+
+    FetchQueue fq = {0};
+    uint16_t fq_cls = xjs_register_host_class(vm, NULL, fetch_queue_trace, NULL);
+    assert(fq_cls == 1);
+    assert(xjs_set_global(vm, "__hostFetchQueue", xjs_new_host_object(vm, fq_cls, &fq)));
+    assert(xjs_set_global(vm, "hostFetch", xjs_new_native_function(vm, host_fetch, &fq)));
+
+    const char *src =
+        "async function loadPage() {"
+        "  const box = { mt: 0 };"
+        "  queueMicrotask(() => { box.mt += 1; });"
+        "  const a = await hostFetch(10);"
+        "  const b = await hostFetch(20);"
+        "  let errBonus = 0;"
+        "  try {"
+        "    await hostFetch(-1);"
+        "  } catch (e) {"
+        "    errBonus = e === '404' ? 5 : -100;"
+        "  }"
+        "  return a + b + errBonus + box.mt;"
+        "}"
+        "const pagePromise = loadPage();"
+        "pagePromise;";
+
+    XjsVal p_res = xjs_undefined();
+    assert(xjs_eval(vm, src, strlen(src), &p_res) == XJS_OK);
+    assert(xjs_is_promise(p_res));
+    assert(xjs_promise_state(vm, p_res) == 0); /* still pending on hostFetch(10) */
+    assert(fq.count == 1 && fq.pending_ids[0] == 10);
+
+    /* Root p_res via global `pagePromise`, run GC while async frame is suspended! */
+    xjs_gc_collect(vm);
+
+    /* Tick 1: host completes fetch(10) -> 100 */
+    assert(xjs_promise_resolve(vm, fq.pending_promises[0], xjs_i32(100)));
+    assert(xjs_has_pending_jobs(vm));
+    assert(xjs_drain_microtasks(vm) == XJS_OK);
+    assert(!xjs_has_pending_jobs(vm));
+    assert(fq.count == 2 && fq.pending_ids[1] == 20);
+    assert(xjs_promise_state(vm, p_res) == 0);
+
+    /* Run GC again mid-flight between two awaits */
+    xjs_gc_collect(vm);
+
+    /* Tick 2: host completes fetch(20) -> 200 */
+    assert(xjs_promise_resolve(vm, fq.pending_promises[1], xjs_i32(200)));
+    assert(xjs_drain_microtasks(vm) == XJS_OK);
+    assert(fq.count == 3 && fq.pending_ids[2] == -1);
+    assert(xjs_promise_state(vm, p_res) == 0);
+
+    /* Tick 3: host rejects fetch(-1) -> '404', caught by JS try/catch inside async fn! */
+    assert(xjs_promise_reject(vm, fq.pending_promises[2], xjs_string(vm, "404", 3)));
+    assert(xjs_drain_microtasks(vm) == XJS_OK);
+
+    /* Final promise must now be fulfilled with 100 + 200 + 5 + 1 = 306! */
+    assert(xjs_promise_state(vm, p_res) == 1);
+    assert(xjs_as_i32(xjs_promise_result(vm, p_res)) == 306);
+
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    printf("  -> async event loop resolved=306 (incl. queueMicrotask) across 3 host ticks + mid-suspend GC (0 leaks!)\n");
+}
+
+static void test_map_set_modern_es_gc_zero_leak(void) {
+    printf("[c_host_test] 5. Map/Set hash collections + destructuring/spread/templates GC zero-leak...\n");
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm != NULL);
+
+    const char *src =
+        "const m = new Map([['a', { v: 10 }], ['b', { v: 20 }]]);"
+        "for (let i = 0; i < 300; i++) m.set(`k_${i}`, { v: i });"
+        "m.delete('a');"
+        "const s = new Set([1, 2, 2, 3, 4]);"
+        "let total = 0;"
+        "for (const [k, obj] of m) { total += (obj?.v ?? 0); }"
+        "for (const x of s) { total += x; }"
+        "const [first, ...rest] = [5, 6, 7];"
+        "total + first + rest.length + m.size;";
+
+    XjsVal r = xjs_undefined();
+    assert(xjs_eval(vm, src, strlen(src), &r) == XJS_OK);
+    /* b=20 + sum(0..299)=44850 + set(1+2+3+4=10) + first(5) + rest.length(2) + m.size(301) = 45188 */
+    assert(xjs_as_i32(r) == 45188);
+
+    xjs_gc_collect(vm);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    printf("  -> Map/Set + templates/spread/for-of verified result=45188 (live_bytes=0, live_blocks=0!)\n");
+}
+
+int main(void) {
+    test_dom_cycle_gc_and_callbacks();
+    test_zero_copy_typed_array_and_exceptions();
+    test_tight_budget_oom_containment();
+    test_host_async_event_loop();
+    test_map_set_modern_es_gc_zero_leak();
+    printf("[c_host_test] ALL PURE-C11 EMBEDDING TESTS PASSED!\n");
+    return 0;
+}

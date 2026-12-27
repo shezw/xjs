@@ -1,0 +1,26 @@
+# CX Language — projects/xjs/cx.toml
+
+[package]
+name = "xjs"
+version = "0.1.0"
+edition = "2026"
+
+[build]
+root = "src"
+entry = "src/main.cx"
+out = "build/xjs"
+
+[c]
+include_dirs = ["src", "include"]
+libs = ["pthread", "m"]
+flags = ["-w"]
+
+[[bin]]
+name = "xjs"
+entry = "src/main.cx"
+out = "build/xjs"
+
+[[bin]]
+name = "xjs-rt"
+entry = "src/runtime_main.cx"
+out = "build/xjs-rt"
