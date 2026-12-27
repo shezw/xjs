@@ -36,7 +36,19 @@ let u32 CC_LE = 13;
 //   x27 = 0xFFFF000000000000  (VAL_TAG_MASK)
 //   x28 = JitEnv* shared across nested native calls
 
+// The native frame caches object and array bases. Pool growth and GC
+// must resume in the VM before any mutation. Zero is not a boxed object.
+priv fn try_new_object(IsolateHeap* heap) -> JsVal {
+    if heap->mem.oom || heap->alloc_since_gc >= heap->gc_threshold { return 0; }
+    if heap->free_obj == FREE_NONE && heap->objs_len >= heap->objs_cap { return 0; }
+    return val_obj(heap->new_object());
+}
+
+pub type JitNewObjectFn = fn(IsolateHeap*) -> JsVal;
+
 pub struct JitEnv {
+    IsolateHeap*?  heap = null;
+    JitNewObjectFn? new_obj = null;
     const JsVal*?  consts = null;
     JsObject*?     objs = null;
     JsTypedArray*? typeds = null;
@@ -68,6 +80,12 @@ struct A64Buf {
     u32   len = 0;
     u32   cap = 0;
     bool  oom = false;
+
+    // A successful read leaves its value in x0 and in the VM register.
+    u32 next_pc = 0xFFFFFFFFu;
+    u32 read_reg = 0;
+    u32 read_jump = 0;
+    u32 read_alt = 0;
 
     fn emit(u32 w) -> u32 {
         if self.oom || self.len >= self.cap {
@@ -124,6 +142,25 @@ struct A64Buf {
         i32 off = (target as <i32>) - (at as <i32>);
         self.code[at] = 0x14000000u | ((off as <u32>) & 0x03FFFFFFu);
     }
+    fn finish_read(u32 rel, u32 dst, u32 jump, u32 alt = 0) {
+        self.patch_b(jump, self.len);
+        if alt != 0 { self.patch_b(alt, self.len); }
+        self.next_pc = rel + 1;
+        self.read_reg = dst;
+        self.read_jump = jump;
+        self.read_alt = alt;
+    }
+
+    fn load_receiver(u32 rel, u32 src) {
+        // Only the preceding read's success edges can skip the reload.
+        // OSR and explicit branches enter at the load, as usual.
+        self.ldr_x(0, 19, src * 8);
+        if self.next_pc == rel && self.read_reg == src {
+            self.patch_b(self.read_jump, self.len);
+            if self.read_alt != 0 { self.patch_b(self.read_alt, self.len); }
+        }
+    }
+
     fn patch_bcond(u32 at, u32 cond, u32 target) {
         if self.oom { return; }
         i32 off = (target as <i32>) - (at as <i32>);
@@ -183,6 +220,7 @@ struct A64Buf {
 
     // Loads & Stores
     fn ldr_x(u32 rt, u32 rn, u32 byte_off)  { _ = self.emit(0xF9400000u | (((byte_off >> 3) & 0xFFFu) << 10) | (rn << 5) | rt); }
+    fn str_w(u32 rt, u32 rn, u32 byte_off)  { _ = self.emit(0xB9000000u | (((byte_off >> 2) & 0xFFFu) << 10) | (rn << 5) | rt); }
     fn str_x(u32 rt, u32 rn, u32 byte_off)  { _ = self.emit(0xF9000000u | (((byte_off >> 3) & 0xFFFu) << 10) | (rn << 5) | rt); }
     fn ldr_w(u32 rt, u32 rn, u32 byte_off)  { _ = self.emit(0xB9400000u | (((byte_off >> 2) & 0xFFFu) << 10) | (rn << 5) | rt); }
     fn ldr_h(u32 rt, u32 rn, u32 byte_off)  { _ = self.emit(0x79400000u | (((byte_off >> 1) & 0xFFFu) << 10) | (rn << 5) | rt); }
@@ -210,7 +248,10 @@ struct A64Buf {
     fn adds_w(u32 rd, u32 rn, u32 rm)        { _ = self.emit(0x2B000000u | (rm << 16) | (rn << 5) | rd); }
     fn subs_w(u32 rd, u32 rn, u32 rm)        { _ = self.emit(0x6B000000u | (rm << 16) | (rn << 5) | rd); }
     fn smull(u32 rd, u32 rn, u32 rm)         { _ = self.emit(0x9B207C00u | (rm << 16) | (rn << 5) | rd); }
-    fn mul_x(u32 rd, u32 rn, u32 rm)         { _ = self.emit(0x9B007C00u | (rm << 16) | (rn << 5) | rd); }
+    // Pool indices occupy the low 32 bits of a tagged value.
+    fn umaddl(u32 rd, u32 rn, u32 rm, u32 base) {
+        _ = self.emit(0x9BA00000u | (rm << 16) | (base << 10) | (rn << 5) | rd);
+    }
     fn sxtw(u32 rd, u32 rn)                  { _ = self.emit(0x93407C00u | (rn << 5) | rd); }
     fn and_x(u32 rd, u32 rn, u32 rm)         { _ = self.emit(0x8A000000u | (rm << 16) | (rn << 5) | rd); }
     fn orr_x(u32 rd, u32 rn, u32 rm)         { _ = self.emit(0xAA000000u | (rm << 16) | (rn << 5) | rd); }
@@ -359,6 +400,8 @@ pub struct JitState {
     u32 off_uv_slot = 0;
     u32 off_ic_second_shape = 0;
     u32 off_ic_second_slot = 0;
+    u32 off_env_heap = 0;
+    u32 off_env_new_obj = 0;
     u32 off_env_regs = 0;
     u32 off_env_ics = 0;
 
@@ -435,6 +478,8 @@ pub struct JitState {
         self.off_env_globals  = ((&ev.globals) as <usize> - evb) as <u32>;
         self.off_env_globals_len = ((&ev.globals_len) as <usize> - evb) as <u32>;
         self.off_env_this     = ((&ev.this_val) as <usize> - evb) as <u32>;
+        self.off_env_heap     = ((&ev.heap) as <usize> - evb) as <u32>;
+        self.off_env_new_obj  = ((&ev.new_obj) as <usize> - evb) as <u32>;
         self.off_env_regs     = ((&ev.regs) as <usize> - evb) as <u32>;
         self.off_env_ics      = ((&ev.ics) as <usize> - evb) as <u32>;
     }
@@ -485,10 +530,10 @@ pub struct JitState {
             u32 ins = code[fp->code_off + i];
             u8 op = (ins & 0xFFu) as <u8>;
             switch op {
-                case OP_THIS, OP_SET_UPVAL, OP_SET_PROP, OP_SET_ELEM:
+                case OP_THIS, OP_SET_UPVAL, OP_SET_PROP, OP_SET_ELEM, OP_NEW_OBJ:
                     if nested { return false; }
                 case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_GET_GLOBAL,
-                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_NEG,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_JS_ADDI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE,
                      OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
@@ -633,7 +678,7 @@ pub struct JitState {
                     a.load_u64(0, VAL_TAG_PRIM | (rb as <u64>));
                     a.str_x(0, 19, ra * 8);
 
-                case OP_ADDI:
+                case OP_ADDI, OP_JS_ADDI:
                     i8 imm = ((ins >> 24) & 0xFFu) as <i8>;
                     a.ldr_x(0, 19, rb * 8);
                     a.and_x(9, 0, 27);
@@ -1081,20 +1126,29 @@ pub struct JitState {
                     a.emit_bail(rel);
                     a.patch_b(j_gdone, a.len);
 
+                case OP_NEW_OBJ:
+                    a.ldr_x(0, 28, self.off_env_heap);
+                    a.ldr_x(9, 28, self.off_env_new_obj);
+                    a.stp_pre(29, 30, -2);
+                    a.blr(9);
+                    a.ldp_post(29, 30, 2);
+                    u32 j_ok = a.emit_cbnz_x(0, 0);
+                    a.emit_bail(rel);
+                    a.patch_cbnz_x(j_ok, 0, a.len);
+                    a.str_x(0, 19, ra * 8);
+
                 case OP_GET_PROP:
                     // Compile-time Monomorphic IC Specialization: own inline slot OR direct prototype inline slot!
                     if ic_base != null && rc < (fp->ic_count as <u32>) {
                         const IcEntry* ic = &ic_base[rc];
                         if ic->shape_id != 0xFFFFFFFFu && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
-                            a.ldr_x(0, 19, rb * 8);
+                            a.load_receiver(rel, rb);
                             a.and_x(9, 0, 27);
                             a.movz_x(10, 0xFFFAu, 3);
                             a.cmp_x(9, 10); // == VAL_TAG_OBJ
                             u32 jb1 = a.emit_bcond(CC_NE, 0);
-                            a.mov_w(0, 0);
                             a.load_u32(9, self.sz_obj);
-                            a.mul_x(9, 0, 9);
-                            a.add_x(9, 21, 9); // x9 = &objs[oid]
+                            a.umaddl(9, 0, 9, 21); // x9 = &objs[oid]
 
                             a.ldr_x(11, 9, self.off_obj_aux);
                             u32 jb_aux = a.emit_cbnz_x(11, 0);
@@ -1143,18 +1197,15 @@ pub struct JitState {
                             a.patch_bcond(jb_shape, CC_NE, a.len);
                             a.patch_bcond(jb_slot, CC_HS, a.len);
                             a.emit_bail(rel);
-                            a.patch_b(jd_second, a.len);
-                            a.patch_b(j_done, a.len);
+                            a.finish_read(rel, ra, j_done, jd_second);
                         } else if ic->shape_id != 0xFFFFFFFFu && ic->holder_obj != NO_PROTO && (ic->slot_idx & 0x8000u) == 0 && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
-                            a.ldr_x(0, 19, rb * 8);
+                            a.load_receiver(rel, rb);
                             a.and_x(9, 0, 27);
                             a.movz_x(10, 0xFFFAu, 3);
                             a.cmp_x(9, 10); // == VAL_TAG_OBJ
                             u32 jb1 = a.emit_bcond(CC_NE, 0);
-                            a.mov_w(0, 0);
                             a.load_u32(9, self.sz_obj);
-                            a.mul_x(9, 0, 9);
-                            a.add_x(9, 21, 9); // x9 = &objs[oid]
+                            a.umaddl(9, 0, 9, 21); // x9 = &objs[oid]
 
                             a.ldr_x(11, 9, self.off_obj_aux);
                             u32 jb_aux = a.emit_cbnz_x(11, 0);
@@ -1171,8 +1222,7 @@ pub struct JitState {
 
                             // Load holder prototype object & verify shape/aux/special
                             a.load_u32(9, self.sz_obj);
-                            a.mul_x(9, 12, 9);
-                            a.add_x(9, 21, 9); // x9 = &objs[holder_obj]
+                            a.umaddl(9, 12, 9, 21); // x9 = &objs[holder_obj]
                             a.ldr_x(11, 9, self.off_obj_aux);
                             u32 jb_haux = a.emit_cbnz_x(11, 0);
                             a.ldr_b(11, 9, self.off_obj_special);
@@ -1196,7 +1246,7 @@ pub struct JitState {
                             a.patch_cbnz(jb_hspc, 11, a.len);
                             a.patch_bcond(jb_hshp, CC_NE, a.len);
                             a.emit_bail(rel);
-                            a.patch_b(j_done, a.len);
+                            a.finish_read(rel, ra, j_done);
                         } else {
                             a.emit_bail(rel);
                         }
@@ -1205,19 +1255,22 @@ pub struct JitState {
                     }
 
                 case OP_SET_PROP:
-                    // Compile-time Monomorphic IC Specialization for own-property write (respects frozen!)
+                    // A new property changes shape. Only replay a known transition
+                    // on an ordinary object without a prototype or descriptors.
                     if ic_base != null && rc < (fp->ic_count as <u32>) {
                         const IcEntry* ic = &ic_base[rc];
-                        if ic->shape_id != 0xFFFFFFFFu && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
+                        bool own = ic->shape_id != 0xFFFFFFFFu && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS;
+                        bool transition = (ic->trans_from & IC_SECOND_SHAPE) == 0 && (ic->trans_slot as <u32>) < OBJ_INLINE_SLOTS;
+                        if ic->holder_obj == NO_PROTO && (own || transition) {
+                            u32 shape = own ? ic->shape_id : ic->trans_from;
+                            u32 slot = own ? (ic->slot_idx as <u32>) : (ic->trans_slot as <u32>);
                             a.ldr_x(0, 19, ra * 8);
                             a.and_x(9, 0, 27);
                             a.movz_x(10, 0xFFFAu, 3);
                             a.cmp_x(9, 10); // == VAL_TAG_OBJ
                             u32 jb1 = a.emit_bcond(CC_NE, 0);
-                            a.mov_w(0, 0);
                             a.load_u32(9, self.sz_obj);
-                            a.mul_x(9, 0, 9);
-                            a.add_x(9, 21, 9); // x9 = &objs[oid]
+                            a.umaddl(9, 0, 9, 21); // x9 = &objs[oid]
 
                             a.ldr_b(11, 9, self.off_obj_frozen);
                             u32 jb_frz = a.emit_cbnz(11, 0);
@@ -1227,16 +1280,25 @@ pub struct JitState {
                             u32 jb_spc = a.emit_cbnz(11, 0);
 
                             a.ldr_w(11, 9, self.off_obj_shape);
-                            if ic->shape_id < 4096 {
-                                a.cmp_w_imm(11, ic->shape_id);
+                            if shape < 4096 {
+                                a.cmp_w_imm(11, shape);
                             } else {
-                                a.load_u32(12, ic->shape_id);
+                                a.load_u32(12, shape);
                                 a.cmp_w(11, 12);
                             }
                             u32 jb2 = a.emit_bcond(CC_NE, 0);
 
+                            u32 jb_proto = 0;
+                            if !own {
+                                a.ldr_w(11, 9, self.off_obj_proto);
+                                a.load_u32(12, NO_PROTO);
+                                a.cmp_w(11, 12);
+                                jb_proto = a.emit_bcond(CC_NE, 0);
+                                a.load_u32(11, ic->trans_to);
+                                a.str_w(11, 9, self.off_obj_shape);
+                            }
                             a.ldr_x(1, 19, rb * 8);
-                            u32 slot_off = self.off_obj_slots + ((ic->slot_idx as <u32>) * 8);
+                            u32 slot_off = self.off_obj_slots + slot * 8;
                             a.str_x(1, 9, slot_off);
                             u32 j_done = a.emit_b(0);
 
@@ -1245,6 +1307,7 @@ pub struct JitState {
                             a.patch_cbnz_x(jb_aux, 11, a.len);
                             a.patch_cbnz(jb_spc, 11, a.len);
                             a.patch_bcond(jb2, CC_NE, a.len);
+                            if !own { a.patch_bcond(jb_proto, CC_NE, a.len); }
                             a.emit_bail(rel);
                             a.patch_b(j_done, a.len);
                         } else {
@@ -1262,13 +1325,11 @@ pub struct JitState {
                     } else {
                         a.ldr_x(0, 19, rb * 8);
                         a.and_x(9, 0, 27);
-                        a.mov_w(0, 0);
                         a.movz_x(10, 0xFFFBu, 3);
                         a.cmp_x(9, 10);
                         u32 j_typed = a.emit_bcond(CC_NE, 0);
                         a.load_u32(10, self.sz_arr);
-                        a.mul_x(10, 0, 10);
-                        a.add_x(10, 23, 10);
+                        a.umaddl(10, 0, 10, 23);
                         a.ldr_w(0, 10, self.off_arr_len);
                         u32 j_box = a.emit_b(0);
 
@@ -1277,8 +1338,7 @@ pub struct JitState {
                         a.cmp_x(9, 10);
                         u32 j_other = a.emit_bcond(CC_NE, 0);
                         a.load_u32(10, self.sz_ta);
-                        a.mul_x(10, 0, 10);
-                        a.add_x(10, 22, 10);
+                        a.umaddl(10, 0, 10, 22);
                         a.ldr_w(0, 10, self.off_ta_len);
 
                         a.patch_b(j_box, a.len);
@@ -1303,10 +1363,8 @@ pub struct JitState {
                     a.cmp_x(9, 10);
                     u32 j_not_arr = a.emit_bcond(CC_NE, 0);
                     // Path A: JsArray
-                    a.mov_w(0, 0);
                     a.load_u32(9, self.sz_arr);
-                    a.mul_x(9, 0, 9);
-                    a.add_x(9, 23, 9);
+                    a.umaddl(9, 0, 9, 23);
                     a.ldr_w(10, 9, self.off_arr_len);
                     a.cmp_w(1, 10);
                     u32 jb_arr_oob = a.emit_bcond(CC_HS, 0);
@@ -1321,10 +1379,8 @@ pub struct JitState {
                     a.movz_x(10, 0xFFFEu, 3); // VAL_TAG_TYPED
                     a.cmp_x(9, 10);
                     u32 jb_tag = a.emit_bcond(CC_NE, 0);
-                    a.mov_w(0, 0);
                     a.load_u32(9, self.sz_ta);
-                    a.mul_x(9, 0, 9);
-                    a.add_x(9, 22, 9); // x9 = &typeds[tid]
+                    a.umaddl(9, 0, 9, 22); // x9 = &typeds[tid]
                     a.ldr_w(10, 9, self.off_ta_len);
                     a.cmp_w(1, 10);
                     u32 jb_ta_oob = a.emit_bcond(CC_HS, 0);
@@ -1398,7 +1454,7 @@ pub struct JitState {
                     a.patch_bcond(jb_u32_hi, CC_LT, a.len);
                     a.emit_bail(rel);
 
-                    a.patch_b(j_done_arr, a.len);
+                    a.finish_read(rel, ra, j_done_arr);
                     a.patch_b(j_done_u8, a.len);
                     a.patch_b(j_done_u16, a.len);
                     a.patch_b(j_done_f32, a.len);
@@ -1419,10 +1475,8 @@ pub struct JitState {
                     a.cmp_x(9, 10);
                     u32 j_not_arr = a.emit_bcond(CC_NE, 0);
                     // Path A: JsArray
-                    a.mov_w(0, 0);
                     a.load_u32(9, self.sz_arr);
-                    a.mul_x(9, 0, 9);
-                    a.add_x(9, 23, 9);
+                    a.umaddl(9, 0, 9, 23);
                     a.ldr_w(10, 9, self.off_arr_len);
                     a.cmp_w(1, 10);
                     u32 jb_arr_oob = a.emit_bcond(CC_HS, 0);
@@ -1437,10 +1491,8 @@ pub struct JitState {
                     a.movz_x(10, 0xFFFEu, 3); // VAL_TAG_TYPED
                     a.cmp_x(9, 10);
                     u32 jb_tag = a.emit_bcond(CC_NE, 0);
-                    a.mov_w(0, 0);
                     a.load_u32(9, self.sz_ta);
-                    a.mul_x(9, 0, 9);
-                    a.add_x(9, 22, 9);
+                    a.umaddl(9, 0, 9, 22);
                     a.ldr_w(10, 9, self.off_ta_len);
                     a.cmp_w(1, 10);
                     u32 jb_ta_oob = a.emit_bcond(CC_HS, 0);
@@ -1530,8 +1582,7 @@ pub struct JitState {
                     a.ldr_w(9, 29, rb * 4);                // w9 = uid
                     a.ldr_x(10, 28, self.off_env_upvals);  // x10 = upvals*
                     a.load_u32(11, self.sz_uv);
-                    a.mul_x(9, 9, 11);
-                    a.add_x(9, 10, 9);                     // x9 = &upvals[uid]
+                    a.umaddl(9, 9, 11, 10);                     // x9 = &upvals[uid]
                     a.ldr_b(11, 9, self.off_uv_open);
                     u32 jb_open = a.emit_cbnz(11, 0);
                     a.ldr_x(0, 9, self.off_uv_closed);
@@ -1553,8 +1604,7 @@ pub struct JitState {
                     a.ldr_w(9, 29, ra * 4);                // w9 = uid (a is upval idx!)
                     a.ldr_x(10, 28, self.off_env_upvals);  // x10 = upvals*
                     a.load_u32(11, self.sz_uv);
-                    a.mul_x(9, 9, 11);
-                    a.add_x(9, 10, 9);                     // x9 = &upvals[uid]
+                    a.umaddl(9, 9, 11, 10);                     // x9 = &upvals[uid]
                     a.ldr_b(11, 9, self.off_uv_open);
                     u32 jb_open = a.emit_cbnz(11, 0);
                     a.ldr_x(0, 19, rb * 8);
@@ -1637,8 +1687,7 @@ pub struct JitState {
                     a.bic_w(0, 0, 9);
                     a.ldr_x(10, 28, self.off_env_closures);
                     a.load_u32(11, self.sz_clo);
-                    a.mul_x(11, 0, 11);
-                    a.add_x(10, 10, 11); // x10 = &closures[cid]
+                    a.umaddl(10, 0, 11, 10); // x10 = &closures[cid]
                     a.ldr_h(11, 10, self.off_clo_ucnt);
                     a.cmp_w_imm(11, CLO_INLINE_UPVALS);
                     u32 j_biguv = a.emit_bcond(CC_GT, 0);
@@ -1763,10 +1812,10 @@ pub struct JitState {
             u8 op = (ins & 0xFFu) as <u8>;
             switch op {
                 case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_THIS, OP_GET_GLOBAL,
-                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_NEG,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_JS_ADDI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE, OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
-                     OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM, OP_LEN,
+                     OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM, OP_LEN, OP_NEW_OBJ,
                      OP_GET_UPVAL, OP_SET_UPVAL,
                      OP_CALL_DIRECT, OP_CALL, OP_CALL_METHOD,
                      OP_SQRT, OP_ROUND, OP_FLOOR, OP_ABS,
@@ -1799,12 +1848,8 @@ pub struct JitState {
         u32 rel_pc,
         JsVal* R,
         const JsVal* regs,
-        JsObject*? objs,
+        IsolateHeap* heap,
         IcEntry*? ic_all,
-        JsArray*? arrs,
-        JsTypedArray*? typeds,
-        JsClosure*? closures,
-        JsUpval*? upvals,
         u32 cur_closure_id,
         const JsVal*? globals,
         u32 globals_len,
@@ -1850,24 +1895,26 @@ pub struct JitState {
         if rel_pc >= jp->code_len { return -1; }
 
         const u32*? cur_uv = null;
-        if cur_closure_id != 0xFFFFFFFFu && closures != null {
-            JsClosure* cl = &closures[cur_closure_id];
+        if cur_closure_id != 0xFFFFFFFFu && heap->closures != null {
+            JsClosure* cl = &heap->closures[cur_closure_id];
             if cl->upval_count > 0 {
                 cur_uv = cl->upval_ptr() as <const u32*>;
             }
         }
         JitEnv env;
         env.consts = m->consts;
-        env.objs = objs;
-        env.typeds = typeds;
-        env.arrs = arrs;
-        env.closures = closures;
-        env.upvals = upvals;
+        env.objs = heap->objs;
+        env.typeds = heap->typeds;
+        env.arrs = heap->arrs;
+        env.closures = heap->closures;
+        env.upvals = heap->upvals;
         env.fn_entries = self.fn_entries;
         env.fn_arities = self.fn_arities;
         env.globals = globals;
         env.globals_len = globals_len;
         env.this_val = cur_this;
+        env.heap = heap;
+        env.new_obj = try_new_object;
         env.regs = regs;
         env.ics = ic_all;
         JsVal prev_iv = loop_iv_reg != 0xFFFFFFFFu ? R[loop_iv_reg] : 0;
@@ -1878,7 +1925,9 @@ pub struct JitState {
             // Generic for-loops put their step before the body. A later
             // bailout PC alone does not prove the loop ran an iteration.
             bool made_progress = loop_iv_reg != 0xFFFFFFFFu && (bail_pc > loop_end || R[loop_iv_reg] != prev_iv);
-            if made_progress {
+            // A pool refill or GC is temporary, even in loops with no known IV.
+            bool refill = bail_pc < jp->code_len && ((m->code as <const u32*>)[m->protos[proto_idx].code_off + bail_pc] & 0xFFu) == OP_NEW_OBJ;
+            if made_progress || refill {
                 jp->bail_streak = 0;
             } else if jp->last_bail_pc == rel_pc {
                 jp->bail_streak += 1;
@@ -1918,12 +1967,8 @@ pub fn jit_arm64_dispatch(
     u32 rel_pc,
     JsVal* R,
     const JsVal* regs,
-    JsObject*? objs,
+    IsolateHeap* heap,
     IcEntry*? ic_all,
-    JsArray*? arrs,
-    JsTypedArray*? typeds,
-    JsClosure*? closures,
-    JsUpval*? upvals,
     u32 cur_closure_id,
     const JsVal*? globals,
     u32 globals_len,
@@ -1933,7 +1978,7 @@ pub fn jit_arm64_dispatch(
 ) -> i32 {
     if let p = ctx {
         JitState* js = p as <JitState*>;
-        return js->try_exec(m, proto_idx, rel_pc, R, regs, objs, ic_all, arrs, typeds, closures, upvals, cur_closure_id, globals, globals_len, cur_this, out_ret, stack_budget);
+        return js->try_exec(m, proto_idx, rel_pc, R, regs, heap, ic_all, cur_closure_id, globals, globals_len, cur_this, out_ret, stack_budget);
     }
     return -1;
 }

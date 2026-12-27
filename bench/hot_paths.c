@@ -35,6 +35,13 @@ static const Case cases[] = {
     {"one shape", 250000, 31866936, READ("true")},
     {"alternating", 250000, 31866936, READ("i&1")},
     {"grouped", 250000, 31866936, READ("i<128")},
+    {"eight fields deep", 250000, 31866936,
+        BENCH("let a=[];for(let i=0;i<256;i++){"
+            "a[i]={next:{next:{next:{next:{next:{next:{next:{x:i,y:i+1}}}}}}}};}",
+            "const limit=n;" SUM("a[i&255].next.next.next.next.next.next.next.x"))},
+    {"reuse object", 100000, 13092320,
+        BENCH("", "const limit=n;let p={x:0,y:0};let s=0;for(let i=0;i<limit;i++){"
+            "p.x=i&255;p.y=i&7;s+=p.x+p.y;}return s;")},
     {"allocate objects", 100000, 13092320,
         BENCH("", "const limit=n;let s=0;for(let i=0;i<limit;i++){"
             "let p={x:i&255,y:i&7};s+=p.x+p.y;}return s;")},
@@ -58,7 +65,7 @@ static void require(int ok, const Case *c, const char *engine) {
     }
 }
 
-static uint64_t run_xjs(const Case *c) {
+static uint64_t run_xjs(const Case *c, XjsStats *stats) {
     XjsVm *vm = xjs_vm_create(NULL);
     XjsVal fn, arg = xjs_i32(c->iterations);
     require(vm && xjs_eval(vm, c->source, strlen(c->source), &fn) == XJS_OK &&
@@ -74,6 +81,7 @@ static uint64_t run_xjs(const Case *c) {
                 (xjs_is_i32(out) ? xjs_as_i32(out) : xjs_as_f64(out)) == c->expected, c, "XJS");
         if (i >= 0) times[i] = elapsed;
     }
+    xjs_stats(vm, stats);  /* Includes setup, warmups and all five samples. */
     xjs_unpin(vm, fn);
     xjs_vm_destroy(vm);
     qsort(times, 5, sizeof(*times), compare);
@@ -107,11 +115,14 @@ static uint64_t run_qjs(const Case *c) {
 }
 
 int main(void) {
-    printf("%-18s %9s %9s %9s\n", "case", "XJS ms", "QJS ms", "QJS/XJS");
+    printf("%-18s %9s %9s %9s %12s %8s\n",
+           "case", "XJS ms", "QJS ms", "QJS/XJS", "XJS peak B", "XJS GCs");
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
-        uint64_t x = run_xjs(&cases[i]);
+        XjsStats stats;
+        uint64_t x = run_xjs(&cases[i], &stats);
         uint64_t q = run_qjs(&cases[i]);
-        printf("%-18s %9.3f %9.3f %8.2fx\n", cases[i].name, x / 1e6, q / 1e6, (double)q / x);
+        printf("%-18s %9.3f %9.3f %8.2fx %12zu %8u\n", cases[i].name, x / 1e6,
+               q / 1e6, (double)q / x, stats.peak_bytes, (unsigned)stats.gc_runs);
     }
     return 0;
 }

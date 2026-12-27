@@ -35,29 +35,34 @@ struct JsonWriter {
         self.len = 0;
     }
 
-    fn ensure(u32 extra) {
-        if self.buf == null || self.mem->oom { return; }
-        if self.len + extra + 1 > self.cap {
-            u32 ncap = self.cap * 2;
-            while ncap < self.len + extra + 1 { ncap *= 2; }
-            if let np = self.mem->realloc_sized(self.buf as <void*>, self.cap as <usize>, ncap as <usize>) {
-                self.buf = np as <u8*>;
-                self.cap = ncap;
-            }
+    // Reserve the trailing zero with every write. Large serialized strings
+    // keep this buffer after adoption, so bound their unused capacity.
+    fn ensure(u64 extra) -> bool {
+        if self.mem->oom || self.buf == null { return false; }
+        u64 need = (self.len as <u64>) + extra + 1;
+        if need <= (self.cap as <u64>) { return true; }
+        if need > 0xFFFFFFFFull { self.mem->oom = true; return false; }
+        u64 next = self.cap as <u64>;
+        while next < need {
+            next += next < 65536 ? next : next / 4;
         }
+        u32 ncap = (next > 0xFFFFFFFFull ? need : next) as <u32>;
+        if let np = self.mem->realloc_sized(self.buf as <void*>, self.cap as <usize>, ncap as <usize>) {
+            self.buf = np as <u8*>;
+            self.cap = ncap;
+            return true;
+        }
+        return false;
     }
 
     fn push_byte(u8 c) {
-        self.ensure(1);
-        if self.buf == null || self.len + 1 >= self.cap { return; }
+        if !self.ensure(1) { return; }
         self.buf[self.len] = c;
         self.len += 1;
     }
 
     fn push_bytes(const u8* p, u32 n) {
-        if n == 0 { return; }
-        self.ensure(n);
-        if self.buf == null || self.len + n >= self.cap { return; }
+        if n == 0 || !self.ensure(n as <u64>) { return; }
         memcpy((&self.buf[self.len]) as <void*>, p as <const void*>, n as <usize>);
         self.len += n;
     }
@@ -67,8 +72,7 @@ struct JsonWriter {
     }
 
     fn push_i32(i32 n) {
-        self.ensure(16);
-        if self.buf == null || self.len + 16 >= self.cap { return; }
+        if !self.ensure(16) { return; }
         if n == 0 {
             self.buf[self.len] = '0' as <u8>;
             self.len += 1;
@@ -95,8 +99,7 @@ struct JsonWriter {
     }
 
     fn push_escaped_str(const u8* p, u32 n) {
-        self.ensure(n + 2);
-        if self.buf == null || self.len + 2 >= self.cap { return; }
+        if !self.ensure((n as <u64>) + 2) { return; }
         self.buf[self.len] = '"' as <u8>;
         self.len += 1;
         // Fast scan: copy runs of clean ASCII bytes directly
@@ -119,6 +122,14 @@ struct JsonWriter {
                 }
                 start = i + 1;
             }
+        }
+        if start == 0 {
+            // The initial reservation includes both quotes for a clean span.
+            if n != 0 { memcpy((&self.buf[self.len]) as <void*>, p as <const void*>, n as <usize>); }
+            self.len += n;
+            self.buf[self.len] = '"' as <u8>;
+            self.len += 1;
+            return;
         }
         if n > start {
             self.push_bytes(&p[start], n - start);
@@ -218,11 +229,6 @@ pub fn xjs_json_stringify(IsolateHeap* h, const SharedModule* m, JsVal v) -> JsV
         h->mem.free_sized(w.buf as <void*>, w.cap as <usize>);
         return JS_UNDEFINED;
     }
-    w.ensure(1);
-    if w.buf == null || w.len >= w.cap {
-        h->mem.free_sized(w.buf as <void*>, w.cap as <usize>);
-        return JS_UNDEFINED;
-    }
     w.buf[w.len] = 0;
     u32 sid = h->adopt_local_str(w.buf as <u8*>, w.len, w.cap);
     return val_local_str(sid);
@@ -237,6 +243,25 @@ struct JsonParser {
     IsolateHeap*?       heap = null;
     const SharedModule*? mod = null;
     bool                has_error = false;
+    // One parse is synchronous and cannot collect. Keep only slot IDs,
+    // since the string pool can relocate. Zero denotes an empty entry.
+    u32[128]            short_strings;
+
+    fn short_string(const u8* bytes, u32 len) -> JsVal {
+        IsolateHeap* h = self.heap as <IsolateHeap*>;
+        u32 index = fnv1a_32(bytes, len) & 127u;
+        u32 prev = self.short_strings[index];
+        if prev != 0 {
+            LocalStr* s = &h->strs[prev - 1];
+            if s->len == len && memcmp(s->data as <const void*>, bytes as <const void*>, len as <usize>) == 0 {
+                return val_local_str(prev - 1);
+            }
+        }
+        u32 id = h->new_local_str(bytes, len);
+        if h->mem.oom { self.has_error = true; return JS_UNDEFINED; }
+        self.short_strings[index] = id + 1;
+        return val_local_str(id);
+    }
 
     fn skip_ws() {
         while self.pos < self.len {
@@ -383,6 +408,7 @@ struct JsonParser {
             if owned {
                 return val_local_str(h->adopt_local_str(p as <u8*>, sl, scap));
             }
+            if sl <= 32 { return self.short_string(p as <const u8*>, sl); }
             return val_local_str(h->new_local_str(p as <const u8*>, sl));
         }
 

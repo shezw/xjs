@@ -2482,7 +2482,7 @@ pub struct Compiler {
                             self.next_token();
                             i32 nk = self.cur.kind;
                             if nk == TK_SEMI || nk == TK_RPAREN || nk == TK_COMMA || nk == TK_RBRACE || nk == TK_RBRACK || nk == TK_COLON || nk == TK_EOF {
-                                _ = self.emit(enc_abc(OP_ADDI, lreg, lreg, imm8));
+                                _ = self.emit(enc_abc(OP_JS_ADDI, lreg, lreg, imm8));
                                 if dst != lreg { _ = self.emit(enc_abc(OP_MOV, dst, lreg, 0)); }
                                 return;
                             }
@@ -2659,7 +2659,7 @@ pub struct Compiler {
                     u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
                     self.next_token();
                     if self.cur.kind != TK_STAR && self.cur.kind != TK_SLASH && self.cur.kind != TK_PERCENT && self.cur.kind != TK_POW {
-                        _ = self.emit(enc_abc(OP_ADDI, dst, dst, (iv as <i8>) as <u8>));
+                        _ = self.emit(enc_abc(tk == TK_PLUS ? OP_JS_ADDI : OP_ADDI, dst, dst, (iv as <i8>) as <u8>));
                         continue;
                     }
                     self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;

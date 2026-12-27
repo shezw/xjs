@@ -23,7 +23,7 @@ pub let u32 VM_MAX_FRAMES     = 256;
 pub let u32 VM_MAX_TRY        = 64;
 pub let u32 NO_CLOSURE        = 0xFFFFFFFFu;
 
-pub type JitDispatchFn = fn(void*?, const SharedModule*, u32, u32, JsVal*, const JsVal*, JsObject*?, IcEntry*?, JsArray*?, JsTypedArray*?, JsClosure*?, JsUpval*?, u32, const JsVal*?, u32, JsVal, JsVal*, u32) -> i32;
+pub type JitDispatchFn = fn(void*?, const SharedModule*, u32, u32, JsVal*, const JsVal*, IsolateHeap*, IcEntry*?, u32, const JsVal*?, u32, JsVal, JsVal*, u32) -> i32;
 pub type JitDestroyFn  = fn(void*?);
 pub type InterruptFn   = fn(void*?) -> i32;
 
@@ -71,8 +71,7 @@ pub struct VmIsolate {
     TryHandler[64]       try_stack;
     u32                  try_depth = 0;
 
-    u32[256]             open_upvals;
-    u32                  open_upval_count = 0;
+    u32                  open_upval_head = FREE_NONE;
 
     u32[32]              active_asyncs;
     u32                  active_async_depth = 0;
@@ -153,7 +152,7 @@ pub struct VmIsolate {
         self.frame_depth = 0;
         self.reg_sp = 0;
         self.try_depth = 0;
-        self.open_upval_count = 0;
+        self.open_upval_head = FREE_NONE;
         self.active_async_depth = 0;
         self.ic_hits = 0;
         self.ic_misses = 0;
@@ -246,7 +245,7 @@ pub struct VmIsolate {
         if let p = self.globals  { self.heap.mem.free_sized(p as <void*>, (self.globals_len as <usize>) * sizeof<JsVal>()); self.globals = null; }
         self.ic_count = 0;
         self.globals_len = 0;
-        self.open_upval_count = 0;
+        self.open_upval_head = FREE_NONE;
         self.try_depth = 0;
         self.active_bin = null;
         self.heap.destroy();
@@ -264,45 +263,44 @@ pub struct VmIsolate {
 
     // ─── Upvalues & Safe-Point GC ─────────────────────────────────────────────
 
+    // Keep open captures in descending register order. Returning from a
+    // function only visits its own captures, even with many outer closures.
     fn capture_upval(u32 stack_slot) -> u32 {
-        for (u32 i = 0; i < self.open_upval_count; i++) {
-            u32 uid = self.open_upvals[i];
-            if self.heap.upvals[uid].stack_slot == stack_slot { return uid; }
+        u32 prev = FREE_NONE;
+        u32 cur = self.open_upval_head;
+        while cur != FREE_NONE {
+            JsUpval* u = &self.heap.upvals[cur];
+            if u->stack_slot == stack_slot { return cur; }
+            if u->stack_slot < stack_slot { break; }
+            prev = cur;
+            cur = u->next_id;
         }
+        // new_upval can relocate the pool. Only indices survive the call.
         u32 uid = self.heap.new_upval(stack_slot);
-        if self.open_upval_count < 256 {
-            self.open_upvals[self.open_upval_count] = uid;
-            self.open_upval_count += 1;
-        }
+        if self.heap.mem.oom { return FREE_NONE; }
+        self.heap.upvals[uid].next_id = cur;
+        if prev == FREE_NONE { self.open_upval_head = uid; }
+        else { self.heap.upvals[prev].next_id = uid; }
         return uid;
     }
 
     fn has_open_upval_ge(u32 from_slot) -> bool {
-        for (u32 i = 0; i < self.open_upval_count; i++) {
-            u32 uid = self.open_upvals[i];
-            if self.heap.upvals[uid].stack_slot >= from_slot { return true; }
-        }
-        return false;
+        return self.open_upval_head != FREE_NONE && self.heap.upvals[self.open_upval_head].stack_slot >= from_slot;
     }
 
     fn close_upvals(u32 from_slot) {
-        JsVal* regs = self.regs as <JsVal*>;
-        u32 i = 0;
-        while i < self.open_upval_count {
-            u32 uid = self.open_upvals[i];
-            JsUpval* u = &self.heap.upvals[uid];
-            if u->stack_slot >= from_slot {
-                u->closed_val = regs[u->stack_slot];
-                u->is_open = false;
-                self.open_upval_count -= 1;
-                self.open_upvals[i] = self.open_upvals[self.open_upval_count];
-            } else {
-                i += 1;
-            }
+        while self.open_upval_head != FREE_NONE {
+            JsUpval* u = &self.heap.upvals[self.open_upval_head];
+            if u->stack_slot < from_slot { break; }
+            self.open_upval_head = u->next_id;
+            u->next_id = FREE_NONE;
+            u->closed_val = self.regs[u->stack_slot];
+            u->is_open = false;
         }
     }
 
     fn run_gc(u32 reg_top, u32 cur_closure_id, JsVal cur_this) {
+        if self.heap.mem.oom { return; }
         JsVal* regs = self.regs as <JsVal*>;
         u32 top = reg_top > self.reg_sp ? reg_top : self.reg_sp;
         u32 limit = top < VM_REG_STACK_SIZE ? top : VM_REG_STACK_SIZE;
@@ -346,7 +344,9 @@ pub struct VmIsolate {
             self.heap.gc_mark_async_frame(self.active_asyncs[i]);
         }
         self.heap.gc_drain_mark_stack();
-        self.heap.gc_sweep();
+        // A failed mark-stack allocation leaves a partial trace. OOM is
+        // terminal for this isolate, so keep all objects until teardown.
+        if !self.heap.mem.oom { self.heap.gc_sweep(); }
     }
 
     // ─── Strings & Formatting ─────────────────────────────────────────────────
@@ -2453,7 +2453,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -2461,7 +2461,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -2481,7 +2481,7 @@ pub struct VmIsolate {
                                     o->inline_slots[ic->slot_idx] = vv;
                                     if self.track_ic { self.ic_hits += 1; }
                                     continue;
-                                } else if ic->holder_obj == NO_PROTO && o->shape_id == ic->trans_from && (ic->trans_slot as <u32>) < OBJ_INLINE_SLOTS {
+                                } else if ic->holder_obj == NO_PROTO && o->shape_id == ic->trans_from && o->proto_obj == NO_PROTO && (ic->trans_slot as <u32>) < OBJ_INLINE_SLOTS {
                                     o->shape_id = ic->trans_to;
                                     o->inline_slots[ic->trans_slot] = vv;
                                     if self.track_ic { self.ic_hits += 1; }
@@ -2515,7 +2515,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -2523,7 +2523,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -2569,7 +2569,7 @@ pub struct VmIsolate {
 
                 case OP_FOR_LT_INC, OP_JMP:
                     if op == OP_FOR_LT_INC {
-                        if self.open_upval_count > 0 { self.close_upvals(base + (a as <u32>)); }
+                        self.close_upvals(base + (a as <u32>));
                         JsVal vi = R[a];
                         JsVal vl = R[(a as <u32>) + 1];
                         bool repeat = false;
@@ -2600,13 +2600,13 @@ pub struct VmIsolate {
                             self.run_gc(base + (fp->max_regs as <u32>), cur_closure, cur_this);
                         }
                         if let jfn = self.jit_dispatch {
-                            if pc != self.skipped_loop && cur_async_frame == FREE_NONE && !self.track_ic && self.interrupt_fn == null && (op == OP_JMP || self.open_upval_count == 0 || !self.has_open_upval_ge(base + (a as <u32>))) {
+                            if pc != self.skipped_loop && cur_async_frame == FREE_NONE && !self.track_ic && self.interrupt_fn == null && (op == OP_JMP || !self.has_open_upval_ge(base + (a as <u32>))) {
                                 JsVal jret = JS_UNDEFINED;
                                 u32 rel = pc - fp->code_off;
                                 u32 budget = self.jit_budget(base);
-                                i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
+                                i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, regs, &self.heap, ic_all, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
                                 if jrc == 0 {
-                                    if self.open_upval_count > 0 { self.close_upvals(base); }
+                                    self.close_upvals(base);
                                     if self.frame_depth <= stop_depth { return jret; }
                                     self.frame_depth -= 1;
                                     CallFrame* cf = &self.frames[self.frame_depth];
@@ -2651,7 +2651,7 @@ pub struct VmIsolate {
                                     for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                     JsVal jret = JS_UNDEFINED;
                                     u32 budget = self.jit_budget(cbase);
-                                    jrc_d = jfn(self.jit_ctx, m, pidx as <u32>, 0, cR, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, NO_CLOSURE, self.globals, self.globals_len, sloppy_this, &jret, budget);
+                                    jrc_d = jfn(self.jit_ctx, m, pidx as <u32>, 0, cR, regs, &self.heap, ic_all, NO_CLOSURE, self.globals, self.globals_len, sloppy_this, &jret, budget);
                                     if jrc_d == JIT_SKIP_SITE { self.skipped_entry = pidx as <u32>; }
                                     if jrc_d == 0 {
                                         R[a] = jret;
@@ -2700,7 +2700,7 @@ pub struct VmIsolate {
                                 if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                     self.try_depth -= 1;
                                     TryHandler* th = &self.try_stack[self.try_depth];
-                                    if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                    self.close_upvals(th->base);
                                     self.frame_depth = th->frame_depth; base = th->base;
                                     cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                     fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -2708,7 +2708,7 @@ pub struct VmIsolate {
                                     atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                     R[th->err_reg] = err_v;
                                 } else {
-                                    if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                    self.close_upvals(init_base);
                                     self.frame_depth = stop_depth;
                                     self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                                 }
@@ -2746,7 +2746,7 @@ pub struct VmIsolate {
                                             for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                             JsVal jret = JS_UNDEFINED;
                                             u32 budget = self.jit_budget(cbase);
-                                            jrc_m = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, t_clo, self.globals, self.globals_len, recv_v, &jret, budget);
+                                            jrc_m = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, &self.heap, ic_all, t_clo, self.globals, self.globals_len, recv_v, &jret, budget);
                                             if jrc_m == JIT_SKIP_SITE { self.skipped_entry = t_proto; }
                                             if jrc_m == 0 {
                                                 R[a] = jret;
@@ -2796,7 +2796,7 @@ pub struct VmIsolate {
                             if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                 self.try_depth -= 1;
                                 TryHandler* th = &self.try_stack[self.try_depth];
-                                if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                self.close_upvals(th->base);
                                 self.frame_depth = th->frame_depth; base = th->base;
                                 cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                 fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -2804,7 +2804,7 @@ pub struct VmIsolate {
                                 atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                 R[th->err_reg] = err_v;
                             } else {
-                                if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                self.close_upvals(init_base);
                                 self.frame_depth = stop_depth;
                                 self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                             }
@@ -2826,7 +2826,7 @@ pub struct VmIsolate {
                                 if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                     self.try_depth -= 1;
                                     TryHandler* th = &self.try_stack[self.try_depth];
-                                    if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                    self.close_upvals(th->base);
                                     self.frame_depth = th->frame_depth; base = th->base;
                                     cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                     fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -2834,7 +2834,7 @@ pub struct VmIsolate {
                                     atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                     R[th->err_reg] = err_v;
                                 } else {
-                                    if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                    self.close_upvals(init_base);
                                     self.frame_depth = stop_depth;
                                     self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                                 }
@@ -2873,7 +2873,7 @@ pub struct VmIsolate {
                                             for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                             JsVal jret = JS_UNDEFINED;
                                             u32 budget = self.jit_budget(cbase);
-                                            jrc_c = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, t_clo, self.globals, self.globals_len, call_this, &jret, budget);
+                                            jrc_c = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, &self.heap, ic_all, t_clo, self.globals, self.globals_len, call_this, &jret, budget);
                                             if jrc_c == JIT_SKIP_SITE { self.skipped_entry = t_proto; }
                                             if jrc_c == 0 {
                                                 R[a] = jret;
@@ -2923,7 +2923,7 @@ pub struct VmIsolate {
                             if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                 self.try_depth -= 1;
                                 TryHandler* th = &self.try_stack[self.try_depth];
-                                if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                self.close_upvals(th->base);
                                 self.frame_depth = th->frame_depth; base = th->base;
                                 cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                 fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -2931,7 +2931,7 @@ pub struct VmIsolate {
                                 atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                 R[th->err_reg] = err_v;
                             } else {
-                                if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                self.close_upvals(init_base);
                                 self.frame_depth = stop_depth;
                                 self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                             }
@@ -2942,7 +2942,7 @@ pub struct VmIsolate {
 
                 case OP_RET:
                     JsVal ret_v = R[a];
-                    if self.open_upval_count > 0 { self.close_upvals(base); }
+                    self.close_upvals(base);
                     if self.frame_depth <= stop_depth { return ret_v; }
                     self.frame_depth -= 1;
                     CallFrame* cf = &self.frames[self.frame_depth];
@@ -2976,14 +2976,16 @@ pub struct VmIsolate {
                 case OP_LOADI:
                     R[a] = val_i32((((ins >> 16) & 0xFFFFu) as <i32>) - SBX_BIAS);
 
-                case OP_ADDI:
+                case OP_ADDI, OP_JS_ADDI:
                     JsVal vb = R[(ins >> 16) & 0xFFu];
                     i8 imm = ((ins >> 24) & 0xFFu) as <i8>;
                     if val_is_i32(vb) {
                         i64 s = (val_as_i32(vb) as <i64>) + (imm as <i64>);
                         R[a] = (s >= -2147483648 && s <= 2147483647) ? val_i32(s as <i32>) : val_f64(s as <f64>);
+                    } else if op == OP_JS_ADDI && val_is_str(vb) {
+                        R[a] = self.concat_strings(vb, val_i32(imm as <i32>));
                     } else {
-                        R[a] = val_f64(val_as_f64(vb) + (imm as <f64>));
+                        R[a] = val_f64(self.val_to_f64(vb) + (imm as <f64>));
                     }
 
                 case OP_DIV:
@@ -3035,7 +3037,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3043,7 +3045,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -3075,7 +3077,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3083,7 +3085,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -3182,7 +3184,7 @@ pub struct VmIsolate {
                                 if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                     self.try_depth -= 1;
                                     TryHandler* th = &self.try_stack[self.try_depth];
-                                    if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                    self.close_upvals(th->base);
                                     self.frame_depth = th->frame_depth; base = th->base;
                                     cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                     fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3190,7 +3192,7 @@ pub struct VmIsolate {
                                     atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                     R[th->err_reg] = err_v;
                                 } else {
-                                    if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                    self.close_upvals(init_base);
                                     self.frame_depth = stop_depth;
                                     self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                                 }
@@ -3252,7 +3254,7 @@ pub struct VmIsolate {
                                 if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                     self.try_depth -= 1;
                                     TryHandler* th = &self.try_stack[self.try_depth];
-                                    if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                    self.close_upvals(th->base);
                                     self.frame_depth = th->frame_depth; base = th->base;
                                     cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                     fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3260,7 +3262,7 @@ pub struct VmIsolate {
                                     atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                     R[th->err_reg] = err_v;
                                 } else {
-                                    if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                    self.close_upvals(init_base);
                                     self.frame_depth = stop_depth;
                                     self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                                 }
@@ -3317,7 +3319,7 @@ pub struct VmIsolate {
                             if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                                 self.try_depth -= 1;
                                 TryHandler* th = &self.try_stack[self.try_depth];
-                                if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                                self.close_upvals(th->base);
                                 self.frame_depth = th->frame_depth; base = th->base;
                                 cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                                 fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3325,7 +3327,7 @@ pub struct VmIsolate {
                                 atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                                 R[th->err_reg] = err_v;
                             } else {
-                                if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                                self.close_upvals(init_base);
                                 self.frame_depth = stop_depth;
                                 self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                             }
@@ -3455,7 +3457,7 @@ pub struct VmIsolate {
                     if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                         self.try_depth -= 1;
                         TryHandler* th = &self.try_stack[self.try_depth];
-                        if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                        self.close_upvals(th->base);
                         self.frame_depth = th->frame_depth;
                         base = th->base;
                         cur_proto = th->proto_idx;
@@ -3468,7 +3470,7 @@ pub struct VmIsolate {
                         atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                         R[th->err_reg] = err_v;
                     } else {
-                        if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                        self.close_upvals(init_base);
                         self.frame_depth = stop_depth;
                         self.has_exception = true;
                         self.exception_val = err_v;
@@ -3492,7 +3494,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth;
                             base = th->base;
                             cur_proto = th->proto_idx;
@@ -3505,7 +3507,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true;
                             self.exception_val = err_v;
@@ -3550,7 +3552,7 @@ pub struct VmIsolate {
                             if self.heap.mem.oom { return JS_UNDEFINED; }
                             self.promise_resolve_val(awaited_pid, av);
                         }
-                        if self.open_upval_count > 0 { self.close_upvals(base); }
+                        self.close_upvals(base);
 
                         JsAsyncFrame* af = &self.heap.async_frames[cur_async_frame];
                         self.heap.free_async_frame_buffers(af);
@@ -3711,7 +3713,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3719,7 +3721,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -3870,12 +3872,14 @@ pub struct VmIsolate {
                         R[a] = val_func(pidx as <u32>);
                     } else {
                         u32 cid = self.heap.new_closure(pidx as <u32>, cp->upval_count);
+                        if self.heap.mem.oom { self.has_error = true; return JS_UNDEFINED; }
                         JsClosure* cl = &self.heap.closures[cid];
                         u32* dst_uv = cl->upval_ptr();
                         for (u16 k = 0; k < cp->upval_count; k++) {
                             const UpvalDesc* ud = &uv_descs[cp->upval_base + (k as <u32>)];
                             if ud->is_local != 0 {
                                 dst_uv[k] = self.capture_upval(base + (ud->index as <u32>));
+                                if dst_uv[k] == FREE_NONE { self.has_error = true; return JS_UNDEFINED; }
                             } else {
                                 dst_uv[k] = self.heap.closures[cur_closure].upval_ptr()[ud->index];
                             }
@@ -3896,7 +3900,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -3904,7 +3908,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -3918,7 +3922,7 @@ pub struct VmIsolate {
                     }
 
                 case OP_RET_UNDEF:
-                    if self.open_upval_count > 0 { self.close_upvals(base); }
+                    self.close_upvals(base);
                     if self.frame_depth <= stop_depth { return JS_UNDEFINED; }
                     self.frame_depth -= 1;
                     CallFrame* cf = &self.frames[self.frame_depth];
@@ -4184,7 +4188,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -4192,7 +4196,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -4215,7 +4219,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -4223,7 +4227,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -4263,7 +4267,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -4271,7 +4275,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -4295,7 +4299,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -4303,7 +4307,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -4341,7 +4345,7 @@ pub struct VmIsolate {
                         if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                             self.try_depth -= 1;
                             TryHandler* th = &self.try_stack[self.try_depth];
-                            if self.open_upval_count > 0 { self.close_upvals(th->base); }
+                            self.close_upvals(th->base);
                             self.frame_depth = th->frame_depth; base = th->base;
                             cur_proto = th->proto_idx; cur_closure = th->closure_id; cur_this = th->this_val;
                             fp = &protos[cur_proto]; pc = th->catch_pc; R = &regs[base];
@@ -4349,7 +4353,7 @@ pub struct VmIsolate {
                             atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                             R[th->err_reg] = err_v;
                         } else {
-                            if self.open_upval_count > 0 { self.close_upvals(init_base); }
+                            self.close_upvals(init_base);
                             self.frame_depth = stop_depth;
                             self.has_exception = true; self.exception_val = err_v; return JS_UNDEFINED;
                         }
@@ -4368,7 +4372,7 @@ pub struct VmIsolate {
                     R[a] = R[(ins >> 16) & 0xFFu];
 
                 case OP_CLOSE_UPVALS:
-                    if self.open_upval_count > 0 { self.close_upvals(base + (a as <u32>)); }
+                    self.close_upvals(base + (a as <u32>));
 
                 case OP_CALLEE:
                     R[a] = cur_closure != NO_CLOSURE ? val_closure(cur_closure) : val_func(cur_proto);

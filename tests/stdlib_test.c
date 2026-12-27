@@ -75,6 +75,22 @@ int main(void) {
         "[o.x, typeof d.get, d.enumerable, Object.keys(o).join(',')].join('|');",
         "41|function|true|x");
 
+    run_check(vm, "Prototype setter after cached own-property transition",
+        "function assignX(o, value) { o.x = value; }"
+        "for (let i = 0; i < 100; i++) assignX({}, i);"
+        "var assigned = 0, proto = {};"
+        "Object.defineProperty(proto, 'x', {set: function(v) { assigned += v; }});"
+        "assignX(Object.create(proto), 17); assigned;", "17");
+
+    run_check(vm, "Getter after cached chained reads",
+        "function readChain(o) { return o.next.child.data.x; }"
+        "var gets = 0, row = {next: {child: {data: {x: 3}}}};"
+        "for (let i = 0; i < 100; i++) readChain(row);"
+        "Object.defineProperty(row.next.child, 'data', {"
+        "  get: function() { gets++; return {x: 7}; }"
+        "});"
+        "[readChain(row), gets].join('|');", "7|1");
+
     run_check(vm, "Function.call+apply+bind",
         "function add(a, b) { return this.base + a + b; }"
         "var bound = add.bind({ base: 10 }, 5);"

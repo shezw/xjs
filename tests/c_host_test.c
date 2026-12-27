@@ -23,10 +23,12 @@ typedef struct TestAlloc {
     size_t peak_bytes;
     size_t live_blocks;
     size_t total_allocs;
+    bool fail_alloc;
 } TestAlloc;
 
 static void *ta_alloc(void *opaque, size_t size) {
     TestAlloc *a = (TestAlloc *)opaque;
+    if (a->fail_alloc) return NULL;
     void *p = malloc(size);
     if (!p) return NULL;
     a->live_bytes += size;
@@ -404,9 +406,134 @@ static void test_map_set_modern_es_gc_zero_leak(void) {
     printf("  -> Map/Set + templates/spread/for-of verified result=45188 (live_bytes=0, live_blocks=0!)\n");
 }
 
+static void test_weak_target_order(void) {
+    for (int target_first = 0; target_first <= 1; ++target_first) {
+        XjsVm *vm = xjs_vm_create(NULL);
+        assert(vm);
+        XjsVal first = xjs_new_object(vm);
+        XjsVal second = xjs_new_object(vm);
+        XjsVal target = target_first ? first : second;
+        XjsVal ref = target_first ? second : first;
+        xjs_obj_set_special(vm, ref, XJS_OBJ_WEAKREF, target,
+                            xjs_undefined(), xjs_undefined(), 0);
+        xjs_pin(vm, ref);
+        xjs_pin(vm, target);
+        xjs_gc_collect(vm);
+        XjsVal actual;
+        assert(xjs_obj_get_special(vm, ref, NULL, &actual, NULL, NULL, NULL));
+        assert(actual == target);
+        xjs_unpin(vm, target);
+        xjs_gc_collect(vm);
+        (void)xjs_new_object(vm); /* The target's old slot can be reused. */
+        assert(xjs_obj_get_special(vm, ref, NULL, &actual, NULL, NULL, NULL));
+        assert(xjs_is_undefined(actual));
+        xjs_unpin(vm, ref);
+        xjs_vm_destroy(vm);
+    }
+    puts("[c_host_test] Weak target lifetime passed in both allocation orders.");
+}
+
+static void test_gc_mark_oom(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 0);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    DomHostState dom = {0};
+    dom.class_id = xjs_register_host_class(vm, &dom, dom_trace, dom_finalizer);
+    DomNode *node = calloc(1, sizeof(*node));
+    assert(node && dom.class_id);
+    node->on_click_cb = xjs_undefined();
+    XjsVal root = xjs_new_object(vm);
+    XjsVal child = xjs_new_host_object(vm, dom.class_id, node);
+    assert(xjs_obj_set(vm, root, "child", child));
+    xjs_pin(vm, root);
+    ta.fail_alloc = true;  /* Reject the first GC mark stack allocation. */
+    xjs_gc_collect(vm);
+    XjsStats stats;
+    xjs_stats(vm, &stats);
+    assert(stats.oom_triggered && dom.finalized_count == 0 && stats.gc_runs == 0);
+    xjs_vm_destroy(vm);
+    assert(dom.finalized_count == 1 && ta.live_bytes == 0 && ta.live_blocks == 0);
+    puts("[c_host_test] Incomplete GC marking preserved the pinned graph.");
+}
+
+static void test_object_churn(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 256 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    const char *src =
+        "(function(n) {"
+        "  const keep = []; let sum = 0;"
+        "  for (let i = 0; i < n; i++) {"
+        "    const p = {x:i, y:i&7};"
+        "    if ((i&4095) === 0) keep[i>>12] = p;"
+        "    sum += (p.x&255) + p.y;"
+        "  }"
+        "  for (let k = 0; k < 25; k++) {"
+        "    if (keep[k].x !== k*4096) return -1;"
+        "  }"
+        "  return sum;"
+        "})(100000);";
+    XjsVal result;
+    XjsStatus status = xjs_eval(vm, src, strlen(src), &result);
+    XjsStats stats;
+    xjs_stats(vm, &stats);
+    printf("[c_host_test] Object churn status=%d peak=%zu B collections=%u\n",
+           status, stats.peak_bytes, stats.gc_runs);
+    assert(status == XJS_OK && xjs_as_i32(result) == 13092320);
+    assert(stats.gc_runs && ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+}
+
 static int stop_loop(void *opaque) {
     ++*(int *)opaque;
     return 1;
+}
+
+static XjsVal check_log(XjsVm *vm, void *opaque, XjsVal receiver, int argc, const XjsVal *args) {
+    (void)vm;
+    (void)receiver;
+    int *expected = opaque;
+    assert(*expected != 0 && argc == 1 && xjs_is_number(args[0]));
+    assert(xjs_as_f64(args[0]) == *expected);
+    *expected = 0;
+    return xjs_undefined();
+}
+
+/* Run the same scripts as bench/compare.sh, including the standard library
+ * required by incremental eval. Reject missing output as well as OOM. */
+static void test_graph_budget(const char *path, int expected) {
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    assert(fseek(file, 0, SEEK_END) == 0);
+    long size = ftell(file);
+    assert(size > 0);
+    rewind(file);
+    char *src = malloc((size_t)size + 1);
+    assert(src && fread(src, 1, (size_t)size, file) == (size_t)size);
+    src[size] = 0;
+    fclose(file);
+
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    XjsVal log = xjs_new_native_function(vm, check_log, &expected);
+    assert(xjs_obj_set(vm, xjs_get_global(vm, "console"), "log", log));
+    XjsVal result;
+    XjsStatus status = xjs_eval(vm, src, (size_t)size, &result);
+    free(src);
+    XjsStats stats;
+    xjs_stats(vm, &stats);
+    printf("[c_host_test] %s status=%d peak=%zu B collections=%u\n",
+           path, status, stats.peak_bytes, stats.gc_runs);
+    assert(status == XJS_OK && expected == 0 && !stats.oom_triggered);
+    assert(ta.peak_bytes == stats.peak_bytes && ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
 }
 
 static void test_hot_reentry(void) {
@@ -454,6 +581,11 @@ int main(void) {
     test_host_async_event_loop();
     test_map_set_modern_es_gc_zero_leak();
     test_hot_reentry();
+    test_weak_target_order();
+    test_gc_mark_oom();
+    test_object_churn();
+    test_graph_budget("bench/cases/06_aster_vdom.js", 40000);
+    test_graph_budget("bench/cases/07_aster_json.js", 3302120);
     printf("[c_host_test] ALL PURE-C11 EMBEDDING TESTS PASSED!\n");
     return 0;
 }

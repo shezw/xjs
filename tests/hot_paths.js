@@ -69,6 +69,20 @@ function capture(seed) {
 }
 const closed = capture(3);
 check('closed captures', closed(41), 42);
+// Each frame captures four locals out of register order. Over 256 remain
+// open at once. A later call reuses both the pool and the stack slots.
+function manyCaptures(n) {
+    let a = n + 1, b = n + 2, c = n + 3, d = n + 4;
+    const f = () => d * 1000 + b * 100 + c * 10 + a;
+    if (n === 0) return f;
+    const deepest = manyCaptures(n - 1);
+    a = 999; b = 998; c = 997; d = 996;
+    return deepest;
+}
+const deepest = manyCaptures(80);
+check('324 open captures', deepest(), 4231);
+check('364 open captures', manyCaptures(90)(), 4231);
+check('closed captures after stack reuse', deepest(), 4231);
 function recursive(seed) {
     return function recurse(n) { return n < 1 ? seed : recurse(n - 1) + 1; };
 }
@@ -114,4 +128,56 @@ function badLength(n) {
 }
 check('negative length', badLength(-1), true);
 check('fractional length', badLength(1.5), true);
+
+// A chained read can forward the previous value to the next guard. A miss
+// must still resume with the intermediate receiver in the VM register.
+function deepRead(rows, n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += rows[i & 1].next.child.data.x;
+    return total;
+}
+const rows = [{next: {child: {data: {x: 1}}}}, {next: {child: {data: {x: 3}}}}];
+check('deep read', deepRead(rows, 2048), 4096);
+rows[1].next = {pad: 0, child: {data: {x: 5}}};
+check('deep second shape', deepRead(rows, 2048), 6144);
+rows[1].next = {a: 0, b: 1, child: {data: {x: 7}}};
+check('deep third shape bailout', deepRead(rows, 2048), 8192);
+
+// Grow the object pool several times, retaining all the results through GC.
+function keepObjects(n) {
+    const items = new Array(n);
+    for (let i = 0; i < n; i++) items[i] = {x: i, y: i + 1};
+    let total = 0;
+    for (let i = 0; i < n; i++) total += items[i].x;
+    return total;
+}
+check('grow live pool', keepObjects(5000), 12497500);
+check('closed captures after collection', deepest(), 4231);
+
+// "135" and "140" collide in the parser's 128-entry short string table.
+const encoded = '["135","135","140","135","","","line\\nbreak"]';
+const parsed = JSON.parse(encoded);
+check('JSON collision and escape roundtrip', JSON.stringify(parsed), encoded);
+const map = new Map();
+map.set(parsed[0], 1);
+map.set(parsed[2], 2);
+map.set('135', 3);
+check('shared and local keys', map.size, 2);
+check('dynamic key', map.get('1' + 40), 2);
+function addOne(x) { return x + 1; }
+function appendOne(x) { x += 1; return x; }
+function incrementOne(x) { return ++x; }
+function subtractOne(x) { return x - 1; }
+let numericSum = 0;
+for (let i = 0; i < 500; i++) {
+    numericSum += addOne(i) + appendOne(i) + incrementOne(i) + subtractOne(i);
+}
+check('integer warmup', numericSum, 500000);
+check('string plus immediate', addOne('abc'), 'abc1');
+check('string plus equals', appendOne('abc'), 'abc1');
+check('numeric increment', incrementOne('9'), 10);
+check('numeric subtraction', subtractOne('2'), 1);
+check('reclaimed string slots', keepObjects(6000), 17997000);
+check('cached hash after collection', map.get(JSON.parse('["135"]')[0]), 3);
+check('preserved strings after collection', JSON.stringify(parsed), encoded);
 console.log('hot paths passed');

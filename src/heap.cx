@@ -116,6 +116,7 @@ pub struct JsObjectAux {
     u8           has_accessor = 0;
     u8           has_deleted = 0;
     u8           pad = 0;
+    u32          weak_next = FREE_NONE; // Only used while tracing a WeakRef.
     JsVal        aux_val0 = 0;   // Proxy target / Bound fn / WeakRef target / RegExp pattern
     JsVal        aux_val1 = 0;   // Proxy handler / Bound this / RegExp flags
     JsVal        aux_val2 = 0;   // Bound args array / FinReg callback
@@ -138,14 +139,13 @@ pub struct ExtPinEntry {
 
 pub struct JsObject {
     u32           shape_id = 0;
-    u32           proto_obj = 0xFFFFFFFFu;
+    u32           proto_obj = NO_PROTO; // Free slots use this index for the free list.
     u16           overflow_cap = 0;
     u16           native_class_id = 0;   // 0 = ordinary JS object; >=1 = host external class
     u8            gc_mark = 0;
     u8            gc_alive = 0;
     u8            frozen = 0;
     u8            special_kind = 0;      // 0=normal, 1=Map, 2=Set, 3=Proxy, ...
-    u32           next_free = 0xFFFFFFFFu;
     void*?        native_ptr = null;     // Opaque C host pointer (e.g. Aster ScriptNode*)
     JsVal[8]      inline_slots;
     JsVal*?       overflow = null;
@@ -180,11 +180,10 @@ pub struct LocalStr {
     u8*?     data = null;
     u32      len = 0;
     u32      cap = 0;               // Exact allocated byte size for XjsMem.free_sized
-    u32      hash = 0;
+    u32      hash_or_next = 0;      // Lazy map hash while live, free-list link otherwise.
     u8       gc_mark = 0;
     u8       gc_alive = 0;
     u16      pad = 0;
-    u32      next_free = 0xFFFFFFFFu;
 }
 
 pub struct JsUpval {
@@ -193,7 +192,7 @@ pub struct JsUpval {
     u8       gc_alive = 0;
     u8       pad = 0;
     u32      stack_slot = 0;
-    u32      next_free = 0xFFFFFFFFu;
+    u32      next_id = FREE_NONE; // Open capture chain or free list, never both.
     JsVal    closed_val = 0;
 }
 
@@ -515,9 +514,33 @@ pub struct IsolateHeap {
     u32            mark_sp = 0;
     u32            mark_cap = 0;
     u32            alloc_since_gc = 0;
-    u32            gc_threshold = 24576;
+    u32            gc_threshold = 0;
     u32            gc_runs = 0;
     u32            live_objects = 0;
+
+    // Collect at a VM safe point while there is still room in a small
+    // object pool. Retained graphs get a longer interval after marking.
+    const fn gc_interval(u32 live) -> u32 {
+        u32 slots = 2048;
+        if self.mem.limit != 0 {
+            usize target = self.mem.limit / 4 / sizeof<JsObject>();
+            while slots > 64 && (slots as <usize>) > target { slots >>= 1; }
+        }
+        u32 floor = slots - (slots >> 2);
+        return live * 2 > floor ? live * 2 : floor;
+    }
+
+    // IDs are indices. Growing a large table by half preserves them
+    // without reserving a second table's worth of unused capacity.
+    fn next_pool_cap(u32 cap, u32 initial, usize stride) -> u32 {
+        if cap == 0 { return initial; }
+        u32 next = cap < 2048 ? cap * 2 : cap + cap / 2;
+        if next <= cap || (sizeof<usize>() == 4 && (next as <usize>) > 0xFFFFFFFFu / stride) {
+            self.mem.oom = true;
+            return 0;
+        }
+        return next;
+    }
 
     fn init_with_mem(XjsMem m) {
         *(&self.mem) = m;
@@ -548,7 +571,7 @@ pub struct IsolateHeap {
         self.ext_pin_ht = null; self.ext_pin_ht_cap = 0; self.ext_pin_used = 0; self.ext_pin_free = 0xFFFFFFFFu;
         self.mark_stack = null; self.mark_sp = 0; self.mark_cap = 0;
         self.alloc_since_gc = 0;
-        self.gc_threshold = 24576;
+        self.gc_threshold = self.gc_interval(0);
         self.gc_runs = 0;
         self.live_objects = 0;
 
@@ -1093,10 +1116,11 @@ pub struct IsolateHeap {
         u32 id = 0;
         if self.free_obj != FREE_NONE {
             id = self.free_obj;
-            self.free_obj = self.objs[id].next_free;
+            self.free_obj = self.objs[id].proto_obj;
         } else {
             if self.objs_len + 1 > self.objs_cap {
-                u32 ncap = self.objs_cap == 0 ? 64 : self.objs_cap * 2;
+                u32 ncap = self.next_pool_cap(self.objs_cap, 64, sizeof<JsObject>());
+                if ncap == 0 { return 0; }
                 if let np = self.mem.realloc_sized(self.objs as <void*>, (self.objs_cap as <usize>) * sizeof<JsObject>(), (ncap as <usize>) * sizeof<JsObject>()) {
                     self.objs = np as <JsObject*>;
                     self.objs_cap = ncap;
@@ -1104,6 +1128,13 @@ pub struct IsolateHeap {
             }
             id = self.objs_len;
             self.objs_len += 1;
+        }
+        // A large table can outgrow the budget before the normal interval.
+        // Request a VM safe point while a small reserve still remains. Do
+        // not repeatedly trace a fully live table on every allocation.
+        if self.objs_cap >= 32768 && self.free_obj == FREE_NONE &&
+           self.objs_len + 64 >= self.objs_cap && self.alloc_since_gc >= self.objs_cap / 4 {
+            self.gc_threshold = self.alloc_since_gc;
         }
         JsObject* o = &self.objs[id];
         o->shape_id = 0;
@@ -1114,7 +1145,6 @@ pub struct IsolateHeap {
         o->gc_alive = 1;
         o->frozen = 0;
         o->special_kind = OBJ_KIND_NORMAL;
-        o->next_free = FREE_NONE;
         o->native_ptr = null;
         o->overflow = null;
         o->aux = null;
@@ -1370,7 +1400,8 @@ pub struct IsolateHeap {
             self.free_arr = self.arrs[id].next_free;
         } else {
             if self.arrs_len + 1 > self.arrs_cap {
-                u32 ncap = self.arrs_cap == 0 ? 32 : self.arrs_cap * 2;
+                u32 ncap = self.next_pool_cap(self.arrs_cap, 32, sizeof<JsArray>());
+                if ncap == 0 { return 0; }
                 if let np = self.mem.realloc_sized(self.arrs as <void*>, (self.arrs_cap as <usize>) * sizeof<JsArray>(), (ncap as <usize>) * sizeof<JsArray>()) {
                     self.arrs = np as <JsArray*>;
                     self.arrs_cap = ncap;
@@ -1568,14 +1599,20 @@ pub struct IsolateHeap {
     }
 
     fn adopt_local_str(u8* buf, u32 len, u32 cap) -> u32 {
-        self.alloc_since_gc += 1;
+        // Charge external string bytes in value slots. A large
+        // serialization can consume more space than thousands of values.
+        self.alloc_since_gc += 1 + (cap >> 3);
         u32 id = 0;
         if self.free_str != FREE_NONE {
             id = self.free_str;
-            self.free_str = self.strs[id].next_free;
+            self.free_str = self.strs[id].hash_or_next;
         } else {
             if self.strs_len + 1 > self.strs_cap {
-                u32 ncap = self.strs_cap == 0 ? 32 : self.strs_cap * 2;
+                u32 ncap = self.next_pool_cap(self.strs_cap, 32, sizeof<LocalStr>());
+                if ncap == 0 {
+                    self.mem.free_sized(buf as <void*>, cap as <usize>);
+                    return 0;
+                }
                 if let np = self.mem.realloc_sized(self.strs as <void*>, (self.strs_cap as <usize>) * sizeof<LocalStr>(), (ncap as <usize>) * sizeof<LocalStr>()) {
                     self.strs = np as <LocalStr*>;
                     self.strs_cap = ncap;
@@ -1591,9 +1628,8 @@ pub struct IsolateHeap {
         strEntry.data = buf;
         strEntry.len = len;
         strEntry.cap = cap;
-        strEntry.hash = fnv1a_32(buf, len);
+        strEntry.hash_or_next = 0;
         strEntry.gc_alive = 1;
-        strEntry.next_free = FREE_NONE;
         self.strs[id] = strEntry;
         return id;
     }
@@ -1604,7 +1640,7 @@ pub struct IsolateHeap {
         u32 id = 0;
         if self.free_upval != FREE_NONE {
             id = self.free_upval;
-            self.free_upval = self.upvals[id].next_free;
+            self.free_upval = self.upvals[id].next_id;
         } else {
             if self.upvals_len + 1 > self.upvals_cap {
                 u32 ncap = self.upvals_cap == 0 ? 32 : self.upvals_cap * 2;
@@ -1620,7 +1656,7 @@ pub struct IsolateHeap {
         upval.is_open = true;
         upval.gc_alive = 1;
         upval.stack_slot = stack_slot;
-        upval.next_free = FREE_NONE;
+        upval.next_id = FREE_NONE;
         upval.closed_val = JS_UNDEFINED;
         self.upvals[id] = upval;
         return id;
@@ -1880,13 +1916,17 @@ pub struct IsolateHeap {
         return oid;
     }
 
-    const fn map_hash_key(const SharedModule* m, JsVal k) -> u32 {
+    fn map_hash_key(const SharedModule* m, JsVal k) -> u32 {
         if val_is_str(k) {
             u32 raw = val_as_u32(k);
             if (raw & STR_SHARED_BIT) != 0 {
                 return m->atoms[raw & (~STR_SHARED_BIT)].hash;
             }
-            return self.strs[raw].hash;
+            LocalStr* s = &self.strs[raw];
+            if s->hash_or_next == 0 {
+                s->hash_or_next = fnv1a_32(s->data as <const u8*>, s->len);
+            }
+            return s->hash_or_next;
         }
         if val_is_i32(k) {
             u32 x = val_as_u32(k);
@@ -2436,6 +2476,17 @@ pub struct IsolateHeap {
         }
     }
 
+    fn gc_mark_slots(const JsVal* slots, u32 count) {
+        // Only tags OBJ through PROMISE can hold a heap edge. Shared
+        // strings live in the module and never enter the isolate's pool.
+        for (u32 i = 0; i < count; i++) {
+            JsVal v = slots[i];
+            if v >= VAL_TAG_OBJ && !(val_is_str(v) && (val_as_u32(v) & STR_SHARED_BIT) != 0) {
+                self.gc_mark_val(v);
+            }
+        }
+    }
+
     fn gc_drain_mark_stack() {
         for (u32 c = 0; c < self.classes_len; c++) {
             if self.classes[c].proto_obj != NO_PROTO {
@@ -2495,6 +2546,9 @@ pub struct IsolateHeap {
                 self.gc_mark_async_frame(mt->target_id);
             }
         }
+        // Only WeakRefs need a link during tracing. Reuse the padding in
+        // their auxiliary record instead of costing every object a word.
+        u32 weak_head = FREE_NONE;
         while self.mark_sp > 0 {
             self.mark_sp -= 1;
             JsVal v = self.mark_stack[self.mark_sp];
@@ -2506,6 +2560,9 @@ pub struct IsolateHeap {
                 if let ax = o->aux {
                     if o->special_kind != OBJ_KIND_WEAKREF {
                         self.gc_mark_val(ax->aux_val0);
+                    } else {
+                        ax->weak_next = weak_head;
+                        weak_head = val_as_u32(v);
                     }
                     self.gc_mark_val(ax->aux_val1);
                     self.gc_mark_val(ax->aux_val2);
@@ -2540,11 +2597,11 @@ pub struct IsolateHeap {
                 }
                 u16 nprops = self.shapes[o->shape_id].prop_count;
                 u32 inline_n = (nprops as <u32>) < OBJ_INLINE_SLOTS ? (nprops as <u32>) : OBJ_INLINE_SLOTS;
-                for (u32 i = 0; i < inline_n; i++) { self.gc_mark_val(o->inline_slots[i]); }
+                self.gc_mark_slots(&o->inline_slots[0], inline_n);
                 if (nprops as <u32>) > OBJ_INLINE_SLOTS && o->overflow != null {
                     u32 ov_n = (nprops as <u32>) - OBJ_INLINE_SLOTS;
                     if ov_n > (o->overflow_cap as <u32>) { ov_n = o->overflow_cap as <u32>; }
-                    for (u32 i = 0; i < ov_n; i++) { self.gc_mark_val(o->overflow[i]); }
+                    self.gc_mark_slots(o->overflow as <const JsVal*>, ov_n);
                 }
             } else if val_is_typed(v) {
                 JsTypedArray* t = &self.typeds[val_as_u32(v)];
@@ -2552,7 +2609,7 @@ pub struct IsolateHeap {
             } else if val_is_arr(v) {
                 JsArray* a = &self.arrs[val_as_u32(v)];
                 if a->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(a->prop_obj)); }
-                for (u32 i = 0; i < a->len; i++) { self.gc_mark_val(a->data[i]); }
+                if a->len > 0 { self.gc_mark_slots(a->data as <const JsVal*>, a->len); }
             } else if val_is_closure(v) {
                 JsClosure* c = &self.closures[val_as_u32(v) & (~FUNC_CLOSURE_BIT)];
                 if c->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(c->prop_obj)); }
@@ -2578,6 +2635,21 @@ pub struct IsolateHeap {
                 }
             }
         }
+        // Sweep clears marks in slot order. Resolve weak edges first so
+        // targets in lower-numbered slots are still marked here.
+        while weak_head != FREE_NONE {
+            JsObjectAux* ax = self.objs[weak_head].aux as <JsObjectAux*>;
+            weak_head = ax->weak_next;
+            ax->weak_next = FREE_NONE;
+            if self.mem.oom { continue; } // An incomplete trace cannot prove death.
+            JsVal target = ax->aux_val0;
+            if val_is_obj(target) {
+                u32 id = val_as_u32(target);
+                if id >= self.objs_len || self.objs[id].gc_mark == 0 {
+                    ax->aux_val0 = JS_UNDEFINED;
+                }
+            }
+        }
     }
 
     fn gc_sweep() {
@@ -2586,16 +2658,6 @@ pub struct IsolateHeap {
             JsObject* o = &self.objs[i];
             if o->gc_alive != 0 {
                 if o->gc_mark != 0 {
-                    // Clear WeakRef target if target was not marked
-                    if o->special_kind == OBJ_KIND_WEAKREF && o->aux != null {
-                        JsVal tv = o->aux->aux_val0;
-                        if val_is_obj(tv) {
-                            u32 tid = val_as_u32(tv);
-                            if tid < self.objs_len && self.objs[tid].gc_mark == 0 {
-                                o->aux->aux_val0 = JS_UNDEFINED;
-                            }
-                        }
-                    }
                     o->gc_mark = 0; live += 1;
                 } else {
                     self.finalize_host_object(o);
@@ -2605,7 +2667,7 @@ pub struct IsolateHeap {
                         o->overflow = null;
                     }
                     o->overflow_cap = 0; o->gc_alive = 0;
-                    o->next_free = self.free_obj; self.free_obj = i;
+                    o->proto_obj = self.free_obj; self.free_obj = i;
                 }
             }
         }
@@ -2651,7 +2713,7 @@ pub struct IsolateHeap {
                         s->data = null;
                     }
                     s->len = 0; s->cap = 0; s->gc_alive = 0;
-                    s->next_free = self.free_str; self.free_str = i;
+                    s->hash_or_next = self.free_str; self.free_str = i;
                 }
             }
         }
@@ -2675,7 +2737,7 @@ pub struct IsolateHeap {
                 if u->gc_mark != 0 || u->is_open { u->gc_mark = 0; live += 1; }
                 else {
                     u->gc_alive = 0;
-                    u->next_free = self.free_upval; self.free_upval = i;
+                    u->next_id = self.free_upval; self.free_upval = i;
                 }
             }
         }
@@ -2737,9 +2799,7 @@ pub struct IsolateHeap {
         self.live_objects = live;
         self.alloc_since_gc = 0;
         self.gc_runs += 1;
-        u32 next_thr = live * 2;
-        if next_thr < 24576 { next_thr = 24576; }
-        self.gc_threshold = next_thr;
+        self.gc_threshold = self.gc_interval(live);
     }
 
     const fn byte_footprint() -> usize {

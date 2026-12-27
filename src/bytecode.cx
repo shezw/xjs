@@ -23,7 +23,7 @@ pub let u8 OP_SUB           = 6;   // R[A] = R[B] - R[C]
 pub let u8 OP_MUL           = 7;   // R[A] = R[B] * R[C]
 pub let u8 OP_DIV           = 8;   // R[A] = R[B] / R[C]
 pub let u8 OP_MOD           = 9;   // R[A] = R[B] % R[C]
-pub let u8 OP_ADDI          = 10;  // R[A] = R[B] + (i8)C
+pub let u8 OP_ADDI          = 10;  // Numeric increment or subtraction, ToNumber(R[B]) + (i8)C
 pub let u8 OP_NEG           = 11;  // R[A] = -R[B]
 pub let u8 OP_NOT           = 12;  // R[A] = !truthy(R[B])
 
@@ -161,6 +161,7 @@ pub let u8 OP_GET_PROP_WIDE   = 119; // R[A] = R[B][const_str(C)] fallback when 
 pub let u8 OP_SET_PROP_WIDE   = 120; // R[A][const_str(C)] = R[B] fallback when IC >= 250
 pub let u8 OP_CLOSE_UPVALS    = 121; // close open upvalues >= base + A
 pub let u8 OP_CALLEE          = 122; // R[A] = current executing function/closure
+pub let u8 OP_JS_ADDI         = 123; // JS + or += with an integer literal, including string concatenation
 
 // Builtin native function IDs
 pub let u32 NATIVE_PRINT           = 0;
@@ -563,6 +564,7 @@ pub struct SharedModule {
 }
 
 pub let u32 XJB_MAGIC = 0x33424A58u; // "XJB3" LE
+pub let u32 XJB4_MAGIC = 0x34424A58u; // XJB3 layout with OP_JS_ADDI
 
 pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
     FILE* fp = fopen(path, "wb");
@@ -571,6 +573,11 @@ pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
 
     u32[10] hdr;
     hdr[0] = XJB_MAGIC;
+    // Older readers cannot distinguish JS addition from numeric increments.
+    // Keep modules without the new instruction readable by those runtimes.
+    for (u32 i = 0; i < m->code_len; i++) {
+        if (m->code[i] & 0xFFu) == OP_JS_ADDI { hdr[0] = XJB4_MAGIC; break; }
+    }
     hdr[1] = m->entry_proto;
     hdr[2] = m->code_len;
     hdr[3] = m->consts_len;
@@ -600,7 +607,7 @@ pub fn xjb_load(SharedModule* m, const char* path) -> bool {
 
     u32[10] hdr;
     if fread((&hdr[0]) as <void*>, sizeof<u32>(), 10, fp) != 10 { return false; }
-    if hdr[0] != XJB_MAGIC { return false; }
+    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC { return false; }
 
     m->code = null; m->consts = null; m->str_pool = null; m->atoms = null;
     m->protos = null; m->upvals = null; m->ic_atoms = null; m->global_atoms = null;

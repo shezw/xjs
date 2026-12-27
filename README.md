@@ -81,9 +81,17 @@ runtime executes bytecode without a JIT. On supported ARM64 targets the main
 CLI uses the native backend by default. A host interrupt handler keeps
 execution in the interpreter so that loop back edges can poll it.
 
+The runtime reads XJB3 and XJB4. A module uses XJB4 only when it contains
+the new instruction for JavaScript `+` or `+=` with a small integer literal.
+Deploy the updated runtime before loading XJB4 files. Recompile old modules
+that use string concatenation with integer literals to get the corrected
+behavior. Older bytecode lost the distinction between addition and increment.
+
 The following tests use a local QuickJS source tree under `bench/quickjs`.
 The timed comparison also needs its built `libquickjs.a`. Keep assertions
-enabled in the test programs.
+enabled in the test programs. The host test runs the original 4,000-row
+VDOM and 3,000-item JSON fixtures in separate VMs with an 8 MiB allocator
+limit each. It verifies the logged results, peak usage and final teardown.
 
 ```bash
 for test in c_host_test stdlib_test; do
@@ -97,5 +105,9 @@ clang -O3 -fwrapv -Iinclude -Ibench/quickjs bench/hot_paths.c \
 build/hot_paths
 ```
 
-The [ARM64 performance review](docs/arm64-hot-paths.md) separates warmed
-calls from whole scripts and records the compiler memory measurements.
+`hot_paths` reports median call times and XJS allocator statistics. Peak bytes
+and collection counts include fixture setup, two warmups and five timed calls
+in a fresh VM per case. Compiler scratch buffers and JIT pages are outside the
+allocator count. The [ARM64 performance review](docs/arm64-hot-paths.md)
+covers whole scripts, closure calls, object allocation, deep property reads
+and [the 8 MiB host tests](docs/arm64-hot-paths.md#large-graphs-under-an-8-mib-budget).

@@ -460,7 +460,7 @@ pub struct JitArm32State {
                 case OP_GET_UPVAL:
                     u32 uidx = (ins >> 16) & 0xFFu;
                     if wrote && uidx != written_uv { return false; }
-                case OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_NEG,
+                case OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_JS_ADDI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE,
                      OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
@@ -588,7 +588,7 @@ pub struct JitArm32State {
                     a.movt(1, 0xFFF9u); // VAL_TAG_PRIM_HI
                     a.store_r(0, ra);
 
-                case OP_ADDI:
+                case OP_ADDI, OP_JS_ADDI:
                     i8 imm = ((ins >> 24) & 0xFFu) as <i8>;
                     a.load_r(0, rb);
                     a.cmp_r(1, 11);
@@ -1544,7 +1544,7 @@ pub struct JitArm32State {
             u8 op = (ins & 0xFFu) as <u8>;
             switch op {
                 case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM,
-                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_NEG,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_JS_ADDI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
                      OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM,
@@ -1689,12 +1689,8 @@ pub fn jit_arm32_dispatch(
     u32 rel_pc,
     JsVal* R,
     const JsVal* regs,
-    JsObject*? objs,
+    IsolateHeap* heap,
     IcEntry*? ic_all,
-    JsArray*? arrs,
-    JsTypedArray*? typeds,
-    JsClosure*? closures,
-    JsUpval*? upvals,
     u32 cur_closure_id,
     const JsVal*? globals,
     u32 globals_len,
@@ -1705,7 +1701,7 @@ pub fn jit_arm32_dispatch(
     if let p = ctx {
         JitArm32State* js = p as <JitArm32State*>;
         IcEntry*? ic_base = ic_all != null ? &ic_all[m->protos[proto_idx].ic_base] : null;
-        return js->try_exec(m, proto_idx, rel_pc, R, objs, ic_base, arrs, typeds, closures, upvals, cur_closure_id, out_ret, stack_budget);
+        return js->try_exec(m, proto_idx, rel_pc, R, heap->objs, ic_base, heap->arrs, heap->typeds, heap->closures, heap->upvals, cur_closure_id, out_ret, stack_budget);
     }
     return -1;
 }
