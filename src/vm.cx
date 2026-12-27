@@ -23,7 +23,7 @@ pub let u32 VM_MAX_FRAMES     = 256;
 pub let u32 VM_MAX_TRY        = 64;
 pub let u32 NO_CLOSURE        = 0xFFFFFFFFu;
 
-pub type JitDispatchFn = fn(void*?, const SharedModule*, u32, u32, JsVal*, JsObject*?, IcEntry*?, JsArray*?, JsTypedArray*?, JsClosure*?, JsUpval*?, u32, const JsVal*?, u32, JsVal, JsVal*, u32) -> i32;
+pub type JitDispatchFn = fn(void*?, const SharedModule*, u32, u32, JsVal*, const JsVal*, JsObject*?, IcEntry*?, JsArray*?, JsTypedArray*?, JsClosure*?, JsUpval*?, u32, const JsVal*?, u32, JsVal, JsVal*, u32) -> i32;
 pub type JitDestroyFn  = fn(void*?);
 pub type InterruptFn   = fn(void*?) -> i32;
 
@@ -83,6 +83,9 @@ pub struct VmIsolate {
     void*?               jit_ctx = null;
     JitDispatchFn?       jit_dispatch = null;
     JitDestroyFn?        jit_destroy = null;
+    // Permanent JIT rejections in this isolate. Loop PCs are absolute.
+    u32                  skipped_loop = 0xFFFFFFFFu;
+    u32                  skipped_entry = 0xFFFFFFFFu;
 
     InterruptFn?         interrupt_fn = null;
     void*?               interrupt_opaque = null;
@@ -171,7 +174,7 @@ pub struct VmIsolate {
     }
 
     fn init(const SharedModule* m) {
-        var mem_cfg = XjsMem();
+        XjsMem mem_cfg;
         mem_cfg.setup(null, null, null, null, 0);
         self.init_with_mem(m, mem_cfg, null);
     }
@@ -182,7 +185,8 @@ pub struct VmIsolate {
         if m->ic_total > self.ic_count {
             if let np = self.heap.mem.realloc_sized(self.ic_cache as <void*>, (self.ic_count as <usize>) * sizeof<IcEntry>(), (m->ic_total as <usize>) * sizeof<IcEntry>()) {
                 self.ic_cache = np as <IcEntry*>;
-                for (u32 i = self.ic_count; i < m->ic_total; i++) { self.ic_cache[i] = IcEntry(); }
+                IcEntry empty;
+                for (u32 i = self.ic_count; i < m->ic_total; i++) { self.ic_cache[i] = empty; }
                 self.ic_count = m->ic_total;
             }
         }
@@ -195,7 +199,17 @@ pub struct VmIsolate {
         }
     }
 
+    // Each nested native call can advance by up to 256 registers, even
+    // when its caller uses only a few. Reserve space for the current frame.
+    fn jit_budget(u32 base) -> u32 {
+        return base + 256 < VM_REG_STACK_SIZE ? (VM_REG_STACK_SIZE - base - 256) / 256 : 0;
+    }
+
     fn attach_jit(void*? ctx, JitDispatchFn? disp, JitDestroyFn? dtor) {
+        if ctx == null || ctx == self.jit_ctx { return; }
+        if let old = self.jit_destroy { old(self.jit_ctx); }
+        self.skipped_loop = 0xFFFFFFFFu;
+        self.skipped_entry = 0xFFFFFFFFu;
         self.jit_ctx = ctx;
         self.jit_dispatch = disp;
         self.jit_destroy = dtor;
@@ -461,7 +475,7 @@ pub struct VmIsolate {
         return val_local_str(self.heap.adopt_local_str(buf, total, cap));
     }
 
-    fn make_builtin_error(u32 class_id, JsVal* args, u8 argc) -> JsVal {
+    fn make_builtin_error(u32 class_id, const JsVal* args, u8 argc) -> JsVal {
         JsClass* cls = &self.heap.classes[class_id];
         u32 oid = self.heap.new_object_with_proto(cls->proto_obj);
         self.heap.obj_set_prop_direct(oid, ATOM_NAME, val_shared_str(cls->name_atom));
@@ -469,25 +483,28 @@ pub struct VmIsolate {
         self.heap.obj_set_prop_direct(oid, ATOM_MESSAGE, msg);
         if self.mod != null {
             const SharedModule* m = self.mod as <const SharedModule*>;
-            char[512] sbuf = { 0 };
-            i32 pos = 0;
+            // No format conversion is needed. The longest trace is
+            // 32 + 8 * (8 + 40 + 11) = 504 bytes, excluding the terminator.
+            u8[512] sbuf;
             u32 nlen = m->atom_len(cls->name_atom);
-            const u8* np = m->atom_ptr(cls->name_atom);
-            pos += snprintf(&sbuf[pos], (512 - pos) as <usize>, "%.*s", (nlen < 32 ? nlen : 32) as <i32>, np as <const char*>);
-            i32 d = (self.frame_depth as <i32>) - 1;
-            i32 shown = 0;
-            while d >= 0 && shown < 8 && pos < 460 {
-                u32 pidx = self.frames[d as <u32>].proto_idx;
-                if pidx < m->protos_len {
-                    u32 na = m->protos[pidx].name_atom;
-                    const u8* fp = m->atom_ptr(na);
-                    u32 fl = m->atom_len(na);
-                    pos += snprintf(&sbuf[pos], (512 - pos) as <usize>, "\n    at %.*s (<script>)", (fl < 40 ? fl : 40) as <i32>, fp as <const char*>);
-                }
-                d -= 1; shown += 1;
+            u32 pos = nlen < 32 ? nlen : 32;
+            memcpy(&sbuf[0], m->atom_ptr(cls->name_atom), pos as <usize>);
+            for (u32 i = 0; i < self.frame_depth && i < 8; i++) {
+                u32 pidx = self.frames[self.frame_depth - i - 1].proto_idx;
+                if pidx >= m->protos_len { continue; }
+                u32 na = m->protos[pidx].name_atom;
+                if na >= m->atoms_len { continue; }
+                u32 fl = m->atom_len(na);
+                if fl > 40 { fl = 40; }
+                memcpy(&sbuf[pos], "\n    at " as <const u8*>, 8);
+                pos += 8;
+                memcpy(&sbuf[pos], m->atom_ptr(na), fl as <usize>);
+                pos += fl;
+                memcpy(&sbuf[pos], " (<script>)" as <const u8*>, 11);
+                pos += 11;
             }
             u32 sa = self.heap.find_or_intern_atom(m, "stack" as <const u8*>, 5);
-            self.heap.obj_set_prop_direct(oid, sa, val_local_str(self.heap.new_local_str((&sbuf[0]) as <const u8*>, pos as <u32>)));
+            self.heap.obj_set_prop_direct(oid, sa, val_local_str(self.heap.new_local_str(&sbuf[0], pos)));
         }
         return val_obj(oid);
     }
@@ -517,7 +534,7 @@ pub struct VmIsolate {
         return p;
     }
 
-    fn call_native(u32 native_id, JsVal this_v, JsVal* args, u8 argc) -> JsVal {
+    fn call_native(u32 native_id, JsVal this_v, const JsVal* args, u8 argc) -> JsVal {
         if native_id >= HOST_NATIVE_BASE {
             u32 hidx = native_id - HOST_NATIVE_BASE;
             if hidx < self.heap.host_native_count {
@@ -847,7 +864,7 @@ pub struct VmIsolate {
         return val_promise(out_pid);
     }
 
-    fn call_resolver_fn(u32 raw, JsVal* args, u8 argc) {
+    fn call_resolver_fn(u32 raw, const JsVal* args, u8 argc) {
         u32 pid = raw & FUNC_RESOLVER_ID_MASK;
         bool is_rej = (raw & FUNC_RESOLVER_REJ_BIT) != 0;
         JsVal v = argc >= 1 ? args[0] : JS_UNDEFINED;
@@ -855,7 +872,7 @@ pub struct VmIsolate {
         else      { self.promise_resolve_val(pid, v); }
     }
 
-    fn start_async_call(u32 proto_idx, u32 clo_id, JsVal this_v, JsVal* args, u8 argc, u32 call_base) -> JsVal {
+    fn start_async_call(u32 proto_idx, u32 clo_id, JsVal this_v, const JsVal* args, u8 argc, u32 call_base) -> JsVal {
         u32 res_pid = self.heap.new_promise();
         if self.heap.mem.oom { return JS_UNDEFINED; }
         u32 aid = self.heap.new_async_frame(proto_idx, clo_id, this_v, res_pid);
@@ -923,15 +940,15 @@ pub struct VmIsolate {
         if let st = self.heap.async_frames[aid].saved_trys {
             for (u8 i = 0; i < try_cnt; i++) {
                 if self.try_depth < VM_MAX_TRY {
-                    self.try_stack[self.try_depth] = TryHandler(
-                        frame_depth = self.frame_depth,
-                        base = call_base,
-                        proto_idx = proto_idx,
-                        closure_id = clo_id,
-                        this_val = this_v,
-                        catch_pc = st[i].catch_pc,
-                        err_reg = st[i].err_reg
-                    );
+                    TryHandler record;
+                    record.frame_depth = self.frame_depth;
+                    record.base = call_base;
+                    record.proto_idx = proto_idx;
+                    record.closure_id = clo_id;
+                    record.this_val = this_v;
+                    record.catch_pc = st[i].catch_pc;
+                    record.err_reg = st[i].err_reg;
+                    self.try_stack[self.try_depth] = record;
                     self.try_depth += 1;
                 }
             }
@@ -977,7 +994,9 @@ pub struct VmIsolate {
 
     fn run_reaction_job(u32 rid, u8 is_rej, JsVal val, u32 call_base) {
         if rid >= self.heap.reactions_len { return; }
-        PromiseReaction rx = self.heap.reactions[rid];
+        // A callback can grow the reaction pool. Keep a snapshot across it.
+        PromiseReaction rx;
+        *(&rx) = self.heap.reactions[rid];
         JsVal* regs = self.regs as <JsVal*>;
 
         // Root target promise & incoming value on register stack during callback execution
@@ -1101,7 +1120,7 @@ pub struct VmIsolate {
 
     // ─── Re-Entrant JS Call Helper (for Array.map/filter/reduce & Host Callbacks) ─
 
-    pub fn call_value_at(JsVal fn_v, JsVal this_v, JsVal* args, u8 argc, u32 call_base) -> JsVal {
+    pub fn call_value_at(JsVal fn_v, JsVal this_v, const JsVal* args, u8 argc, u32 call_base) -> JsVal {
         if val_is_obj(fn_v) {
             u32 oid = val_as_u32(fn_v);
             if oid < self.heap.objs_len && self.heap.objs[oid].special_kind == OBJ_KIND_BOUND_FN && self.heap.objs[oid].aux != null {
@@ -1344,7 +1363,7 @@ pub struct VmIsolate {
         return -1;
     }
 
-    fn call_builtin_method(JsVal recv, u8 bm_id, JsVal* args, u8 argc, u32 scratch_base) -> JsVal {
+    fn call_builtin_method(JsVal recv, u8 bm_id, const JsVal* args, u8 argc, u32 scratch_base) -> JsVal {
         // 1. String methods
         if val_is_str(recv) {
             const u8*? sp = null; u32 sl = 0;
@@ -1869,6 +1888,15 @@ pub struct VmIsolate {
         u32 orig_proto = recv->proto_obj;
         i32 own_slot = self.heap.shape_lookup(orig_shape, atom_id);
         if own_slot >= 0 {
+            // Keep the first own shape stable for compiled guards.
+            // A second may appear after OSR compilation.
+            if ic->holder_obj == NO_PROTO && ic->shape_id != 0xFFFFFFFFu && ic->shape_id != orig_shape {
+                ic->trans_from = orig_shape | IC_SECOND_SHAPE;
+                ic->trans_to = orig_proto;
+                ic->trans_slot = own_slot as <u16>;
+                return self.heap.obj_read_slot(recv, ic->trans_slot);
+            }
+            ic->trans_from = 0xFFFFFFFFu;
             ic->shape_id = orig_shape;
             ic->proto_guard = orig_proto;
             ic->holder_obj = NO_PROTO;
@@ -2359,7 +2387,6 @@ pub struct VmIsolate {
         IcEntry* ic_all = self.ic_cache as <IcEntry*>;
         IcEntry* ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
         const u32* atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
-
         while true {
             u32 ins = code[pc];
             pc += 1;
@@ -2382,6 +2409,7 @@ pub struct VmIsolate {
                                         ? o->inline_slots[ic->slot_idx]
                                         : self.heap.obj_read_slot(o, ic->slot_idx);
                                     if self.track_ic { self.ic_hits += 1; }
+                                    continue;
                                 } else if ic->holder_obj < self.heap.objs_len && self.heap.objs[ic->holder_obj].shape_id == ic->trans_to {
                                     JsObject* ho = &self.heap.objs[ic->holder_obj];
                                     if (ic->slot_idx & 0x8000u) == 0 {
@@ -2405,6 +2433,10 @@ pub struct VmIsolate {
                                     if self.track_ic { self.ic_misses += 1; }
                                     R[a] = self.get_prop_obj_ic(oid, vo, atom_base[ic_idx], ic, base + (fp->max_regs as <u32>) + 8);
                                 }
+                            } else if (o->shape_id | IC_SECOND_SHAPE) == ic->trans_from && o->proto_obj == ic->trans_to && ic->holder_obj == NO_PROTO {
+                                R[a] = self.heap.obj_read_slot(o, ic->trans_slot);
+                                if self.track_ic { self.ic_hits += 1; }
+                                continue;
                             } else {
                                 if self.track_ic { self.ic_misses += 1; }
                                 R[a] = self.get_prop_obj_ic(oid, vo, atom_base[ic_idx], ic, base + (fp->max_regs as <u32>) + 8);
@@ -2448,10 +2480,12 @@ pub struct VmIsolate {
                                 if o->shape_id == ic->shape_id && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
                                     o->inline_slots[ic->slot_idx] = vv;
                                     if self.track_ic { self.ic_hits += 1; }
+                                    continue;
                                 } else if ic->holder_obj == NO_PROTO && o->shape_id == ic->trans_from && (ic->trans_slot as <u32>) < OBJ_INLINE_SLOTS {
                                     o->shape_id = ic->trans_to;
                                     o->inline_slots[ic->trans_slot] = vv;
                                     if self.track_ic { self.ic_hits += 1; }
+                                    continue;
                                 } else if o->shape_id == ic->shape_id && o->proto_obj == ic->proto_guard && ic->holder_obj != NO_PROTO && (ic->slot_idx & 0x8000u) != 0 && ic->holder_obj < self.heap.objs_len && self.heap.objs[ic->holder_obj].shape_id == ic->trans_to && self.heap.objs[ic->holder_obj].aux != null && ((ic->slot_idx & 0x7FFFu) as <u32>) < self.heap.objs[ic->holder_obj].aux->descs_len {
                                     JsVal sfn = self.heap.objs[ic->holder_obj].aux->descs[(ic->slot_idx & 0x7FFFu) as <u32>].setter;
                                     if val_is_func(sfn) {
@@ -2533,59 +2567,65 @@ pub struct VmIsolate {
                         R[a] = val_f64(self.val_to_f64(vb) * self.val_to_f64(vc));
                     }
 
-                case OP_FOR_LT_INC:
-                    if self.open_upval_count > 0 { self.close_upvals(base + (a as <u32>)); }
-                    JsVal vi = R[a];
-                    JsVal vl = R[(a as <u32>) + 1];
-                    if val_is_i32(vi) && val_is_i32(vl) {
-                        i32 next_i = val_as_i32(vi) + 1;
-                        R[a] = val_i32(next_i);
-                        if next_i < val_as_i32(vl) {
-                            pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>;
-                            if self.heap.mem.oom { self.has_error = true; return JS_UNDEFINED; }
-                            if let ifn = self.interrupt_fn {
-                                self.interrupt_tick += 1;
-                                if (self.interrupt_tick & 4095u) == 0 && ifn(self.interrupt_opaque) != 0 {
-                                    self.has_error = true;
-                                    self.throw_type_error("interrupted");
-                                    return JS_UNDEFINED;
-                                }
-                            }
-                            if self.heap.alloc_since_gc >= self.heap.gc_threshold {
-                                self.run_gc(base + (fp->max_regs as <u32>), cur_closure, cur_this);
-                            }
-                            if let jfn = self.jit_dispatch {
-                                if cur_async_frame == FREE_NONE && !self.track_ic && (self.open_upval_count == 0 || !self.has_open_upval_ge(base + (a as <u32>))) {
-                                    JsVal jret = JS_UNDEFINED;
-                                    u32 rel = pc - fp->code_off;
-                                    u32 budget = (VM_REG_STACK_SIZE > base + 512) ? 128u : 0u;
-                                    i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, self.heap.objs, ic_base, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
-                                    if jrc == 0 {
-                                        if self.open_upval_count > 0 { self.close_upvals(base); }
-                                        if self.frame_depth <= stop_depth { return jret; }
-                                        self.frame_depth -= 1;
-                                        CallFrame* cf = &self.frames[self.frame_depth];
-                                        regs[cf->ret_slot] = (cf->is_construct && !val_is_obj(jret)) ? cf->constructed_obj : jret;
-                                        cur_proto = cf->proto_idx; cur_closure = cf->closure_id; cur_this = cf->this_val;
-                                        fp = &protos[cur_proto]; pc = cf->pc; base = cf->base; R = &regs[base];
-                                        ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                                        atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
-                                    } else if jrc > 0 {
-                                        pc = fp->code_off + ((jrc - 1) as <u32>);
-                                    }
-                                }
+                case OP_FOR_LT_INC, OP_JMP:
+                    if op == OP_FOR_LT_INC {
+                        if self.open_upval_count > 0 { self.close_upvals(base + (a as <u32>)); }
+                        JsVal vi = R[a];
+                        JsVal vl = R[(a as <u32>) + 1];
+                        bool repeat = false;
+                        if val_is_i32(vi) && val_is_i32(vl) && val_as_i32(vi) < 2147483647 {
+                            i32 next_i = val_as_i32(vi) + 1;
+                            R[a] = val_i32(next_i);
+                            repeat = next_i < val_as_i32(vl);
+                        } else {
+                            f64 next_f = self.val_to_f64(vi) + 1.0;
+                            R[a] = val_num(next_f);
+                            repeat = next_f < self.val_to_f64(vl);
+                        }
+                        if !repeat { continue; }
+                    }
+                    i32 off = dec_sbx(ins);
+                    pc = ((pc as <i32>) + off) as <u32>;
+                    if off < 0 {
+                        if self.heap.mem.oom { self.has_error = true; return JS_UNDEFINED; }
+                        if let ifn = self.interrupt_fn {
+                            self.interrupt_tick += 1;
+                            if (self.interrupt_tick & 4095u) == 0 && ifn(self.interrupt_opaque) != 0 {
+                                self.has_error = true;
+                                self.throw_type_error("interrupted");
+                                return JS_UNDEFINED;
                             }
                         }
-                    } else {
-                        f64 next_f = val_as_f64(vi) + 1.0;
-                        R[a] = val_f64(next_f);
-                        if next_f < val_as_f64(vl) {
-                            pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>;
-                            if self.heap.alloc_since_gc >= self.heap.gc_threshold {
-                                self.run_gc(base + (fp->max_regs as <u32>), cur_closure, cur_this);
+                        if self.heap.alloc_since_gc >= self.heap.gc_threshold {
+                            self.run_gc(base + (fp->max_regs as <u32>), cur_closure, cur_this);
+                        }
+                        if let jfn = self.jit_dispatch {
+                            if pc != self.skipped_loop && cur_async_frame == FREE_NONE && !self.track_ic && self.interrupt_fn == null && (op == OP_JMP || self.open_upval_count == 0 || !self.has_open_upval_ge(base + (a as <u32>))) {
+                                JsVal jret = JS_UNDEFINED;
+                                u32 rel = pc - fp->code_off;
+                                u32 budget = self.jit_budget(base);
+                                i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
+                                if jrc == 0 {
+                                    if self.open_upval_count > 0 { self.close_upvals(base); }
+                                    if self.frame_depth <= stop_depth { return jret; }
+                                    self.frame_depth -= 1;
+                                    CallFrame* cf = &self.frames[self.frame_depth];
+                                    regs[cf->ret_slot] = (cf->is_construct && !val_is_obj(jret)) ? cf->constructed_obj : jret;
+                                    cur_proto = cf->proto_idx; cur_closure = cf->closure_id; cur_this = cf->this_val;
+                                    fp = &protos[cur_proto]; pc = cf->pc; base = cf->base; R = &regs[base];
+                                    ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
+                                    atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                                } else if jrc == JIT_SKIP_SITE {
+                                    self.skipped_loop = pc;
+                                } else if jrc > 0 {
+                                    pc = fp->code_off + ((jrc - 1) as <u32>);
+                                }
                             }
                         }
                     }
+
+                case OP_NOP:
+                    continue;
 
                 case OP_MOV:
                     R[a] = R[(ins >> 16) & 0xFFu];
@@ -2603,17 +2643,16 @@ pub struct VmIsolate {
                     } else {
                         i32 jrc_d = -1;
                         if let jfn = self.jit_dispatch {
-                            if !self.track_ic && protos[pidx].flags == 0 && argc == protos[pidx].arity {
+                            if self.skipped_entry != (pidx as <u32>) && !self.track_ic && self.interrupt_fn == null && protos[pidx].flags == 0 && argc == protos[pidx].arity {
                                 const FnProto* cfp = &protos[pidx];
                                 u32 cbase = base + (a as <u32>) + 1;
                                 if cbase + (cfp->max_regs as <u32>) + 64 < VM_REG_STACK_SIZE {
                                     JsVal* cR = &regs[cbase];
                                     for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                     JsVal jret = JS_UNDEFINED;
-                                    u32 budget = (VM_REG_STACK_SIZE - cbase) / ((cfp->max_regs as <u32>) + 4);
-                                    if budget > 128 { budget = 128; }
-                                    IcEntry*? cic = ic_all != null ? &ic_all[cfp->ic_base] : null;
-                                    jrc_d = jfn(self.jit_ctx, m, pidx as <u32>, 0, cR, self.heap.objs, cic, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, NO_CLOSURE, self.globals, self.globals_len, sloppy_this, &jret, budget);
+                                    u32 budget = self.jit_budget(cbase);
+                                    jrc_d = jfn(self.jit_ctx, m, pidx as <u32>, 0, cR, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, NO_CLOSURE, self.globals, self.globals_len, sloppy_this, &jret, budget);
+                                    if jrc_d == JIT_SKIP_SITE { self.skipped_entry = pidx as <u32>; }
                                     if jrc_d == 0 {
                                         R[a] = jret;
                                         continue;
@@ -2700,16 +2739,15 @@ pub struct VmIsolate {
                             } else {
                                 i32 jrc_m = -1;
                                 if let jfn = self.jit_dispatch {
-                                    if !self.track_ic && cfp->flags == 0 && argc == cfp->arity {
+                                    if self.skipped_entry != t_proto && !self.track_ic && self.interrupt_fn == null && (cfp->flags == 0 || cfp->flags == FN_FLAG_ARROW) && argc == cfp->arity {
                                         u32 cbase = base + (a as <u32>) + 1;
                                         if cbase + (cfp->max_regs as <u32>) + 64 < VM_REG_STACK_SIZE {
                                             JsVal* cR = &regs[cbase];
                                             for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                             JsVal jret = JS_UNDEFINED;
-                                            u32 budget = (VM_REG_STACK_SIZE - cbase) / ((cfp->max_regs as <u32>) + 4);
-                                            if budget > 128 { budget = 128; }
-                                            IcEntry*? cic = ic_all != null ? &ic_all[cfp->ic_base] : null;
-                                            jrc_m = jfn(self.jit_ctx, m, t_proto, 0, cR, self.heap.objs, cic, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, t_clo, self.globals, self.globals_len, recv_v, &jret, budget);
+                                            u32 budget = self.jit_budget(cbase);
+                                            jrc_m = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, t_clo, self.globals, self.globals_len, recv_v, &jret, budget);
+                                            if jrc_m == JIT_SKIP_SITE { self.skipped_entry = t_proto; }
                                             if jrc_m == 0 {
                                                 R[a] = jret;
                                                 continue;
@@ -2828,16 +2866,15 @@ pub struct VmIsolate {
                             } else {
                                 i32 jrc_c = -1;
                                 if let jfn = self.jit_dispatch {
-                                    if !self.track_ic && cfp->flags == 0 && argc == cfp->arity {
+                                    if self.skipped_entry != t_proto && !self.track_ic && self.interrupt_fn == null && (cfp->flags == 0 || cfp->flags == FN_FLAG_ARROW) && argc == cfp->arity {
                                         u32 cbase = base + (a as <u32>) + 1;
                                         if cbase + (cfp->max_regs as <u32>) + 64 < VM_REG_STACK_SIZE {
                                             JsVal* cR = &regs[cbase];
                                             for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                             JsVal jret = JS_UNDEFINED;
-                                            u32 budget = (VM_REG_STACK_SIZE - cbase) / ((cfp->max_regs as <u32>) + 4);
-                                            if budget > 128 { budget = 128; }
-                                            IcEntry*? cic = ic_all != null ? &ic_all[cfp->ic_base] : null;
-                                            jrc_c = jfn(self.jit_ctx, m, t_proto, 0, cR, self.heap.objs, cic, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, t_clo, self.globals, self.globals_len, call_this, &jret, budget);
+                                            u32 budget = self.jit_budget(cbase);
+                                            jrc_c = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, self.heap.objs, ic_all, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, t_clo, self.globals, self.globals_len, call_this, &jret, budget);
+                                            if jrc_c == JIT_SKIP_SITE { self.skipped_entry = t_proto; }
                                             if jrc_c == 0 {
                                                 R[a] = jret;
                                                 continue;
@@ -2970,45 +3007,6 @@ pub struct VmIsolate {
                 case OP_JMP_FALSE:
                     if !val_truthy(R[a]) { pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>; }
 
-                case OP_JMP:
-                    i32 off = dec_sbx(ins);
-                    pc = ((pc as <i32>) + off) as <u32>;
-                    if off < 0 {
-                        if self.heap.mem.oom { self.has_error = true; return JS_UNDEFINED; }
-                        if let ifn = self.interrupt_fn {
-                            self.interrupt_tick += 1;
-                            if (self.interrupt_tick & 4095u) == 0 && ifn(self.interrupt_opaque) != 0 {
-                                self.has_error = true;
-                                self.throw_type_error("interrupted");
-                                return JS_UNDEFINED;
-                            }
-                        }
-                        if self.heap.alloc_since_gc >= self.heap.gc_threshold {
-                            self.run_gc(base + (fp->max_regs as <u32>), cur_closure, cur_this);
-                        }
-                        if let jfn = self.jit_dispatch {
-                            if cur_async_frame == FREE_NONE && !self.track_ic {
-                                JsVal jret = JS_UNDEFINED;
-                                u32 rel = pc - fp->code_off;
-                                u32 budget = (VM_REG_STACK_SIZE > base + 512) ? 128u : 0u;
-                                i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, self.heap.objs, ic_base, self.heap.arrs, self.heap.typeds, self.heap.closures, self.heap.upvals, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
-                                if jrc == 0 {
-                                    if self.open_upval_count > 0 { self.close_upvals(base); }
-                                    if self.frame_depth <= stop_depth { return jret; }
-                                    self.frame_depth -= 1;
-                                    CallFrame* cf = &self.frames[self.frame_depth];
-                                    regs[cf->ret_slot] = (cf->is_construct && !val_is_obj(jret)) ? cf->constructed_obj : jret;
-                                    cur_proto = cf->proto_idx; cur_closure = cf->closure_id; cur_this = cf->this_val;
-                                    fp = &protos[cur_proto]; pc = cf->pc; base = cf->base; R = &regs[base];
-                                    ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                                    atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
-                                } else if jrc > 0 {
-                                    pc = fp->code_off + ((jrc - 1) as <u32>);
-                                }
-                            }
-                        }
-                    }
-
                 case OP_GET_ELEM:
                     JsVal va = R[(ins >> 16) & 0xFFu];
                     JsVal vi = R[(ins >> 24) & 0xFFu];
@@ -3017,6 +3015,7 @@ pub struct VmIsolate {
                         if val_is_arr(va) {
                             JsArray* arr = &self.heap.arrs[val_as_u32(va)];
                             R[a] = (idx >= 0 && (idx as <u32>) < arr->len) ? arr->data[idx as <u32>] : JS_UNDEFINED;
+                            continue;
                         } else if val_is_typed(va) {
                             R[a] = idx >= 0 ? self.heap.typed_get(val_as_u32(va), idx as <u32>) : JS_UNDEFINED;
                         } else {
@@ -3061,6 +3060,7 @@ pub struct VmIsolate {
                                 JsArray* arr = &self.heap.arrs[val_as_u32(va)];
                                 if (idx as <u32>) < arr->len { arr->data[idx as <u32>] = vv; }
                                 else { self.heap.arr_set(val_as_u32(va), idx as <u32>, vv); }
+                                continue;
                             } else {
                                 self.heap.typed_set(val_as_u32(va), idx as <u32>, vv);
                             }
@@ -3199,12 +3199,19 @@ pub struct VmIsolate {
                             u32 new_oid = self.heap.new_object_with_proto(cls->proto_obj);
                             JsVal inst = val_obj(new_oid);
                             if self.frame_depth >= VM_MAX_FRAMES { self.has_error = true; return JS_UNDEFINED; }
-                            self.frames[self.frame_depth] = CallFrame(
-                                proto_idx = cur_proto, closure_id = cur_closure,
-                                pc = pc, base = base, ret_slot = base + (a as <u32>),
-                                this_val = cur_this, constructed_obj = inst,
-                                new_target = self.cur_new_target, args_val = self.cur_args_val, argc = self.cur_argc, is_construct = true
-                            );
+                            CallFrame record;
+                            record.proto_idx = cur_proto;
+                            record.closure_id = cur_closure;
+                            record.pc = pc;
+                            record.base = base;
+                            record.ret_slot = base + (a as <u32>);
+                            record.this_val = cur_this;
+                            record.constructed_obj = inst;
+                            record.new_target = self.cur_new_target;
+                            record.args_val = self.cur_args_val;
+                            record.argc = self.cur_argc;
+                            record.is_construct = true;
+                            self.frames[self.frame_depth] = record;
                             self.frame_depth += 1;
                             self.cur_new_target = cv;
                             self.cur_argc = argc;
@@ -3263,12 +3270,19 @@ pub struct VmIsolate {
                             u32 new_oid = self.heap.new_object_with_proto(fproto);
                             JsVal inst = val_obj(new_oid);
                             if self.frame_depth >= VM_MAX_FRAMES { self.has_error = true; return JS_UNDEFINED; }
-                            self.frames[self.frame_depth] = CallFrame(
-                                proto_idx = cur_proto, closure_id = cur_closure,
-                                pc = pc, base = base, ret_slot = base + (a as <u32>),
-                                this_val = cur_this, constructed_obj = inst,
-                                new_target = self.cur_new_target, args_val = self.cur_args_val, argc = self.cur_argc, is_construct = true
-                            );
+                            CallFrame record;
+                            record.proto_idx = cur_proto;
+                            record.closure_id = cur_closure;
+                            record.pc = pc;
+                            record.base = base;
+                            record.ret_slot = base + (a as <u32>);
+                            record.this_val = cur_this;
+                            record.constructed_obj = inst;
+                            record.new_target = self.cur_new_target;
+                            record.args_val = self.cur_args_val;
+                            record.argc = self.cur_argc;
+                            record.is_construct = true;
+                            self.frames[self.frame_depth] = record;
                             self.frame_depth += 1;
                             self.cur_new_target = cv;
                             self.cur_argc = argc;
@@ -3348,13 +3362,20 @@ pub struct VmIsolate {
                             R[a] = cur_this;
                         } else {
                             if self.frame_depth >= VM_MAX_FRAMES { self.has_error = true; return JS_UNDEFINED; }
-                            self.frames[self.frame_depth] = CallFrame(
-                                proto_idx = cur_proto, closure_id = cur_closure,
-                                pc = pc, base = base, ret_slot = base + (a as <u32>),
-                                this_val = cur_this, constructed_obj = cur_this,
-                                new_target = self.cur_new_target, args_val = self.cur_args_val, argc = self.cur_argc,
-                                is_construct = false, is_super_call = true
-                            );
+                            CallFrame record;
+                            record.proto_idx = cur_proto;
+                            record.closure_id = cur_closure;
+                            record.pc = pc;
+                            record.base = base;
+                            record.ret_slot = base + (a as <u32>);
+                            record.this_val = cur_this;
+                            record.constructed_obj = cur_this;
+                            record.new_target = self.cur_new_target;
+                            record.args_val = self.cur_args_val;
+                            record.argc = self.cur_argc;
+                            record.is_construct = false;
+                            record.is_super_call = true;
+                            self.frames[self.frame_depth] = record;
                             self.frame_depth += 1;
                             self.cur_argc = argc;
                             u32 craw = val_as_u32(scls->ctor_fn);
@@ -3397,23 +3418,40 @@ pub struct VmIsolate {
 
                 case OP_TRY_PUSH:
                     if self.try_depth < VM_MAX_TRY {
-                        self.try_stack[self.try_depth] = TryHandler(
-                            frame_depth = self.frame_depth,
-                            base = base,
-                            proto_idx = cur_proto,
-                            closure_id = cur_closure,
-                            this_val = cur_this,
-                            catch_pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>,
-                            err_reg = a
-                        );
+                        TryHandler record;
+                        record.frame_depth = self.frame_depth;
+                        record.base = base;
+                        record.proto_idx = cur_proto;
+                        record.closure_id = cur_closure;
+                        record.this_val = cur_this;
+                        record.catch_pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>;
+                        record.err_reg = a;
+                        self.try_stack[self.try_depth] = record;
                         self.try_depth += 1;
                     }
 
                 case OP_TRY_POP:
                     if self.try_depth > stop_try_depth { self.try_depth -= 1; }
 
-                case OP_THROW:
+                case OP_THROW, OP_NEW_ARR_LEN:
                     JsVal err_v = R[a];
+                    if op == OP_NEW_ARR_LEN {
+                        JsVal arg = R[(ins >> 16) & 0xFFu];
+                        if !val_is_num(arg) {
+                            u32 id = self.heap.new_array(1);
+                            self.heap.arr_push(id, arg);
+                            R[a] = val_arr(id);
+                            continue;
+                        }
+                        f64 n = val_as_f64(arg);
+                        if n >= 0.0 && n <= 4294967295.0 && ((n as <u32>) as <f64>) == n {
+                            u32 len = n as <u32>;
+                            R[a] = val_arr(self.heap.new_array_len(len));
+                            continue;
+                        }
+                        JsVal msg = val_local_str(self.heap.new_local_str("Invalid array length" as <const u8*>, 20));
+                        err_v = self.make_builtin_error(CLASS_ID_RANGEERROR, &msg, 1);
+                    }
                     if self.try_depth > stop_try_depth && self.try_stack[self.try_depth - 1].frame_depth >= stop_depth {
                         self.try_depth -= 1;
                         TryHandler* th = &self.try_stack[self.try_depth];
@@ -3537,7 +3575,10 @@ pub struct VmIsolate {
                                 AsyncTrySave* dst_t = tp as <AsyncTrySave*>;
                                 for (u8 i = 0; i < tcnt; i++) {
                                     TryHandler* th = &self.try_stack[t_start + (i as <u32>)];
-                                    dst_t[i] = AsyncTrySave(catch_pc = th->catch_pc, err_reg = th->err_reg);
+                                    AsyncTrySave saved;
+                                    saved.catch_pc = th->catch_pc;
+                                    saved.err_reg = th->err_reg;
+                                    dst_t[i] = saved;
                                 }
                                 af->saved_trys = dst_t;
                                 af->saved_try_count = tcnt;
@@ -3619,10 +3660,6 @@ pub struct VmIsolate {
 
                 case OP_NEW_ARR:
                     R[a] = val_arr(self.heap.new_array((ins >> 16) & 0xFFu));
-
-                case OP_NEW_ARR_LEN:
-                    i32 n = val_to_i32(R[(ins >> 16) & 0xFFu]);
-                    R[a] = val_arr(self.heap.new_array_len(n > 0 ? (n as <u32>) : 0u));
 
                 case OP_ARR_PUSH:
                     JsVal va = R[a];

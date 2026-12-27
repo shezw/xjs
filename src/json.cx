@@ -210,7 +210,8 @@ priv fn stringify_val(JsonWriter* w, IsolateHeap* h, const SharedModule* m, JsVa
 }
 
 pub fn xjs_json_stringify(IsolateHeap* h, const SharedModule* m, JsVal v) -> JsVal {
-    var w = JsonWriter(&h->mem, 256);
+    JsonWriter w;
+    w.init(&h->mem, 256);
     if w.buf == null { return JS_UNDEFINED; }
     stringify_val(&w, h, m, v, 0);
     if h->mem.oom {
@@ -469,6 +470,12 @@ struct JsonParser {
 }
 
 pub fn xjs_json_parse(IsolateHeap* h, const SharedModule* m, const u8* src, u32 len) -> JsVal {
-    var p = JsonParser(src = src, len = len, pos = 0, heap = h, mod = m, has_error = false);
+    JsonParser p;
+    p.src = src;
+    p.len = len;
+    p.pos = 0;
+    p.heap = h;
+    p.mod = m;
+    p.has_error = false;
     return p.parse_val(0);
 }

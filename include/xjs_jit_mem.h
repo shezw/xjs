@@ -8,6 +8,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Never dispatch machine code for a different instruction set. */
+static inline int xjs_jit_can_arm64(void) {
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static inline int xjs_jit_can_arm32(void) {
+#if defined(__linux__) && defined(__arm__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 #if defined(__APPLE__) && defined(__aarch64__)
 #include <sys/mman.h>
 #include <pthread.h>

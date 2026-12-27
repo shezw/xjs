@@ -46,9 +46,9 @@ fn main(i32 argc, char** argv) -> i32 {
         const char* path = argv[argi + 1];
         u32 len = 0;
         if let buf = read_whole_file(path, &len) {
-            var m = SharedModule();
+            SharedModule m;
             m.init();
-            var ml = ModuleLoader();
+            ModuleLoader ml;
             bool ok = false;
             if ml.is_es_module(path, buf, len) {
                 free(buf as <void*>);
@@ -59,7 +59,7 @@ fn main(i32 argc, char** argv) -> i32 {
                     return 1;
                 }
             } else {
-                var c = Compiler();
+                Compiler c;
                 ok = c.compile(&m, buf, len);
                 free(buf as <void*>);
                 if !ok {
@@ -69,7 +69,8 @@ fn main(i32 argc, char** argv) -> i32 {
                 }
             }
             defer m.destroy();
-            var iso = VmIsolate(&m);
+            VmIsolate iso;
+            iso.init(&m);
             defer iso.destroy();
             if use_jit {
                 iso.attach_jit(jit_arm32_create(), jit_arm32_dispatch, jit_arm32_destroy);
@@ -88,16 +89,17 @@ fn main(i32 argc, char** argv) -> i32 {
     }
     if strcmp(cmd, "eval") == 0 && argi + 1 < argc {
         str code = str_from_cstr(argv[argi + 1]);
-        var m = SharedModule();
+        SharedModule m;
         m.init();
-        var c = Compiler();
+        Compiler c;
         if !c.compile(&m, code.ptr as <const u8*>, code.len as <u32>) {
             printf("Compile error: %s\n", &c.err_msg[0]);
             m.destroy();
             return 1;
         }
         defer m.destroy();
-        var iso = VmIsolate(&m);
+        VmIsolate iso;
+        iso.init(&m);
         defer iso.destroy();
         if use_jit {
             iso.attach_jit(jit_arm32_create(), jit_arm32_dispatch, jit_arm32_destroy);

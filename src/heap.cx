@@ -333,10 +333,16 @@ pub struct ShapeEdge {
     u16  slot_idx = 0;
 }
 
+// Large functions may share an IC between reads and writes of the same
+// property. Tag the second read shape so it cannot become a SET transition.
+pub let u32 IC_SECOND_SHAPE = 0x80000000u;
+
 pub struct IcEntry {
     u32  shape_id = 0xFFFFFFFFu;
     u32  proto_guard = 0xFFFFFFFFu;
     u32  holder_obj = 0xFFFFFFFFu;
+    // SET: shape transition. Own GET: second shape, prototype and slot.
+    // Inherited GET: trans_from is invalid, trans_to guards the holder.
     u32  trans_from = 0xFFFFFFFFu;
     u32  trans_to = 0;
     u16  slot_idx = 0;
@@ -514,7 +520,7 @@ pub struct IsolateHeap {
     u32            live_objects = 0;
 
     fn init_with_mem(XjsMem m) {
-        self.mem = m;
+        *(&self.mem) = m;
         self.objs = null; self.objs_len = 0; self.objs_cap = 0; self.free_obj = FREE_NONE;
         self.arrs = null; self.arrs_len = 0; self.arrs_cap = 0; self.free_arr = FREE_NONE;
         self.typeds = null; self.typeds_len = 0; self.typeds_cap = 0; self.free_typed = FREE_NONE;
@@ -549,7 +555,9 @@ pub struct IsolateHeap {
         self.shapes_cap = 32;
         if let p = self.mem.alloc((self.shapes_cap as <usize>) * sizeof<Shape>()) {
             self.shapes = p as <Shape*>;
-            self.shapes[0] = Shape(parent_id = 0, atom_id = 0xFFFFFFFFu, slot_idx = 0, prop_count = 0);
+            Shape shape;
+            shape.atom_id = 0xFFFFFFFFu;
+            self.shapes[0] = shape;
             self.shapes_len = 1;
         } else {
             self.shapes_cap = 0;
@@ -586,7 +594,7 @@ pub struct IsolateHeap {
     }
 
     fn init() {
-        var m = XjsMem();
+        XjsMem m;
         m.setup(null, null, null, null, 0);
         self.init_with_mem(m);
     }
@@ -777,11 +785,11 @@ pub struct IsolateHeap {
             } else { return 0; }
         }
         u16 id = self.host_class_count + 1;
-        self.host_classes[self.host_class_count as <u32>] = HostClassEntry(
-            opaque = opaque,
-            trace_fn = trace_fn,
-            finalizer_fn = fin_fn
-        );
+        HostClassEntry hostClass;
+        hostClass.opaque = opaque;
+        hostClass.trace_fn = trace_fn;
+        hostClass.finalizer_fn = fin_fn;
+        self.host_classes[self.host_class_count as <u32>] = hostClass;
         self.host_class_count = id;
         return id;
     }
@@ -795,7 +803,11 @@ pub struct IsolateHeap {
             } else { return 0xFFFFFFFFu; }
         }
         u32 idx = self.host_native_count;
-        self.host_natives[idx] = HostNativeEntry(fn_ptr = fn_ptr, user_data = user_data, prop_obj = NO_PROTO, is_ctor = 0);
+        HostNativeEntry native;
+        native.fn_ptr = fn_ptr;
+        native.user_data = user_data;
+        native.prop_obj = NO_PROTO;
+        self.host_natives[idx] = native;
         self.host_native_count += 1;
         return HOST_NATIVE_BASE + idx;
     }
@@ -809,7 +821,10 @@ pub struct IsolateHeap {
             } else { return 0; }
         }
         u32 id = self.symbols_len;
-        self.symbols[id] = JsSymbolEntry(desc = desc, is_global = is_global ? 1 : 0);
+        JsSymbolEntry symbol;
+        symbol.desc = desc;
+        symbol.is_global = is_global ? 1 : 0;
+        self.symbols[id] = symbol;
         self.symbols_len += 1;
         return id;
     }
@@ -869,7 +884,10 @@ pub struct IsolateHeap {
                         pid = self.ext_pins_len;
                         self.ext_pins_len += 1;
                     }
-                    self.ext_pins[pid] = ExtPinEntry(val = v, refcount = 1);
+                    ExtPinEntry pin;
+                    pin.val = v;
+                    pin.refcount = 1;
+                    self.ext_pins[pid] = pin;
                     if first_tomb != 0xFFFFFFFFu {
                         self.ext_pin_ht[first_tomb] = pid;
                     } else {
@@ -899,7 +917,10 @@ pub struct IsolateHeap {
             } else { return; }
         }
         u32 pid = self.ext_pins_len;
-        self.ext_pins[pid] = ExtPinEntry(val = v, refcount = 1);
+        ExtPinEntry pin;
+        pin.val = v;
+        pin.refcount = 1;
+        self.ext_pins[pid] = pin;
         self.ext_pins_len += 1;
         self.ext_pin_rehash(512);
     }
@@ -1023,7 +1044,11 @@ pub struct IsolateHeap {
             } else { return 0; }
         }
         u32 lid = self.latoms_len;
-        self.latoms[lid] = AtomEntry(off = off, len = len, hash = h);
+        AtomEntry atom;
+        atom.off = off;
+        atom.len = len;
+        atom.hash = h;
+        self.latoms[lid] = atom;
         self.latoms_len += 1;
         if (self.latoms_len + 1) * 2 > self.latom_ht_cap {
             u32 ncap = self.latom_ht_cap == 0 ? 64 : self.latom_ht_cap * 2;
@@ -1150,7 +1175,12 @@ pub struct IsolateHeap {
             } else { return null; }
         }
         u32 idx = ax->descs_len;
-        ax->descs[idx] = JsPropDesc(atom_id = atom_id, flags = PROP_DEFAULT, getter = JS_UNDEFINED, setter = JS_UNDEFINED);
+        JsPropDesc desc;
+        desc.atom_id = atom_id;
+        desc.flags = PROP_DEFAULT;
+        desc.getter = JS_UNDEFINED;
+        desc.setter = JS_UNDEFINED;
+        ax->descs[idx] = desc;
         ax->descs_len += 1;
         return &ax->descs[idx];
     }
@@ -1250,10 +1280,15 @@ pub struct IsolateHeap {
             } else { return 0; }
         }
         u32 cid = self.classes_len;
-        self.classes[cid] = JsClass(
-            ctor_fn = ctor_fn, parent_class = parent_class, proto_obj = proto_oid,
-            static_obj = static_oid, name_atom = name_atom, is_builtin_error = is_builtin_error, gc_mark = 0, gc_alive = 1
-        );
+        JsClass klass;
+        klass.ctor_fn = ctor_fn;
+        klass.parent_class = parent_class;
+        klass.proto_obj = proto_oid;
+        klass.static_obj = static_oid;
+        klass.name_atom = name_atom;
+        klass.is_builtin_error = is_builtin_error;
+        klass.gc_alive = 1;
+        self.classes[cid] = klass;
         self.classes_len += 1;
         return cid;
     }
@@ -1324,6 +1359,10 @@ pub struct IsolateHeap {
 
     fn new_array(u32 init_cap) -> u32 {
         if self.mem.oom { return 0; }
+        if sizeof<usize>() == 4 && init_cap > 0x1FFFFFFFu {
+            self.mem.oom = true;
+            return 0;
+        }
         self.alloc_since_gc += 1;
         u32 id = 0;
         if self.free_arr != FREE_NONE {
@@ -1428,11 +1467,15 @@ pub struct IsolateHeap {
             if let bp = self.mem.zalloc(blen as <usize>) { buf = bp as <u8*>; }
             else { blen = 0; len = 0; }
         }
-        self.typeds[id] = JsTypedArray(
-            data = buf, len = len, byte_len = blen, kind = kind,
-            gc_mark = 0, gc_alive = 1, owns_data = 1, next_free = FREE_NONE,
-            buf_id = FREE_NONE, byte_offset = 0
-        );
+        JsTypedArray typed;
+        typed.data = buf;
+        typed.len = len;
+        typed.byte_len = blen;
+        typed.kind = kind;
+        typed.gc_alive = 1;
+        typed.next_free = FREE_NONE;
+        typed.buf_id = FREE_NONE;
+        self.typeds[id] = typed;
         return id;
     }
 
@@ -1458,11 +1501,17 @@ pub struct IsolateHeap {
         u32 elem_sz = self.typed_elem_size(kind);
         u32 blen = elem_len * elem_sz;
         u8*? dptr = b->data != null ? (&b->data[byte_offset]) : null;
-        self.typeds[id] = JsTypedArray(
-            data = dptr, len = elem_len, byte_len = blen, kind = kind,
-            gc_mark = 0, gc_alive = 1, owns_data = 0, next_free = FREE_NONE,
-            buf_id = backing_id, byte_offset = byte_offset
-        );
+        JsTypedArray typed;
+        typed.data = dptr;
+        typed.len = elem_len;
+        typed.byte_len = blen;
+        typed.kind = kind;
+        typed.gc_alive = 1;
+        typed.owns_data = 0;
+        typed.next_free = FREE_NONE;
+        typed.buf_id = backing_id;
+        typed.byte_offset = byte_offset;
+        self.typeds[id] = typed;
         return id;
     }
 
@@ -1538,10 +1587,14 @@ pub struct IsolateHeap {
             id = self.strs_len;
             self.strs_len += 1;
         }
-        self.strs[id] = LocalStr(
-            data = buf, len = len, cap = cap, hash = fnv1a_32(buf, len),
-            gc_mark = 0, gc_alive = 1, next_free = FREE_NONE
-        );
+        LocalStr strEntry;
+        strEntry.data = buf;
+        strEntry.len = len;
+        strEntry.cap = cap;
+        strEntry.hash = fnv1a_32(buf, len);
+        strEntry.gc_alive = 1;
+        strEntry.next_free = FREE_NONE;
+        self.strs[id] = strEntry;
         return id;
     }
 
@@ -1563,10 +1616,13 @@ pub struct IsolateHeap {
             id = self.upvals_len;
             self.upvals_len += 1;
         }
-        self.upvals[id] = JsUpval(
-            is_open = true, gc_mark = 0, gc_alive = 1,
-            stack_slot = stack_slot, next_free = FREE_NONE, closed_val = JS_UNDEFINED
-        );
+        JsUpval upval;
+        upval.is_open = true;
+        upval.gc_alive = 1;
+        upval.stack_slot = stack_slot;
+        upval.next_free = FREE_NONE;
+        upval.closed_val = JS_UNDEFINED;
+        self.upvals[id] = upval;
         return id;
     }
 
@@ -1594,10 +1650,13 @@ pub struct IsolateHeap {
                 uarr = up as <u32*>;
             } else { upval_count = 0; }
         }
-        self.closures[id] = JsClosure(
-            proto_idx = proto_idx, upval_count = upval_count,
-            gc_mark = 0, gc_alive = 1, next_free = FREE_NONE, upval_ids = uarr
-        );
+        JsClosure closure;
+        closure.proto_idx = proto_idx;
+        closure.upval_count = upval_count;
+        closure.gc_alive = 1;
+        closure.next_free = FREE_NONE;
+        closure.upval_ids = uarr;
+        self.closures[id] = closure;
         return id;
     }
 
@@ -1621,11 +1680,14 @@ pub struct IsolateHeap {
             id = self.promises_len;
             self.promises_len += 1;
         }
-        self.promises[id] = JsPromise(
-            state = PROMISE_PENDING, gc_mark = 0, gc_alive = 1, handled = 0,
-            reactions_head = FREE_NONE, reactions_tail = FREE_NONE,
-            next_free = FREE_NONE, result = JS_UNDEFINED
-        );
+        JsPromise promise;
+        promise.state = PROMISE_PENDING;
+        promise.gc_alive = 1;
+        promise.reactions_head = FREE_NONE;
+        promise.reactions_tail = FREE_NONE;
+        promise.next_free = FREE_NONE;
+        promise.result = JS_UNDEFINED;
+        self.promises[id] = promise;
         return id;
     }
 
@@ -1646,12 +1708,17 @@ pub struct IsolateHeap {
             id = self.reactions_len;
             self.reactions_len += 1;
         }
-        self.reactions[id] = PromiseReaction(
-            kind = kind, gc_mark = 0, gc_alive = 1, pad = 0,
-            target_promise = target_promise, aux_id = aux_id, slot_idx = slot_idx,
-            next_reaction = FREE_NONE, next_free = FREE_NONE,
-            on_fulfilled = on_ful, on_rejected = on_rej
-        );
+        PromiseReaction reaction;
+        reaction.kind = kind;
+        reaction.gc_alive = 1;
+        reaction.target_promise = target_promise;
+        reaction.aux_id = aux_id;
+        reaction.slot_idx = slot_idx;
+        reaction.next_reaction = FREE_NONE;
+        reaction.next_free = FREE_NONE;
+        reaction.on_fulfilled = on_ful;
+        reaction.on_rejected = on_rej;
+        self.reactions[id] = reaction;
         return id;
     }
 
@@ -1672,10 +1739,13 @@ pub struct IsolateHeap {
             id = self.all_states_len;
             self.all_states_len += 1;
         }
-        self.all_states[id] = JsPromiseAllState(
-            arr_id = arr_id, out_promise = out_promise, remaining = remaining,
-            settled = 0, gc_mark = 0, gc_alive = 1, pad = 0, next_free = FREE_NONE
-        );
+        JsPromiseAllState allState;
+        allState.arr_id = arr_id;
+        allState.out_promise = out_promise;
+        allState.remaining = remaining;
+        allState.gc_alive = 1;
+        allState.next_free = FREE_NONE;
+        self.all_states[id] = allState;
         return id;
     }
 
@@ -1697,13 +1767,14 @@ pub struct IsolateHeap {
             id = self.async_frames_len;
             self.async_frames_len += 1;
         }
-        self.async_frames[id] = JsAsyncFrame(
-            proto_idx = proto_idx, closure_id = closure_id, pc = 0,
-            result_promise = result_promise, this_val = this_val,
-            saved_regs = null, saved_trys = null,
-            saved_reg_count = 0, saved_try_count = 0, resume_reg = 0,
-            state = 0, gc_mark = 0, gc_alive = 1, pad = 0, next_free = FREE_NONE
-        );
+        JsAsyncFrame frame;
+        frame.proto_idx = proto_idx;
+        frame.closure_id = closure_id;
+        frame.result_promise = result_promise;
+        frame.this_val = this_val;
+        frame.gc_alive = 1;
+        frame.next_free = FREE_NONE;
+        self.async_frames[id] = frame;
         return id;
     }
 
@@ -1740,9 +1811,12 @@ pub struct IsolateHeap {
                 } else { return; }
             }
         }
-        self.jobs[self.jobs_tail] = Microtask(
-            kind = kind, is_rejected = is_rejected, pad = 0, target_id = target_id, val = val
-        );
+        Microtask task;
+        task.kind = kind;
+        task.is_rejected = is_rejected;
+        task.target_id = target_id;
+        task.val = val;
+        self.jobs[self.jobs_tail] = task;
         self.jobs_tail += 1;
     }
 
@@ -1793,11 +1867,11 @@ pub struct IsolateHeap {
             mid = self.maps_len;
             self.maps_len += 1;
         }
-        self.maps[mid] = JsMap(
-            entries = null, entries_len = 0, entries_cap = 0, size = 0,
-            buckets = null, buckets_cap = 0, is_set = is_set ? 1 : 0,
-            gc_mark = 0, gc_alive = 1, pad = 0, next_free = FREE_NONE
-        );
+        JsMap map;
+        map.is_set = is_set ? 1 : 0;
+        map.gc_alive = 1;
+        map.next_free = FREE_NONE;
+        self.maps[mid] = map;
         u32 oid = self.new_object();
         if self.mem.oom { return 0; }
         JsObject* o = &self.objs[oid];
@@ -1930,7 +2004,12 @@ pub struct IsolateHeap {
             } else { return; }
         }
         u32 ei = mp->entries_len;
-        mp->entries[ei] = MapEntry(key = key, val = val, alive = 1, pad0 = 0, pad1 = 0, hash = h);
+        MapEntry entry;
+        entry.key = key;
+        entry.val = val;
+        entry.alive = 1;
+        entry.hash = h;
+        mp->entries[ei] = entry;
         mp->entries_len += 1;
         mp->size += 1;
 
@@ -2068,10 +2147,12 @@ pub struct IsolateHeap {
         }
         u16 new_slot = self.shapes[from_shape].prop_count;
         u32 new_shape_id = self.shapes_len;
-        self.shapes[new_shape_id] = Shape(
-            parent_id = from_shape, atom_id = atom_id,
-            slot_idx = new_slot, prop_count = new_slot + 1
-        );
+        Shape shape;
+        shape.parent_id = from_shape;
+        shape.atom_id = atom_id;
+        shape.slot_idx = new_slot;
+        shape.prop_count = new_slot + 1;
+        self.shapes[new_shape_id] = shape;
         self.shapes_len += 1;
 
         if self.edges_len + 1 > self.edges_cap {
@@ -2082,10 +2163,12 @@ pub struct IsolateHeap {
             } else { return (new_shape_id, new_slot); }
         }
         u32 eid = self.edges_len;
-        self.edges[eid] = ShapeEdge(
-            from_shape = from_shape, atom_id = atom_id,
-            to_shape = new_shape_id, slot_idx = new_slot
-        );
+        ShapeEdge edge;
+        edge.from_shape = from_shape;
+        edge.atom_id = atom_id;
+        edge.to_shape = new_shape_id;
+        edge.slot_idx = new_slot;
+        self.edges[eid] = edge;
         self.edges_len += 1;
         if (self.edges_len + 1) * 2 > self.edge_ht_cap {
             u32 ncap = self.edge_ht_cap == 0 ? 64 : self.edge_ht_cap * 2;

@@ -16,14 +16,15 @@ fn main(i32 argc, char** argv) -> i32 {
         printf("Usage: xjs-rt <module.xjb>\n");
         return 1;
     }
-    var m = SharedModule();
+    SharedModule m;
     if !xjb_load(&m, argv[1]) {
         printf("Failed to load %s\n", argv[1]);
         return 1;
     }
     defer m.destroy();
 
-    var iso = VmIsolate(&m);
+    VmIsolate iso;
+    iso.init(&m);
     defer iso.destroy();
     JsVal res = iso.run();
     _ = iso.drain_microtasks();

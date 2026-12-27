@@ -131,6 +131,16 @@ struct Token {
     i32   line = 1;
     i64   ival = 0;
     f64   fval = 0.0;
+
+    // The lexer owns one cursor. Lookahead needs a snapshot, never an alias.
+    fn write(i32 k, u32 offset, u32 size, i32 ln, i64 integer = 0, f64 number = 0.0) {
+        self.kind = k; self.start = offset; self.len = size; self.line = ln;
+        self.ival = integer; self.fval = number;
+    }
+
+    fn copy_from(Token src) {
+        *(&self) = src;
+    }
 }
 
 struct LocalVar {
@@ -156,7 +166,8 @@ struct LoopCtx {
     u32           continue_target = 0;
     u32           label_atom = 0xFFFFFFFFu;
     bool          is_switch = false;
-    LoopPatch[128] patches;
+    LoopPatch*?    patches = null;
+    u32           patch_cap = 0;
     u32           patch_count = 0;
 }
 
@@ -171,6 +182,7 @@ struct FieldInit {
 struct FuncScope {
     u32           proto_idx = 0;
     u32           self_atom = 0xFFFFFFFFu;
+    bool          self_referenced = false;
     u32           super_atom = 0xFFFFFFFFu; // hidden local name for `super` in subclass methods
     u8            arity = 0;
     bool          is_async = false;
@@ -201,7 +213,7 @@ struct FuncScope {
     u32           spill_count = 0;
     u32           spill_cap = 0;
     u8            spill_reg = 255;
-    u32           spill_patch_pc = 0;
+    u32           callee_init = 0;
     u32*?         hoisted_fn_starts = null;
     u32           hoisted_fn_count = 0;
     u32           hoisted_fn_cap = 0;
@@ -211,6 +223,7 @@ struct FuncScope {
     fn reset(u32 pidx, u32 satom, u32 sup_atom, u8 ar) {
         self.proto_idx = pidx;
         self.self_atom = satom;
+        self.self_referenced = false;
         self.super_atom = sup_atom;
         self.arity = ar;
         self.is_async = false;
@@ -220,19 +233,22 @@ struct FuncScope {
         self.has_args = false;
         self.is_derived_ctor = false;
         self.ctor_fields_idx = 0xFFFFFFFFu;
-        self.code_buf = null; self.code_len = 0; self.code_cap = 0;
-        self.ic_buf = null;   self.ic_count = 0; self.ic_cap = 0;
+        self.code_len = 0;
+        self.ic_count = 0;
         self.upval_count = 0;
         self.reg_top = 0; self.max_regs = 0;
         self.scope_depth = 0;
         self.local_count = 0;
-        self.spills = null; self.spill_count = 0; self.spill_cap = 0;
-        self.spill_reg = 255; self.spill_patch_pc = 0;
-        self.hoisted_fn_starts = null; self.hoisted_fn_count = 0; self.hoisted_fn_cap = 0;
+        self.spill_count = 0;
+        self.spill_reg = 255; self.callee_init = 0;
+        self.hoisted_fn_count = 0;
         self.loop_depth = 0;
     }
 
     fn free_buffers() {
+        for (u32 i = 0; i < 16; i++) {
+            if let p = self.loops[i].patches { free(p as <void*>); }
+        }
         if let p = self.code_buf { free(p as <void*>); self.code_buf = null; }
         if let p = self.ic_buf   { free(p as <void*>); self.ic_buf = null; }
         if let p = self.spills   { free(p as <void*>); self.spills = null; }
@@ -283,7 +299,11 @@ struct FuncScope {
         }
         if self.upval_count >= 128 { return -1; }
         u16 id = self.upval_count;
-        self.upvals[id] = UpvalDesc(is_local = is_local, index = index, pad = 0);
+        UpvalDesc record;
+        record.is_local = is_local;
+        record.index = index;
+        record.pad = 0;
+        self.upvals[id] = record;
         self.upval_count += 1;
         return id as <i32>;
     }
@@ -318,6 +338,12 @@ struct ClassFieldList {
     u32           count = 0;
 }
 
+// Nested parsing retains pointers to enclosing scopes. Each depth owns a
+// stable scratch buffer, reused across siblings until compile() returns.
+struct ScopeSlot {
+    FuncScope*? ptr = null;
+}
+
 pub struct Compiler {
     const u8*?     src = null;
     u32            src_len = 0;
@@ -326,7 +352,8 @@ pub struct Compiler {
     Token          cur;
     SharedModule*? mod = null;
 
-    FuncScope[64]  scopes;
+    ScopeSlot[64]  scopes;
+    u32            scopes_len = 0;
     i32            sp = -1;
 
     HoistedFn*?    hoisted = null;
@@ -437,7 +464,7 @@ pub struct Compiler {
     }
 
     fn fs() -> FuncScope* {
-        return &self.scopes[self.sp as <u32>];
+        return self.scopes[self.sp as <u32>].ptr as <FuncScope*>;
     }
 
     fn fail(str msg) {
@@ -549,7 +576,7 @@ pub struct Compiler {
     fn next_token() {
         self.skip_ws_and_comments();
         if self.pos >= self.src_len {
-            self.cur = Token(kind = TK_EOF, start = self.pos, len = 0, line = self.line);
+            self.cur.write(TK_EOF, self.pos, 0, self.line);
             self.prev_can_end_expr = false;
             return;
         }
@@ -576,11 +603,11 @@ pub struct Compiler {
                     bool is_bi = false;
                     if self.pos < self.src_len && self.src[self.pos] == 'n' as <u8> { is_bi = true; self.pos += 1; }
                     if is_bi {
-                        self.cur = Token(kind = TK_BIGINT, start = start, len = self.pos - start, line = line, ival = hv as <i64>);
+                        self.cur.write(TK_BIGINT, start, self.pos - start, line, hv as <i64>);
                     } else if hv > 2147483647ull {
-                        self.cur = Token(kind = TK_FLOAT, start = start, len = self.pos - start, line = line, fval = hv as <f64>);
+                        self.cur.write(TK_FLOAT, start, self.pos - start, line, 0, hv as <f64>);
                     } else {
-                        self.cur = Token(kind = TK_INT, start = start, len = self.pos - start, line = line, ival = hv as <i64>);
+                        self.cur.write(TK_INT, start, self.pos - start, line, hv as <i64>);
                     }
                     self.prev_can_end_expr = true;
                     return;
@@ -620,15 +647,15 @@ pub struct Compiler {
             nbuf[ni] = '\0';
             if is_bi {
                 i64 iv = strtoll(&nbuf[0], null, 10) as <i64>;
-                self.cur = Token(kind = TK_BIGINT, start = start, len = nlen, line = line, ival = iv);
+                self.cur.write(TK_BIGINT, start, nlen, line, iv);
             } else if is_float {
-                self.cur = Token(kind = TK_FLOAT, start = start, len = nlen, line = line, fval = strtod(&nbuf[0], null));
+                self.cur.write(TK_FLOAT, start, nlen, line, 0, strtod(&nbuf[0], null));
             } else {
                 i64 iv = strtoll(&nbuf[0], null, 10) as <i64>;
                 if iv < -2147483648 || iv > 2147483647 || (ni > 10) {
-                    self.cur = Token(kind = TK_FLOAT, start = start, len = nlen, line = line, fval = strtod(&nbuf[0], null));
+                    self.cur.write(TK_FLOAT, start, nlen, line, 0, strtod(&nbuf[0], null));
                 } else {
-                    self.cur = Token(kind = TK_INT, start = start, len = nlen, line = line, ival = iv);
+                    self.cur.write(TK_INT, start, nlen, line, iv);
                 }
             }
             self.prev_can_end_expr = true;
@@ -650,7 +677,7 @@ pub struct Compiler {
             }
             u32 slen = self.pos - str_start;
             if self.pos < self.src_len { self.pos += 1; }
-            self.cur = Token(kind = TK_STR, start = str_start, len = slen, line = line);
+            self.cur.write(TK_STR, str_start, slen, line);
             self.prev_can_end_expr = true;
             return;
         }
@@ -659,7 +686,7 @@ pub struct Compiler {
         if c == '#' as <u8> && self.pos + 1 < self.src_len && self.is_ident_start(self.src[self.pos + 1]) {
             self.pos += 1;
             while self.pos < self.src_len && self.is_ident_part(self.src[self.pos]) { self.pos += 1; }
-            self.cur = Token(kind = TK_PRIV_IDENT, start = start, len = self.pos - start, line = line);
+            self.cur.write(TK_PRIV_IDENT, start, self.pos - start, line);
             self.prev_can_end_expr = true;
             return;
         }
@@ -706,7 +733,7 @@ pub struct Compiler {
             else if self.match_kw(start, len, "debugger")   { kind = TK_DEBUGGER; }
             else if self.match_kw(start, len, "import")     { kind = TK_IMPORT; }
             else if self.match_kw(start, len, "export")     { kind = TK_EXPORT; }
-            self.cur = Token(kind = kind, start = start, len = len, line = line);
+            self.cur.write(kind, start, len, line);
             self.update_can_end_expr(kind);
             return;
         }
@@ -757,7 +784,7 @@ pub struct Compiler {
                 if !self.prev_can_end_expr {
                     u32 ps = 0; u32 pl = 0; u32 fs = 0; u32 fl = 0;
                     if self.scan_regex_at(start, &ps, &pl, &fs, &fl) {
-                        self.cur = Token(kind = TK_REGEX, start = start, len = self.pos - start, line = line);
+                        self.cur.write(TK_REGEX, start, self.pos - start, line);
                         self.prev_can_end_expr = true;
                         return;
                     }
@@ -812,7 +839,7 @@ pub struct Compiler {
                                  line, c as <u32>, (ctx_e - ctx_s) as <i32>, (&self.src[ctx_s]) as <const char*>);
                 }
         }
-        self.cur = Token(kind = kind, start = start, len = self.pos - start, line = line);
+        self.cur.write(kind, start, self.pos - start, line);
         self.update_can_end_expr(kind);
     }
 
@@ -900,23 +927,44 @@ pub struct Compiler {
 
     // ─── Scope Stack & Register Helpers ───────────────────────────────────────
 
+    fn free_compile_state() {
+        for (u32 i = 0; i < self.scopes_len; i++) {
+            if let scope = self.scopes[i].ptr {
+                scope->free_buffers();
+                free(scope as <void*>);
+                self.scopes[i].ptr = null;
+            }
+        }
+        self.scopes_len = 0;
+        if let hp = self.hoisted { free(hp as <void*>); self.hoisted = null; self.hoisted_cap = 0; }
+    }
+
     fn push_fn_scope(u32 proto_idx, u32 self_atom, u32 sup_atom, u8 arity) -> bool {
         if self.sp + 1 >= 64 { self.fail("function nesting too deep"); return false; }
+        u32 depth = (self.sp + 1) as <u32>;
+        if depth == self.scopes_len {
+            void*? mem = calloc(1, sizeof<FuncScope>());
+            if mem == null { self.fail("out of memory allocating function scope"); return false; }
+            self.scopes[depth].ptr = mem as <FuncScope*>;
+            self.scopes_len += 1;
+        }
         self.sp += 1;
-        self.scopes[self.sp as <u32>].reset(proto_idx, self_atom, sup_atom, arity);
-        self.scopes[self.sp as <u32>].spill_patch_pc = self.scopes[self.sp as <u32>].emit(enc_abc(OP_MOV, 0, 0, 0));
+        self.fs()->reset(proto_idx, self_atom, sup_atom, arity);
         return true;
     }
 
     fn finish_and_pop_fn_scope() -> (u32, u16) {
         FuncScope* f = self.fs();
+        // All branches are relative. Emit the prologue once captures and
+        // spills are known, without placeholders on the interpreter hot path.
+        u32 code_off = self.mod->code_len;
         if f->spill_reg != 255 {
-            f->code_buf[f->spill_patch_pc] = enc_abc(OP_NEW_OBJ, f->spill_reg, 0, 0);
+            _ = self.mod->emit(enc_abc(OP_NEW_OBJ, f->spill_reg, 0, 0));
             if f->max_regs <= f->spill_reg { f->max_regs = f->spill_reg + 1; }
         }
         _ = f->emit(enc_abc(OP_RET_UNDEF, 0, 0, 0));
 
-        u32 code_off = self.mod->code_len;
+        if f->callee_init != 0 { _ = self.mod->emit(f->callee_init); }
         for (u32 i = 0; i < f->code_len; i++) { _ = self.mod->emit(f->code_buf[i]); }
         u32 ic_base = self.mod->ic_total;
         for (u16 i = 0; i < f->ic_count; i++) { _ = self.mod->add_ic_atom(f->ic_buf[i]); }
@@ -929,7 +977,7 @@ pub struct Compiler {
         p->ic_base = ic_base;
         p->ic_count = f->ic_count;
         p->code_off = code_off;
-        p->code_len = f->code_len;
+        p->code_len = self.mod->code_len - code_off;
         p->upval_base = uv_base;
         p->upval_count = f->upval_count;
         p->flags = (f->is_async ? FN_FLAG_ASYNC : 0)
@@ -940,7 +988,6 @@ pub struct Compiler {
 
         u32 pidx = f->proto_idx;
         u16 uvc = f->upval_count;
-        f->free_buffers();
         self.sp -= 1;
         return (pidx, uvc);
     }
@@ -957,7 +1004,7 @@ pub struct Compiler {
     fn free_regs_to(u8 mark) { self.fs()->reg_top = mark; }
 
     fn ensure_spill_reg_in(i32 sidx) -> u8 {
-        FuncScope* f = &self.scopes[sidx as <u32>];
+        FuncScope* f = self.scopes[sidx as <u32>].ptr as <FuncScope*>;
         if f->spill_reg == 255 {
             f->spill_reg = 249;
             if f->max_regs < 250 { f->max_regs = 250; }
@@ -975,12 +1022,16 @@ pub struct Compiler {
             f->spills = np as <SpillVar*>;
             f->spill_cap = ncap;
         }
-        f->spills[f->spill_count] = SpillVar(atom = atom, depth = f->scope_depth, is_const = is_const);
+        SpillVar spill;
+        spill.atom = atom;
+        spill.depth = f->scope_depth;
+        spill.is_const = is_const;
+        f->spills[f->spill_count] = spill;
         f->spill_count += 1;
     }
 
     fn find_spill_in(i32 sidx, u32 atom) -> bool {
-        FuncScope* f = &self.scopes[sidx as <u32>];
+        FuncScope* f = self.scopes[sidx as <u32>].ptr as <FuncScope*>;
         if f->spills == null { return false; }
         i32 i = (f->spill_count as <i32>) - 1;
         while i >= 0 {
@@ -993,11 +1044,11 @@ pub struct Compiler {
     fn capture_reg_from(i32 cur_sidx, i32 target_sidx, u8 target_reg) -> i32 {
         if cur_sidx <= target_sidx { return -1; }
         if cur_sidx == target_sidx + 1 {
-            return self.scopes[cur_sidx as <u32>].add_upval(1, target_reg);
+            return self.scopes[cur_sidx as <u32>].ptr->add_upval(1, target_reg);
         }
         i32 parent_uv = self.capture_reg_from(cur_sidx - 1, target_sidx, target_reg);
         if parent_uv >= 0 {
-            return self.scopes[cur_sidx as <u32>].add_upval(0, parent_uv as <u8>);
+            return self.scopes[cur_sidx as <u32>].ptr->add_upval(0, parent_uv as <u8>);
         }
         return -1;
     }
@@ -1019,7 +1070,12 @@ pub struct Compiler {
         u8 reg = self.alloc_reg();
         u32 idx = f->local_count;
         if idx >= 240 { self.fail("too many locals"); return reg; }
-        f->locals[idx] = LocalVar(atom = atom, reg = reg, depth = f->scope_depth, is_const = is_const);
+        LocalVar local;
+        local.atom = atom;
+        local.reg = reg;
+        local.depth = f->scope_depth;
+        local.is_const = is_const;
+        f->locals[idx] = local;
         f->local_count += 1;
         return reg;
     }
@@ -1053,10 +1109,13 @@ pub struct Compiler {
     }
 
     fn find_local_in(i32 sidx, u32 atom) -> i32 {
-        FuncScope* f = &self.scopes[sidx as <u32>];
+        FuncScope* f = self.scopes[sidx as <u32>].ptr as <FuncScope*>;
         i32 i = (f->local_count as <i32>) - 1;
         while i >= 0 {
-            if f->locals[i as <u32>].atom == atom { return i; }
+            if f->locals[i as <u32>].atom == atom {
+                if atom == f->self_atom { f->self_referenced = true; }
+                return i;
+            }
             i -= 1;
         }
         return -1;
@@ -1223,7 +1282,7 @@ pub struct Compiler {
 
     fn prescan_fn_bindings() {
         if self.cur.kind != TK_LBRACE { return; }
-        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok = self.cur; bool save_ce = self.prev_can_end_expr;
+        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
         self.fs()->scope_depth += 1;
 
         // Collect hoisted nested function positions dynamically
@@ -1258,10 +1317,10 @@ pub struct Compiler {
 
             // Check `async function` at body top
             if at_body_top && self.is_cur_async() {
-                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind == TK_FUNC {
-                    u32 fn_sp = self.pos; i32 fn_sl = self.line; Token fn_st = self.cur; bool fn_sce = self.prev_can_end_expr;
+                    u32 fn_sp = self.pos; i32 fn_sl = self.line; Token fn_st; fn_st.copy_from(self.cur); bool fn_sce = self.prev_can_end_expr;
                     self.next_token();
                     if self.cur.kind == TK_STAR { self.next_token(); }
                     if self.cur.kind == TK_IDENT {
@@ -1280,17 +1339,17 @@ pub struct Compiler {
                         h_cnt += 1;
                         self.record_hoisted_nested_fn(fn_st.start);
                     }
-                    self.pos = fn_sp; self.line = fn_sl; self.cur = fn_st; self.prev_can_end_expr = fn_sce;
+                    self.pos = fn_sp; self.line = fn_sl; self.cur.copy_from(fn_st); self.prev_can_end_expr = fn_sce;
                     self.skip_function_decl();
                     prev_kind = TK_RBRACE;
                     continue;
                 }
-                self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
             }
 
             // Skip any nested `function` (hoisting if declaration at body top)
             if !is_prop && self.cur.kind == TK_FUNC {
-                u32 fn_sp = self.pos; i32 fn_sl = self.line; Token fn_st = self.cur; bool fn_sce = self.prev_can_end_expr;
+                u32 fn_sp = self.pos; i32 fn_sl = self.line; Token fn_st; fn_st.copy_from(self.cur); bool fn_sce = self.prev_can_end_expr;
                 if at_body_top {
                     self.next_token();
                     if self.cur.kind == TK_STAR { self.next_token(); }
@@ -1310,7 +1369,7 @@ pub struct Compiler {
                         h_cnt += 1;
                         self.record_hoisted_nested_fn(fn_st.start);
                     }
-                    self.pos = fn_sp; self.line = fn_sl; self.cur = fn_st; self.prev_can_end_expr = fn_sce;
+                    self.pos = fn_sp; self.line = fn_sl; self.cur.copy_from(fn_st); self.prev_can_end_expr = fn_sce;
                 }
                 self.skip_function_decl();
                 prev_kind = TK_RBRACE;
@@ -1401,7 +1460,7 @@ pub struct Compiler {
 
         // Now compile all hoisted nested function declarations (all bindings in this fn are already declared!)
         for (u32 i = 0; i < h_cnt && !self.has_error; i++) {
-            self.pos = h_pos[i]; self.line = h_line[i]; self.cur = h_tok[i];
+            self.pos = h_pos[i]; self.line = h_line[i]; self.cur.copy_from(h_tok[i]);
             self.prev_can_end_expr = h_ce[i] != 0;
             self.compile_nested_fn_decl(h_async[i] != 0);
         }
@@ -1409,19 +1468,19 @@ pub struct Compiler {
         free(h_pos as <void*>); free(h_line as <void*>); free(h_tok as <void*>);
         free(h_ce as <void*>); free(h_async as <void*>);
         self.fs()->scope_depth -= 1;
-        self.pos = save_pos; self.line = save_line; self.cur = save_tok; self.prev_can_end_expr = save_ce;
+        self.pos = save_pos; self.line = save_line; self.cur.copy_from(save_tok); self.prev_can_end_expr = save_ce;
     }
 
     fn resolve_upval(i32 sidx, u32 atom) -> i32 {
         if sidx <= 0 { return -1; }
         i32 parent_local = self.find_local_in(sidx - 1, atom);
         if parent_local >= 0 {
-            u8 preg = self.scopes[(sidx - 1) as <u32>].locals[parent_local as <u32>].reg;
-            return self.scopes[sidx as <u32>].add_upval(1, preg);
+            u8 preg = self.scopes[(sidx - 1) as <u32>].ptr->locals[parent_local as <u32>].reg;
+            return self.scopes[sidx as <u32>].ptr->add_upval(1, preg);
         }
         i32 parent_uv = self.resolve_upval(sidx - 1, atom);
         if parent_uv >= 0 {
-            return self.scopes[sidx as <u32>].add_upval(0, parent_uv as <u8>);
+            return self.scopes[sidx as <u32>].ptr->add_upval(0, parent_uv as <u8>);
         }
         return -1;
     }
@@ -1536,9 +1595,16 @@ pub struct Compiler {
                 self.next_token();
                 self.skip_param_default_expr();
             }
-            out_params[total] = ParamSpec(atom = patom, has_default = has_def, is_rest = is_r,
-                                          is_pattern = is_pat, pat_pos = ppos, pat_line = pline,
-                                          def_pos = dpos, def_line = dline);
+            ParamSpec record;
+            record.atom = patom;
+            record.has_default = has_def;
+            record.is_rest = is_r;
+            record.is_pattern = is_pat;
+            record.pat_pos = ppos;
+            record.pat_line = pline;
+            record.def_pos = dpos;
+            record.def_line = dline;
+            out_params[total] = record;
             total += 1;
             if !is_r { arity += 1; }
             if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
@@ -1550,7 +1616,7 @@ pub struct Compiler {
     }
 
     fn emit_param_defaults(const ParamSpec* params, u8 total_params) {
-        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok = self.cur; bool save_ce = self.prev_can_end_expr;
+        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
         for (u8 i = 0; i < total_params; i++) {
             if params[i].has_default {
                 u8 preg = i;
@@ -1566,14 +1632,14 @@ pub struct Compiler {
                 self.compile_binding_pattern(i, false);
             }
         }
-        self.pos = save_pos; self.line = save_line; self.cur = save_tok; self.prev_can_end_expr = save_ce;
+        self.pos = save_pos; self.line = save_line; self.cur.copy_from(save_tok); self.prev_can_end_expr = save_ce;
     }
 
     fn emit_instance_fields(u32 fields_idx) {
         if fields_idx == 0xFFFFFFFFu { return; }
         ClassFieldList* fl = &self.pending_fields[fields_idx];
         if fl->count == 0 { return; }
-        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok = self.cur;
+        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur);
         u8 mark = self.fs()->reg_top;
         u8 this_r = self.alloc_reg();
         u8 val_r = self.alloc_reg();
@@ -1595,7 +1661,7 @@ pub struct Compiler {
             }
         }
         self.free_regs_to(mark);
-        self.pos = save_pos; self.line = save_line; self.cur = save_tok;
+        self.pos = save_pos; self.line = save_line; self.cur.copy_from(save_tok);
     }
 
     fn compile_fn_body_ext(u32 name_atom, u32 sup_atom, const ParamSpec* params, u8 total_params, u8 arity, bool has_rest, bool is_arrow_expr, bool is_async, bool is_gen, bool is_arrow, u8 dst_reg, u32 ctor_fields_idx, bool is_derived_ctor, bool bind_self) -> (u32, u16) {
@@ -1603,7 +1669,7 @@ pub struct Compiler {
                    | (has_rest ? FN_FLAG_HAS_REST : 0)
                    | (is_gen ? FN_FLAG_GENERATOR : 0)
                    | (is_arrow ? FN_FLAG_ARROW : 0);
-        u32 pidx = self.mod->add_proto(FnProto(name_atom = name_atom, arity = arity, flags = pflags));
+        u32 pidx = self.mod->add_proto(name_atom, arity, pflags);
         if !self.push_fn_scope(pidx, bind_self ? name_atom : 0xFFFFFFFFu, sup_atom, arity) {
             return (pidx, 0 as <u16>);
         }
@@ -1618,9 +1684,9 @@ pub struct Compiler {
             if params[a].atom == name_atom { self_shadowed = true; }
             _ = self.add_local(params[a].atom, false);
         }
+        u8 self_r = 255;
         if bind_self && !self_shadowed && name_atom != 0xFFFFFFFFu && name_atom != self.mod->intern_cstr("<anon>") {
-            u8 self_r = self.add_local(name_atom, true);
-            _ = self.emit(enc_abc(OP_CALLEE, self_r, 0, 0));
+            self_r = self.add_local(name_atom, true);
         }
         self.emit_param_defaults(params, total_params);
         if ctor_fields_idx != 0xFFFFFFFFu && !is_derived_ctor {
@@ -1633,6 +1699,17 @@ pub struct Compiler {
         } else {
             self.prescan_fn_bindings();
             self.compile_block();
+        }
+        // Resolve after nested functions have collected their captures. Named
+        // functions with no self read need no dynamic callee at JIT entry.
+        FuncScope* body = self.fs();
+        if self_r != 255 && body->self_referenced {
+            if body->upval_count == 0 && dst_reg != 255 {
+                u16 self_k = self.mod->add_const(val_func(pidx));
+                body->callee_init = enc_abx(OP_LOADK, self_r, self_k);
+            } else {
+                body->callee_init = enc_abc(OP_CALLEE, self_r, 0, 0);
+            }
         }
         let (done_pidx, uvc) = self.finish_and_pop_fn_scope();
         if dst_reg != 255 {
@@ -1651,17 +1728,17 @@ pub struct Compiler {
     }
 
     fn try_compile_arrow_into(u8 dst) -> bool {
-        u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+        u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
         ParamSpec[64] params; u8 total = 0; u8 arity = 0; bool has_rest = false;
         bool is_async = false;
 
         if self.is_cur_async() {
-            u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+            u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
             self.next_token();
             if self.cur.kind == TK_LPAREN || self.cur.kind == TK_IDENT {
                 is_async = true;
             } else {
-                self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
             }
         }
 
@@ -1670,12 +1747,14 @@ pub struct Compiler {
             self.next_token();
             if self.cur.kind == TK_ARROW {
                 self.next_token();
-                params[0] = ParamSpec(atom = pa);
+                ParamSpec record;
+                record.atom = pa;
+                params[0] = record;
                 u32 anon = self.mod->intern_cstr("<arrow>");
                 _ = self.compile_fn_body_ext(anon, self.fs()->super_atom, &params[0], 1, 1, false, self.cur.kind != TK_LBRACE, is_async, false, true, dst, 0xFFFFFFFFu, false, false);
                 return true;
             }
-            self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+            self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
             return false;
         }
 
@@ -1691,7 +1770,7 @@ pub struct Compiler {
                     return true;
                 }
             }
-            self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+            self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
         }
         return false;
     }
@@ -1785,7 +1864,7 @@ pub struct Compiler {
 
             // Check `static`
             if self.is_cur_kw("static") {
-                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind == TK_LBRACE {
                     // ES2022 `static { ... }` block!
@@ -1804,18 +1883,18 @@ pub struct Compiler {
                 if self.cur.kind != TK_LPAREN && self.cur.kind != TK_ASSIGN && self.cur.kind != TK_SEMI && self.cur.kind != TK_RBRACE {
                     is_static = true;
                 } else {
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                    self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
             }
 
             // Check `async`
             if self.is_cur_async() {
-                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind != TK_LPAREN && self.cur.kind != TK_ASSIGN && self.cur.kind != TK_SEMI && self.cur.kind != TK_RBRACE {
                     is_async = true;
                 } else {
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                    self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
             }
 
@@ -1828,12 +1907,12 @@ pub struct Compiler {
             // Check `get` / `set`
             if !is_async && !is_gen && (self.is_cur_kw("get") || self.is_cur_kw("set")) {
                 bool is_g = self.is_cur_kw("get");
-                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind != TK_LPAREN && self.cur.kind != TK_ASSIGN && self.cur.kind != TK_SEMI && self.cur.kind != TK_RBRACE {
                     acc_kind = is_g ? 1 : 2;
                 } else {
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                    self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
             }
 
@@ -1896,7 +1975,13 @@ pub struct Compiler {
                     }
                 } else if fl_idx < 16 && self.pending_fields[fl_idx].count < 32 {
                     u32 fi = self.pending_fields[fl_idx].count;
-                    self.pending_fields[fl_idx].items[fi] = FieldInit(atom = mname, is_priv = is_priv, has_init = has_init, init_pos = ipos, init_line = iline);
+                    FieldInit record;
+                    record.atom = mname;
+                    record.is_priv = is_priv;
+                    record.has_init = has_init;
+                    record.init_pos = ipos;
+                    record.init_line = iline;
+                    self.pending_fields[fl_idx].items[fi] = record;
                     self.pending_fields[fl_idx].count += 1;
                 }
                 continue;
@@ -1952,14 +2037,14 @@ pub struct Compiler {
         u16 ctor_uvc = 0;
         u32 active_fl = (fl_idx < 16 && self.pending_fields[fl_idx].count > 0) ? fl_idx : 0xFFFFFFFFu;
         if ctor_body_pos != 0xFFFFFFFFu {
-            u32 sp_after = self.pos; i32 sl_after = self.line; Token st_after = self.cur; bool sce_after = self.prev_can_end_expr;
+            u32 sp_after = self.pos; i32 sl_after = self.line; Token st_after; st_after.copy_from(self.cur); bool sce_after = self.prev_can_end_expr;
             self.pos = ctor_body_pos; self.line = ctor_body_line;
             self.next_token();
             let (cp, cu) = self.compile_fn_body_ext(cname, sup_local_atom, &ctor_params[0], ctor_total, ctor_arity, ctor_has_rest, false, false, false, false, 255, active_fl, has_super, false);
             ctor_proto = cp; ctor_uvc = cu;
-            self.pos = sp_after; self.line = sl_after; self.cur = st_after; self.prev_can_end_expr = sce_after;
+            self.pos = sp_after; self.line = sl_after; self.cur.copy_from(st_after); self.prev_can_end_expr = sce_after;
         } else {
-            u32 pidx = self.mod->add_proto(FnProto(name_atom = cname, arity = 0));
+            u32 pidx = self.mod->add_proto(cname, 0, 0);
             if !self.push_fn_scope(pidx, 0xFFFFFFFFu, sup_local_atom, 0) { return; }
             if has_super {
                 // Reserve R[0..7] for incoming constructor arguments before loading super into R[8]
@@ -2012,11 +2097,11 @@ pub struct Compiler {
             if mk == 13 {
                 // Static field initializer
                 if m_protos[i] != 0 {
-                    u32 sp_a = self.pos; i32 sl_a = self.line; Token st_a = self.cur; bool sce_a = self.prev_can_end_expr;
+                    u32 sp_a = self.pos; i32 sl_a = self.line; Token st_a; st_a.copy_from(self.cur); bool sce_a = self.prev_can_end_expr;
                     self.pos = m_pos[i]; self.line = m_line[i];
                     self.next_token();
                     self.compile_assign_into(mreg);
-                    self.pos = sp_a; self.line = sl_a; self.cur = st_a; self.prev_can_end_expr = sce_a;
+                    self.pos = sp_a; self.line = sl_a; self.cur.copy_from(st_a); self.prev_can_end_expr = sce_a;
                 } else {
                     _ = self.emit(enc_abc(OP_LOAD_PRIM, mreg, 0, 0));
                 }
@@ -2039,11 +2124,11 @@ pub struct Compiler {
                 _ = self.emit(enc_abx(OP_CLOSURE, mreg, m_protos[i] as <u16>));
             }
             if mk >= 6 && mk <= 11 {
-                u32 sp_a = self.pos; i32 sl_a = self.line; Token st_a = self.cur; bool sce_a = self.prev_can_end_expr;
+                u32 sp_a = self.pos; i32 sl_a = self.line; Token st_a; st_a.copy_from(self.cur); bool sce_a = self.prev_can_end_expr;
                 self.pos = m_pos[i]; self.line = m_line[i];
                 self.next_token();
                 self.compile_expr_into(kreg);
-                self.pos = sp_a; self.line = sl_a; self.cur = st_a; self.prev_can_end_expr = sce_a;
+                self.pos = sp_a; self.line = sl_a; self.cur.copy_from(st_a); self.prev_can_end_expr = sce_a;
                 if mk == 6      { _ = self.emit(enc_abc(OP_DEF_COMP_METHOD, cls_reg, kreg, mreg)); }
                 else if mk == 7 { _ = self.emit(enc_abc(OP_DEF_STATIC_COMP, cls_reg, kreg, mreg)); }
                 else if mk == 8 { _ = self.emit(enc_abc(OP_DEF_CLASS_CGET,  cls_reg, kreg, mreg)); }
@@ -2157,7 +2242,7 @@ pub struct Compiler {
             return;
         }
         // Check plain identifier vs member expression `obj.prop` / `obj[k]`
-        u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+        u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
         if self.cur.kind == TK_IDENT {
             u32 vatom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
             self.next_token();
@@ -2171,7 +2256,7 @@ pub struct Compiler {
                 self.emit_store_ident(vatom, val_reg);
                 return;
             }
-            self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+            self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
         }
         u8 mark = self.fs()->reg_top;
         u8 obj_r = self.alloc_reg();
@@ -2300,7 +2385,7 @@ pub struct Compiler {
 
     fn try_compile_destructure_assign(u8 dst) -> bool {
         if self.cur.kind != TK_LBRACK && self.cur.kind != TK_LBRACE { return false; }
-        u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+        u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
         i32 depth = 1;
         self.next_token();
         while depth > 0 && self.cur.kind != TK_EOF {
@@ -2312,14 +2397,14 @@ pub struct Compiler {
         if self.cur.kind == TK_ASSIGN {
             self.next_token();
             self.compile_assign_into(dst);
-            u32 ap = self.pos; i32 al = self.line; Token at = self.cur; bool ace = self.prev_can_end_expr;
+            u32 ap = self.pos; i32 al = self.line; Token at; at.copy_from(self.cur); bool ace = self.prev_can_end_expr;
             self.pos = st.start; self.line = st.line;
             self.next_token();
             self.compile_assign_pattern(dst);
-            self.pos = ap; self.line = al; self.cur = at; self.prev_can_end_expr = ace;
+            self.pos = ap; self.line = al; self.cur.copy_from(at); self.prev_can_end_expr = ace;
             return true;
         }
-        self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+        self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
         return false;
     }
 
@@ -2346,7 +2431,7 @@ pub struct Compiler {
             if self.try_compile_destructure_assign(dst) { return; }
         }
 
-        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok = self.cur; bool save_ce = self.prev_can_end_expr;
+        u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
 
         if self.cur.kind == TK_IDENT {
             u32 name_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
@@ -2392,7 +2477,7 @@ pub struct Compiler {
                     if lidx >= 0 {
                         u8 lreg = self.fs()->locals[lidx as <u32>].reg;
                         if op == TK_PLUS_EQ && self.cur.kind == TK_INT && self.cur.ival >= -128 && self.cur.ival <= 127 {
-                            u32 sp_i = self.pos; i32 sl_i = self.line; Token st_i = self.cur; bool sce_i = self.prev_can_end_expr;
+                            u32 sp_i = self.pos; i32 sl_i = self.line; Token st_i; st_i.copy_from(self.cur); bool sce_i = self.prev_can_end_expr;
                             u8 imm8 = (self.cur.ival as <i8>) as <u8>;
                             self.next_token();
                             i32 nk = self.cur.kind;
@@ -2401,7 +2486,7 @@ pub struct Compiler {
                                 if dst != lreg { _ = self.emit(enc_abc(OP_MOV, dst, lreg, 0)); }
                                 return;
                             }
-                            self.pos = sp_i; self.line = sl_i; self.cur = st_i; self.prev_can_end_expr = sce_i;
+                            self.pos = sp_i; self.line = sl_i; self.cur.copy_from(st_i); self.prev_can_end_expr = sce_i;
                         }
                         u8 rhs = self.alloc_reg();
                         self.compile_assign_into(rhs);
@@ -2434,7 +2519,7 @@ pub struct Compiler {
                     return;
                 }
             }
-            self.pos = save_pos; self.line = save_line; self.cur = save_tok; self.prev_can_end_expr = save_ce;
+            self.pos = save_pos; self.line = save_line; self.cur.copy_from(save_tok); self.prev_can_end_expr = save_ce;
         }
 
         self.compile_ternary_into(dst);
@@ -2571,13 +2656,13 @@ pub struct Compiler {
             if self.cur.kind == TK_INT {
                 i64 iv = tk == TK_PLUS ? self.cur.ival : -self.cur.ival;
                 if iv >= -128 && iv <= 127 {
-                    u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+                    u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
                     self.next_token();
                     if self.cur.kind != TK_STAR && self.cur.kind != TK_SLASH && self.cur.kind != TK_PERCENT && self.cur.kind != TK_POW {
                         _ = self.emit(enc_abc(OP_ADDI, dst, dst, (iv as <i8>) as <u8>));
                         continue;
                     }
-                    self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+                    self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
                 }
             }
             u8 mark = self.fs()->reg_top; u8 rhs = self.alloc_reg();
@@ -2614,7 +2699,7 @@ pub struct Compiler {
 
     fn compile_call_args_or_spread(u8 call_base, u8 recv_reg, bool is_method, bool is_construct, u8 dst) {
         // Peek whether any argument uses `...spread`
-        u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+        u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
         bool has_spread = false;
         i32 depth = 0;
         while self.cur.kind != TK_EOF {
@@ -2628,7 +2713,7 @@ pub struct Compiler {
             }
             self.next_token();
         }
-        self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+        self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
 
         if has_spread {
             u8 mark = self.fs()->reg_top;
@@ -2688,7 +2773,7 @@ pub struct Compiler {
         if self.cur.kind == TK_DELETE {
             self.next_token();
             // Evaluate target object + final property/element cleanly
-            u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+            u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
             u8 mark = self.fs()->reg_top;
             u8 obj_r = self.alloc_reg();
             self.compile_primary_into(obj_r);
@@ -2752,7 +2837,7 @@ pub struct Compiler {
         if self.cur.kind == TK_TYPEOF {
             self.next_token();
             if self.cur.kind == TK_IDENT {
-                u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+                u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
                 u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
                 self.next_token();
                 if self.cur.kind != TK_DOT && self.cur.kind != TK_QUEST_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN {
@@ -2766,7 +2851,7 @@ pub struct Compiler {
                         return;
                     }
                 }
-                self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+                self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
             }
             self.compile_unary_into(dst);
             _ = self.emit(enc_abc(OP_TYPEOF, dst, dst, 0));
@@ -2785,10 +2870,10 @@ pub struct Compiler {
             }
             if self.cur.kind == TK_IDENT {
                 u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                u32 sp_n = self.pos; i32 sl_n = self.line; Token st_n = self.cur; bool sce_n = self.prev_can_end_expr;
+                u32 sp_n = self.pos; i32 sl_n = self.line; Token st_n; st_n.copy_from(self.cur); bool sce_n = self.prev_can_end_expr;
                 self.next_token();
                 bool followed_by_paren = (self.cur.kind == TK_LPAREN);
-                self.pos = sp_n; self.line = sl_n; self.cur = st_n; self.prev_can_end_expr = sce_n;
+                self.pos = sp_n; self.line = sl_n; self.cur.copy_from(st_n); self.prev_can_end_expr = sce_n;
                 if !self.is_eval_mode && followed_by_paren && self.find_local(atom) < 0 && self.resolve_upval(self.sp, atom) < 0 {
                     if atom == self.atom_Promise {
                         self.next_token();
@@ -2824,29 +2909,17 @@ pub struct Compiler {
                         self.compile_postfix_tail(dst);
                         return;
                     }
-                    if atom == self.atom_Array {
-                        u32 sp_a = self.pos; i32 sl_a = self.line; Token st_a = self.cur; bool sce_a = self.prev_can_end_expr;
-                        self.next_token();
-                        self.next_token(); // eat '('
-                        if self.cur.kind == TK_RPAREN {
-                            self.next_token();
-                            _ = self.emit(enc_abc(OP_NEW_ARR, dst, 0, 0));
-                            self.compile_postfix_tail(dst);
-                            return;
-                        }
-                        // Only use OP_NEW_ARR_LEN for single non-spread arg; multi-arg `new Array(a, b)` falls through to generic OP_CONSTRUCT!
-                        self.pos = sp_a; self.line = sl_a; self.cur = st_a; self.prev_can_end_expr = sce_a;
-                    }
-                    // TypedArrays: single-arg fast path when global isn't shadowed
+                    // The CLI has no host constructors. Keep eval and
+                    // shadowed names on the ordinary constructor path.
                     u8 tkind = 255;
                     if      atom == self.atom_Uint8Array   { tkind = TYPED_UINT8; }
                     else if atom == self.atom_Int32Array   { tkind = TYPED_INT32; }
                     else if atom == self.atom_Uint32Array  { tkind = TYPED_UINT32; }
                     else if atom == self.atom_Float32Array { tkind = TYPED_FLOAT32; }
                     else if atom == self.atom_Float64Array { tkind = TYPED_FLOAT64; }
-                    if tkind != 255 {
+                    if atom == self.atom_Array || tkind != 255 {
                         // Check if single argument (no comma) so `new Uint8Array(buf, off, len)` uses generic OP_CONSTRUCT!
-                        u32 sp_t = self.pos; i32 sl_t = self.line; Token st_t = self.cur; bool sce_t = self.prev_can_end_expr;
+                        u32 sp_t = self.pos; i32 sl_t = self.line; Token st_t; st_t.copy_from(self.cur); bool sce_t = self.prev_can_end_expr;
                         self.next_token(); self.next_token(); // eat name and '('
                         i32 dp = 0; bool multi = false; bool empty = (self.cur.kind == TK_RPAREN);
                         while self.cur.kind != TK_EOF {
@@ -2855,15 +2928,22 @@ pub struct Compiler {
                             else if dp == 0 && (self.cur.kind == TK_COMMA || self.cur.kind == TK_DOTDOTDOT) { multi = true; break; }
                             self.next_token();
                         }
-                        self.pos = sp_t; self.line = sl_t; self.cur = st_t; self.prev_can_end_expr = sce_t;
+                        self.pos = sp_t; self.line = sl_t; self.cur.copy_from(st_t); self.prev_can_end_expr = sce_t;
+                        if empty && atom == self.atom_Array {
+                            self.next_token(); self.next_token(); self.next_token();
+                            _ = self.emit(enc_abc(OP_NEW_ARR, dst, 0, 0));
+                            self.compile_postfix_tail(dst);
+                            return;
+                        }
                         if !multi && !empty {
                             self.next_token();
-                            self.expect(TK_LPAREN, "expected '(' after TypedArray");
+                            self.expect(TK_LPAREN, "expected '(' after array constructor");
                             u8 mark = self.fs()->reg_top;
                             u8 lreg = self.alloc_reg();
                             self.compile_assign_into(lreg);
-                            self.expect(TK_RPAREN, "expected ')' after TypedArray(n)");
-                            _ = self.emit(enc_abc(OP_NEW_TYPED, dst, tkind, lreg));
+                            self.expect(TK_RPAREN, "expected ')' after array argument");
+                            if atom == self.atom_Array { _ = self.emit(enc_abc(OP_NEW_ARR_LEN, dst, lreg, 0)); }
+                            else { _ = self.emit(enc_abc(OP_NEW_TYPED, dst, tkind, lreg)); }
                             self.free_regs_to(mark);
                             self.compile_postfix_tail(dst);
                             return;
@@ -2944,7 +3024,7 @@ pub struct Compiler {
             self.next_token();
             // Fast path for plain identifier `++i`, plus full member support `++state.index`, `++a[i]`, `++this.#n`
             if self.cur.kind == TK_IDENT {
-                u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+                u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
                 u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
                 self.next_token();
                 if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
@@ -2972,7 +3052,7 @@ pub struct Compiler {
                     }
                     return;
                 }
-                self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+                self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
             }
             // Member prefix ++/--: `++obj.prop`, `++this.#x`, `++arr[idx]`
             u8 mark = self.fs()->reg_top;
@@ -3053,7 +3133,7 @@ pub struct Compiler {
 
     fn emit_direct_call(u32 pidx, u8 dst) {
         // Check for spread args: if present, use generic call with val_func(pidx)
-        u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+        u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
         self.next_token();
         bool has_sp = false; i32 dp = 0;
         while self.cur.kind != TK_EOF {
@@ -3063,7 +3143,7 @@ pub struct Compiler {
             else if dp == 0 && self.cur.kind == TK_DOTDOTDOT { has_sp = true; break; }
             self.next_token();
         }
-        self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+        self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
 
         self.next_token(); // eat '('
         u8 mark = self.fs()->reg_top;
@@ -3166,7 +3246,7 @@ pub struct Compiler {
 
         if self.cur.kind == TK_IDENT {
             u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-            u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+            u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
             self.next_token();
 
             if self.cur.kind == TK_LPAREN {
@@ -3215,10 +3295,10 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
                         u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                         if is_call && (m_atom == self.atom_sqrt || m_atom == self.atom_round || m_atom == self.atom_floor || m_atom == self.atom_abs) {
                             u8 mop = OP_SQRT;
                             if m_atom == self.atom_round { mop = OP_ROUND; }
@@ -3243,10 +3323,10 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
                         u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                         if is_call && (m_atom == self.atom_stringify || m_atom == self.atom_parse) {
                             self.next_token();
                             self.emit_native_call(m_atom == self.atom_stringify ? NATIVE_JSON_STRINGIFY : NATIVE_JSON_PARSE, dst);
@@ -3258,10 +3338,10 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
                         u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                         if is_call && (m_atom == self.atom_keys || m_atom == self.atom_freeze) {
                             self.next_token();
                             self.emit_native_call(m_atom == self.atom_keys ? NATIVE_OBJ_KEYS : NATIVE_OBJ_FREEZE, dst);
@@ -3273,10 +3353,10 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
                         u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                         if is_call && m_atom == self.atom_isArray {
                             self.next_token();
                             self.expect(TK_LPAREN, "expected '('");
@@ -3291,10 +3371,10 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
                         u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                         if is_call && m_atom == self.atom_resolve {
                             self.next_token(); self.emit_native_call(NATIVE_PROMISE_RESOLVE, dst); self.compile_postfix_tail(dst); return;
                         } else if is_call && m_atom == self.atom_reject {
@@ -3309,10 +3389,10 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
                         u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                         if is_call && m_atom == self.atom_log {
                             self.next_token();
                             self.emit_native_call(NATIVE_PRINT, dst);
@@ -3357,7 +3437,7 @@ pub struct Compiler {
                 return;
             }
 
-            self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+            self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
         }
 
         self.compile_primary_into(dst);
@@ -3467,7 +3547,7 @@ pub struct Compiler {
                     // Check if spread is present (if so, bypass BM fast path and use generic OP_CALL_SPREAD)
                     bool has_sp = false;
                     if bm != 255 {
-                        u32 spm = self.pos; i32 slm = self.line; Token stm = self.cur; bool scem = self.prev_can_end_expr;
+                        u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         i32 dp = 0;
                         while self.cur.kind != TK_EOF {
@@ -3477,7 +3557,7 @@ pub struct Compiler {
                             else if dp == 0 && self.cur.kind == TK_DOTDOTDOT { has_sp = true; break; }
                             self.next_token();
                         }
-                        self.pos = spm; self.line = slm; self.cur = stm; self.prev_can_end_expr = scem;
+                        self.pos = spm; self.line = slm; self.cur.copy_from(stm); self.prev_can_end_expr = scem;
                     }
                     self.next_token();
                     u8 mark = self.fs()->reg_top;
@@ -3943,7 +4023,7 @@ pub struct Compiler {
                 }
             case TK_IDENT:
                 if self.is_cur_async() {
-                    u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                    u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                     self.next_token();
                     if self.cur.kind == TK_FUNC {
                         self.next_token();
@@ -3961,7 +4041,7 @@ pub struct Compiler {
                         _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, true, is_gen, false, dst, 0xFFFFFFFFu, false, true);
                         return;
                     }
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                    self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
                 u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
                 self.next_token();
@@ -4003,12 +4083,12 @@ pub struct Compiler {
                     u8 acc_kind = 0; // 0=prop/method, 1=get, 2=set
 
                     if self.is_cur_async() {
-                        u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                        u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                         self.next_token();
                         if self.cur.kind != TK_COLON && self.cur.kind != TK_COMMA && self.cur.kind != TK_RBRACE && self.cur.kind != TK_LPAREN {
                             m_async = true;
                         } else {
-                            self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                            self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                         }
                     }
                     if self.cur.kind == TK_STAR {
@@ -4017,12 +4097,12 @@ pub struct Compiler {
                     }
                     if !m_async && !m_gen && (self.is_cur_kw("get") || self.is_cur_kw("set")) {
                         bool is_g = self.is_cur_kw("get");
-                        u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                        u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                         self.next_token();
                         if self.cur.kind != TK_COLON && self.cur.kind != TK_COMMA && self.cur.kind != TK_RBRACE && self.cur.kind != TK_LPAREN {
                             acc_kind = is_g ? 1 : 2;
                         } else {
-                            self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                            self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                         }
                     }
 
@@ -4170,6 +4250,21 @@ pub struct Compiler {
 
     fn push_loop(u32 cont_target) {
         self.push_loop_ext(cont_target, false);
+    }
+
+    fn record_jump(u32 loop_idx, bool is_break) {
+        LoopCtx* lc = &self.fs()->loops[loop_idx];
+        if lc->patch_count == lc->patch_cap {
+            u32 cap = lc->patch_cap == 0 ? 4 : lc->patch_cap * 2;
+            void*? mem = realloc(lc->patches as <void*>, (cap as <usize>) * sizeof<LoopPatch>());
+            if mem == null { self.fail("out of memory recording jump"); return; }
+            lc->patches = mem as <LoopPatch*>;
+            lc->patch_cap = cap;
+        }
+        LoopPatch* patch = &lc->patches[lc->patch_count];
+        patch->ins_idx = self.emit(enc_asbx(OP_JMP, 0, 0));
+        patch->is_break = is_break;
+        lc->patch_count += 1;
     }
 
     fn pop_loop(u32 break_target, u32 continue_target) {
@@ -4522,7 +4617,7 @@ pub struct Compiler {
 
         // Check for `for [await] ( [let|const|var] <pat> of/in <expr> )`
         {
-            u32 sp0 = self.pos; i32 sl0 = self.line; Token st0 = self.cur; bool sce0 = self.prev_can_end_expr;
+            u32 sp0 = self.pos; i32 sl0 = self.line; Token st0; st0.copy_from(self.cur); bool sce0 = self.prev_can_end_expr;
             bool has_decl = (self.cur.kind == TK_LET || self.cur.kind == TK_CONST || self.cur.kind == TK_VAR);
             bool is_c = (self.cur.kind == TK_CONST);
             if has_decl { self.next_token(); }
@@ -4565,7 +4660,7 @@ pub struct Compiler {
                 u8 arr_reg = self.add_local(0xFFFFFFFFu, true);
                 self.compile_expr_into(arr_reg);
                 self.expect(TK_RPAREN, "expected ')' after for-of/in iterable");
-                u32 body_pos = self.pos; i32 body_line = self.line; Token body_tok = self.cur; bool body_ce = self.prev_can_end_expr;
+                u32 body_pos = self.pos; i32 body_line = self.line; Token body_tok; body_tok.copy_from(self.cur); bool body_ce = self.prev_can_end_expr;
 
                 if is_for_in {
                     _ = self.emit(enc_abc(OP_FOR_IN_KEYS, arr_reg, arr_reg, 0));
@@ -4601,7 +4696,7 @@ pub struct Compiler {
                     self.compile_assign_target(elem_r);
                 }
 
-                self.pos = body_pos; self.line = body_line; self.cur = body_tok; self.prev_can_end_expr = body_ce;
+                self.pos = body_pos; self.line = body_line; self.cur.copy_from(body_tok); self.prev_can_end_expr = body_ce;
                 self.pending_label = my_label;
                 self.push_loop(0);
                 self.compile_stmt();
@@ -4619,12 +4714,13 @@ pub struct Compiler {
                 self.fs()->scope_depth -= 1;
                 return;
             }
-            self.pos = sp0; self.line = sl0; self.cur = st0; self.prev_can_end_expr = sce0;
+            self.pos = sp0; self.line = sl0; self.cur.copy_from(st0); self.prev_can_end_expr = sce0;
         }
 
         bool is_fused_candidate = false;
         bool is_let_for = false;
         u8 for_first_reg = self.fs()->reg_top;
+        u32 protos_before = self.mod->protos_len;
         u8 idx_reg = 0; u32 idx_atom = 0;
 
         if self.cur.kind == TK_LET || self.cur.kind == TK_VAR || self.cur.kind == TK_CONST {
@@ -4644,10 +4740,10 @@ pub struct Compiler {
                     self.expect(TK_ASSIGN, "expected '=' in for destructuring");
                     u8 src_r = self.add_local(0xFFFFFFFFu, true);
                     self.compile_assign_into(src_r);
-                    u32 ap = self.pos; i32 al = self.line; Token at = self.cur; bool ace = self.prev_can_end_expr;
+                    u32 ap = self.pos; i32 al = self.line; Token at; at.copy_from(self.cur); bool ace = self.prev_can_end_expr;
                     self.pos = pat_pos; self.line = pat_line; self.next_token();
                     self.compile_binding_pattern(src_r, is_c);
-                    self.pos = ap; self.line = al; self.cur = at; self.prev_can_end_expr = ace;
+                    self.pos = ap; self.line = al; self.cur.copy_from(at); self.prev_can_end_expr = ace;
                     is_fused_candidate = false;
                 } else {
                     if self.cur.kind != TK_IDENT { self.fail("expected loop variable name"); return; }
@@ -4681,12 +4777,13 @@ pub struct Compiler {
         self.expect(TK_SEMI, "expected ';' after for init");
 
         if is_fused_candidate && self.cur.kind == TK_IDENT {
-            u32 sp = self.pos; i32 sl = self.line; Token st = self.cur; bool sce = self.prev_can_end_expr;
+            u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
             u32 cond_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
             self.next_token();
             if cond_atom == idx_atom && self.cur.kind == TK_LT {
                 self.next_token();
                 bool limit_safe = false; bool limit_is_int = false;
+                bool refresh_limit = false;
                 i64 limit_ival = 0; u8 limit_src_reg = 0;
 
                 if self.cur.kind == TK_INT {
@@ -4694,7 +4791,10 @@ pub struct Compiler {
                 } else if self.cur.kind == TK_IDENT {
                     u32 latom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
                     i32 lidx = self.find_local(latom);
-                    if lidx >= 0 && self.fs()->locals[lidx as <u32>].is_const {
+                    if lidx >= 0 && latom != idx_atom {
+                        // Parameters and writable locals can change inside the
+                        // body, including via a captured variable or continue.
+                        refresh_limit = !self.fs()->locals[lidx as <u32>].is_const;
                         limit_safe = true; limit_src_reg = self.fs()->locals[lidx as <u32>].reg; self.next_token();
                     }
                 }
@@ -4707,10 +4807,6 @@ pub struct Compiler {
                         self.next_token();
                         if satom == idx_atom {
                             if self.cur.kind == TK_PLUSPLUS { self.next_token(); step_is_inc1 = true; }
-                            else if self.cur.kind == TK_PLUS_EQ {
-                                self.next_token();
-                                if self.cur.kind == TK_INT && self.cur.ival == 1 { self.next_token(); step_is_inc1 = true; }
-                            }
                         }
                     } else if self.cur.kind == TK_PLUSPLUS {
                         self.next_token();
@@ -4721,7 +4817,7 @@ pub struct Compiler {
                         }
                     }
 
-                    if step_is_inc1 && self.cur.kind == TK_RPAREN {
+                    if step_is_inc1 && self.cur.kind == TK_RPAREN && self.fs()->reg_top == idx_reg + 1 {
                         self.next_token();
                         u8 lim_reg = self.add_local(0xFFFFFFFFu, true);
                         if limit_is_int { self.emit_load_int(lim_reg, limit_ival); }
@@ -4738,6 +4834,7 @@ pub struct Compiler {
                         self.push_loop(0);
                         self.compile_stmt();
                         u32 cont_target = self.cur_code_len();
+                        if refresh_limit { _ = self.emit(enc_abc(OP_MOV, lim_reg, limit_src_reg, 0)); }
                         i32 back_off = (body_start as <i32>) - ((self.cur_code_len() as <i32>) + 1);
                         _ = self.emit(enc_asbx(OP_FOR_LT_INC, idx_reg, back_off));
                         u32 break_target = self.cur_code_len();
@@ -4750,7 +4847,7 @@ pub struct Compiler {
                     }
                 }
             }
-            self.pos = sp; self.line = sl; self.cur = st; self.prev_can_end_expr = sce;
+            self.pos = sp; self.line = sl; self.cur.copy_from(st); self.prev_can_end_expr = sce;
         }
 
         u32 cond_start = self.cur_code_len();
@@ -4781,6 +4878,13 @@ pub struct Compiler {
         self.pending_label = my_label;
         self.push_loop(step_start);
         self.compile_stmt();
+        // If this loop contains no nested function, it cannot capture a
+        // per-iteration binding. Keep branch offsets intact for enclosing
+        // compiled loops and skip the empty instruction in the interpreter.
+        if is_let_for && self.mod->protos_len == protos_before {
+            self.fs()->code_buf[step_start] = enc_abc(OP_NOP, 0, 0, 0);
+            step_start += 1;
+        }
         i32 to_step = (step_start as <i32>) - ((self.cur_code_len() as <i32>) + 1);
         _ = self.emit(enc_asbx(OP_JMP, 0, to_step));
         u32 break_target = self.cur_code_len();
@@ -4817,6 +4921,29 @@ pub struct Compiler {
             u8 lreg = self.add_local(fname, true);
             _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, lreg, 0xFFFFFFFFu, false, true);
         }
+    }
+
+    fn try_label() -> bool {
+        if self.cur.kind != TK_IDENT { return false; }
+        u32 pos = self.pos;
+        i32 line = self.line;
+        bool can_end = self.prev_can_end_expr;
+        Token name;
+        name.copy_from(self.cur);
+        self.next_token();
+        if self.cur.kind != TK_COLON {
+            self.pos = pos; self.line = line;
+            self.prev_can_end_expr = can_end; self.cur.copy_from(name);
+            return false;
+        }
+        self.next_token();
+        self.pending_label = self.mod->intern_atom(&self.src[name.start], name.len);
+        bool loop = self.cur.kind == TK_FOR || self.cur.kind == TK_WHILE
+                 || self.cur.kind == TK_DO || self.cur.kind == TK_SWITCH;
+        if !loop { self.push_loop_ext(0, true); }
+        self.compile_stmt();
+        if !loop { self.pop_loop(self.cur_code_len(), 0); }
+        return true;
     }
 
     fn compile_stmt() {
@@ -4890,11 +5017,11 @@ pub struct Compiler {
                         u8 dmark = self.fs()->reg_top;
                         u8 src_r = self.alloc_reg();
                         self.compile_assign_into(src_r);
-                        u32 after_pos = self.pos; i32 after_line = self.line; Token after_tok = self.cur; bool after_ce = self.prev_can_end_expr;
+                        u32 after_pos = self.pos; i32 after_line = self.line; Token after_tok; after_tok.copy_from(self.cur); bool after_ce = self.prev_can_end_expr;
                         self.pos = pat_pos; self.line = pat_line;
                         self.next_token();
                         self.compile_binding_pattern(src_r, is_c);
-                        self.pos = after_pos; self.line = after_line; self.cur = after_tok; self.prev_can_end_expr = after_ce;
+                        self.pos = after_pos; self.line = after_line; self.cur.copy_from(after_tok); self.prev_can_end_expr = after_ce;
                         if self.fs()->local_count >= 180 { self.free_regs_to(dmark); }
                     } else {
                         if self.cur.kind != TK_IDENT { self.fail("expected variable identifier"); return; }
@@ -4993,12 +5120,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_SEMI { self.next_token(); }
                 i32 li = self.find_loop_for_jump(true, lbl);
                 if li < 0 { self.fail("break outside loop/switch"); return; }
-                LoopCtx* lc = &self.fs()->loops[li as <u32>];
-                u32 ji = self.emit(enc_asbx(OP_JMP, 0, 0));
-                if lc->patch_count < 128 {
-                    lc->patches[lc->patch_count] = LoopPatch(ins_idx = ji, is_break = true);
-                    lc->patch_count += 1;
-                }
+                self.record_jump(li as <u32>, true);
             case TK_CONTINUE:
                 i32 cont_line = self.cur.line;
                 self.next_token();
@@ -5010,12 +5132,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_SEMI { self.next_token(); }
                 i32 li = self.find_loop_for_jump(false, lbl);
                 if li < 0 { self.fail("continue outside loop"); return; }
-                LoopCtx* lc = &self.fs()->loops[li as <u32>];
-                u32 ji = self.emit(enc_asbx(OP_JMP, 0, 0));
-                if lc->patch_count < 128 {
-                    lc->patches[lc->patch_count] = LoopPatch(ins_idx = ji, is_break = false);
-                    lc->patch_count += 1;
-                }
+                self.record_jump(li as <u32>, false);
             case TK_RETURN:
                 i32 ret_line = self.cur.line;
                 self.next_token();
@@ -5111,29 +5228,9 @@ pub struct Compiler {
                     if self.cur.kind == TK_SEMI { self.next_token(); }
                 }
             default:
-                // Labeled statement: `outer: for (...)` or `block: { ... }`
-                if self.cur.kind == TK_IDENT {
-                    u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
-                    u32 latom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                    self.next_token();
-                    if self.cur.kind == TK_COLON {
-                        self.next_token();
-                        if self.cur.kind == TK_FOR || self.cur.kind == TK_WHILE || self.cur.kind == TK_DO || self.cur.kind == TK_SWITCH {
-                            self.pending_label = latom;
-                            self.compile_stmt();
-                        } else {
-                            // Labeled non-loop block: support `break label;`
-                            self.pending_label = latom;
-                            self.push_loop_ext(0, true);
-                            self.compile_stmt();
-                            self.pop_loop(self.cur_code_len(), 0);
-                        }
-                        return;
-                    }
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
-                }
+                if self.try_label() { return; }
                 if self.is_cur_async() {
-                    u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                    u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                     self.next_token();
                     if self.cur.kind == TK_FUNC {
                         if (self.sp == 0 && self.fs()->scope_depth == 0) || self.is_hoisted_nested_fn(self.cur.start) {
@@ -5143,7 +5240,7 @@ pub struct Compiler {
                         }
                         return;
                     }
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                    self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
                 u8 mark = self.fs()->reg_top; u8 tmp = self.alloc_reg();
                 self.compile_expr_into(tmp);
@@ -5218,22 +5315,22 @@ pub struct Compiler {
             bool at_top = (brace_depth == 0 && paren_depth == 0 && brack_depth == 0 && can_decl);
             bool is_async_hoist = false;
             if at_top && self.is_cur_async() {
-                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind == TK_FUNC {
                     is_async_hoist = true;
                 } else {
-                    self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                    self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
             }
             if at_top && self.cur.kind == TK_FUNC {
-                u32 fn_sp = self.pos; i32 fn_sl = self.line; Token fn_st = self.cur; bool fn_sce = self.prev_can_end_expr;
+                u32 fn_sp = self.pos; i32 fn_sl = self.line; Token fn_st; fn_st.copy_from(self.cur); bool fn_sce = self.prev_can_end_expr;
                 self.next_token();
                 bool is_gen = false;
                 if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
                 if self.cur.kind != TK_IDENT {
                     // Anonymous function expression (not a declaration) — restore and skip
-                    self.pos = fn_sp; self.line = fn_sl; self.cur = fn_st; self.prev_can_end_expr = fn_sce;
+                    self.pos = fn_sp; self.line = fn_sl; self.cur.copy_from(fn_st); self.prev_can_end_expr = fn_sce;
                     prev_kind = self.cur.kind;
                     self.next_token();
                     continue;
@@ -5262,9 +5359,7 @@ pub struct Compiler {
                 self.hoisted[hidx].body_pos = self.cur.start;
                 self.hoisted[hidx].body_line = self.cur.line;
                 u16 pflags = (is_async_hoist ? FN_FLAG_ASYNC : 0) | (has_rest ? FN_FLAG_HAS_REST : 0) | (is_gen ? FN_FLAG_GENERATOR : 0);
-                self.hoisted[hidx].proto_idx = self.mod->add_proto(FnProto(
-                    name_atom = fname, arity = arity, flags = pflags
-                ));
+                self.hoisted[hidx].proto_idx = self.mod->add_proto(fname, arity, pflags);
                 self.hoisted_count += 1;
 
                 i32 d = 1; self.next_token();
@@ -5288,6 +5383,7 @@ pub struct Compiler {
     }
 
     pub fn compile(SharedModule* m, const u8* src, u32 len) -> bool {
+        defer self.free_compile_state();
         self.src = src; self.src_len = len; self.mod = m;
         self.has_error = false; self.hoisted_count = 0; self.sp = -1;
         self.class_priv_depth = 0; self.pending_fields_depth = 0;
@@ -5361,18 +5457,15 @@ pub struct Compiler {
         self.atom_arguments      = m->intern_cstr("arguments");
 
         u32 entry_atom = m->intern_cstr("<main>");
-        u32 entry_proto = m->add_proto(FnProto(name_atom = entry_atom, arity = 0));
+        u32 entry_proto = m->add_proto(entry_atom, 0, 0);
         m->entry_proto = entry_proto;
 
         self.hoist_functions();
-        if self.has_error {
-            if let hp = self.hoisted { free(hp as <void*>); self.hoisted = null; self.hoisted_cap = 0; }
-            return false;
-        }
+        if self.has_error { return false; }
 
         for (u32 i = 0; i < self.hoisted_count; i++) {
             HoistedFn* hf = &self.hoisted[i];
-            _ = self.push_fn_scope(hf->proto_idx, hf->atom, 0xFFFFFFFFu, hf->arity);
+            if !self.push_fn_scope(hf->proto_idx, hf->atom, 0xFFFFFFFFu, hf->arity) { return false; }
             self.fs()->is_async = hf->is_async;
             self.fs()->is_generator = hf->is_generator;
             self.fs()->has_rest = hf->has_rest;
@@ -5381,25 +5474,22 @@ pub struct Compiler {
             self.pos = hf->body_pos; self.line = hf->body_line;
             self.next_token();
             self.compile_block();
-            if self.has_error {
-                while self.sp >= 0 { self.scopes[self.sp as <u32>].free_buffers(); self.sp -= 1; }
-                if let hp = self.hoisted { free(hp as <void*>); self.hoisted = null; self.hoisted_cap = 0; }
-                return false;
-            }
+            if self.has_error { return false; }
             _ = self.finish_and_pop_fn_scope();
         }
 
-        _ = self.push_fn_scope(entry_proto, entry_atom, 0xFFFFFFFFu, 0);
+        if !self.push_fn_scope(entry_proto, entry_atom, 0xFFFFFFFFu, 0) { return false; }
         self.pos = 0; self.line = 1; self.prev_can_end_expr = false; self.next_token();
         u8 last_expr_reg = 255;
         while self.cur.kind != TK_EOF && !self.has_error {
             if self.cur.kind == TK_FUNC { self.skip_function_decl(); continue; }
             if self.is_cur_async() {
-                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2 = self.cur; bool sce2 = self.prev_can_end_expr;
+                u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind == TK_FUNC { self.skip_function_decl(); continue; }
-                self.pos = sp2; self.line = sl2; self.cur = st2; self.prev_can_end_expr = sce2;
+                self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
             }
+            if self.try_label() { last_expr_reg = 255; continue; }
             if self.cur.kind == TK_LET || self.cur.kind == TK_CONST || self.cur.kind == TK_VAR
                 || self.cur.kind == TK_CLASS || self.cur.kind == TK_TRY || self.cur.kind == TK_THROW
                 || self.cur.kind == TK_IF || self.cur.kind == TK_WHILE || self.cur.kind == TK_FOR
@@ -5417,14 +5507,9 @@ pub struct Compiler {
                 if self.cur.kind != TK_EOF { self.free_regs_to(mark); }
             }
         }
-        if self.has_error {
-            while self.sp >= 0 { self.scopes[self.sp as <u32>].free_buffers(); self.sp -= 1; }
-            if let hp = self.hoisted { free(hp as <void*>); self.hoisted = null; self.hoisted_cap = 0; }
-            return false;
-        }
+        if self.has_error { return false; }
         if last_expr_reg != 255 { _ = self.emit(enc_abc(OP_RET, last_expr_reg, 0, 0)); }
         _ = self.finish_and_pop_fn_scope();
-        if let hp = self.hoisted { free(hp as <void*>); self.hoisted = null; self.hoisted_cap = 0; }
         return !self.has_error;
     }
 

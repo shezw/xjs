@@ -18,9 +18,9 @@ A lightweight, high-performance JavaScript engine written in **CX**, designed to
 
 ## Highlights
 
-- **64-bit NaN-boxing + 32-bit Register Bytecode VM** (`src/vm.cx`, `src/bytecode.cx`, `src/value.cx`) with native `i32` fast paths, Shape + Monomorphic Inline Caches (own slots & prototype methods/accessors), Open/Close Upvalue closures, ES Modules, `Promise` + `async/await` + host-driven microtasks.
+- **64-bit NaN-boxing + 32-bit Register Bytecode VM** (`src/vm.cx`, `src/bytecode.cx`, `src/value.cx`) with native `i32` fast paths, two-shape inline caches for own properties and guarded prototype lookups, Open/Close Upvalue closures, ES Modules, `Promise` + `async/await` + host-driven microtasks.
 - **Explicit Host Memory Budget & Cycle Collection** (`src/mem.cx`, `src/heap.cx`): zero hidden global pools, custom allocator hooks (`XjsMem`), mark-sweep GC with free-list slot reuse, and host `gc_mark` trial-deletion cycle collection.
-- **Pure-CX Baseline JIT Backends** (`src/jit_arm64.cx`, `src/jit_arm32.cx`): zero external dependencies, OSR hot loops, native direct/closure calls, monomorphic IC specialization, `JsArray` & `TypedArray` inline access, and exact register-level deopt bailout.
+- **Pure-CX Baseline JIT Backends** (`src/jit_arm64.cx`, `src/jit_arm32.cx`): zero external dependencies, OSR hot loops, native direct/closure calls, guarded property access, `JsArray` & `TypedArray` inline access, and exact register-level deopt bailout.
 - **AOT Bytecode Runtime (`xjs-rt`)** (`src/runtime_main.cx`): parser-free `.xjb` bytecode runtime for constrained embedded targets, plus lock-free `SharedModule` sharing & `TransferBin` cross-worker ownership transfer (`src/worker.cx`).
 - **C11 Embeddable ABI & QuickJS Compatibility Bridge** (`include/xjs.h`, `src/capi.cx`, `bridge/qjs_compat/`): drop-in compatibility layer powering Aster and Spica with smaller binary footprint (`7.8 MB` vs `8.6 MB` on macOS Spica) and lower peak heap.
 
@@ -52,15 +52,50 @@ xjs/
 
 Across 16 reachable real-world websites in Aster headless Cairo: **16/16 pass**, **0 crashes / 0 leaks**, **1.41x faster total CPU** (14.34s vs 20.28s), and **~22% lower average peak heap**.
 
-## Building
+## Building and verifying
 
-Requires the CX compiler (`cxc2`) and a C11 compiler (`clang` / `gcc`).
-
-Emit C & build the embeddable static library (`libxjs.a`):
+The commands below run from `projects/xjs` in the CX checkout. Use the same
+`cxc2` and C flags for both sides of a performance comparison.
 
 ```bash
-cxc2 emit-c src/capi.cx --root src -o build/libxjs.c
-# Export public xjs_* symbols, then compile:
-clang -O3 -DNDEBUG -Iinclude -Isrc -I<cx-runtime-include> -c build/libxjs.c -o build/libxjs.o -w
+mkdir -p build
+CXC=${CXC:-../../cxc/build/cxc2}
+flags=(-O3 -fwrapv -DNDEBUG -Iinclude -Isrc -I../../cxc0/runtime)
+"$CXC" emit-c src/main.cx --root src -o build/xjs.c
+"$CXC" emit-c src/runtime_main.cx --root src -o build/xjs-rt.c
+"$CXC" emit-c src/capi.cx --shared --root src -o build/libxjs.c
+clang "${flags[@]}" build/xjs.c -o build/xjs -lpthread -lm
+clang "${flags[@]}" build/xjs-rt.c -o build/xjs-rt -lm
+clang "${flags[@]}" -c build/libxjs.c -o build/libxjs.o
 ar rcs build/libxjs.a build/libxjs.o
+
+build/xjs selftest
+build/xjs run tests/hot_paths.js
+build/xjs --no-jit run tests/hot_paths.js
+build/xjs compile tests/hot_paths.js build/hot.xjb
+build/xjs-rt build/hot.xjb
 ```
+
+Each run of the hot path test should print `hot paths passed`. The standalone
+runtime executes bytecode without a JIT. On supported ARM64 targets the main
+CLI uses the native backend by default. A host interrupt handler keeps
+execution in the interpreter so that loop back edges can poll it.
+
+The following tests use a local QuickJS source tree under `bench/quickjs`.
+The timed comparison also needs its built `libquickjs.a`. Keep assertions
+enabled in the test programs.
+
+```bash
+for test in c_host_test stdlib_test; do
+    clang -O2 -fwrapv -Iinclude -Isrc -Ibench/quickjs \
+        "tests/$test.c" src/xjs_stdlib{,_extra}.c build/libxjs.a \
+        bench/quickjs/{libregexp,libunicode,cutils,dtoa}.c \
+        -lpthread -lm -o "build/$test" && "build/$test"
+done
+clang -O3 -fwrapv -Iinclude -Ibench/quickjs bench/hot_paths.c \
+    build/libxjs.a bench/quickjs/libquickjs.a -lpthread -lm -o build/hot_paths
+build/hot_paths
+```
+
+The [ARM64 performance review](docs/arm64-hot-paths.md) separates warmed
+calls from whole scripts and records the compiler memory measurements.

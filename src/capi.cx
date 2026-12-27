@@ -22,7 +22,7 @@ pub struct XjsVmImpl {
 }
 
 pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
-    var m = XjsMem();
+    XjsMem m;
     bool quiet = false;
     if let c = cfg {
         m.setup(
@@ -41,7 +41,7 @@ pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
     void*? raw = m.alloc(sizeof<XjsVmImpl>());
     if raw == null { return null; }
     XjsVmImpl* vm = raw as <XjsVmImpl*>;
-    vm->host_mem = m;
+    *(&vm->host_mem) = m;
     vm->mod.init();
     vm->iso.init_with_mem(&vm->mod, m, vm as <void*>);
     vm->iso.mut_mod = &vm->mod;
@@ -52,7 +52,8 @@ pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
     if vm->iso.heap.mem.oom || vm->iso.regs == null {
         vm->iso.destroy();
         vm->mod.destroy();
-        XjsMem hm = vm->host_mem;
+        XjsMem hm;
+        *(&hm) = vm->host_mem;
         hm.free_sized(vm as <void*>, sizeof<XjsVmImpl>());
         return null;
     }
@@ -64,7 +65,8 @@ pub fn xjs_vm_destroy(XjsVm*? vm_opt) {
         XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
         vm->iso.destroy();
         vm->mod.destroy();
-        XjsMem hm = vm->host_mem;
+        XjsMem hm;
+        *(&hm) = vm->host_mem;
         hm.free_sized(vm as <void*>, sizeof<XjsVmImpl>());
     }
 }
@@ -97,7 +99,7 @@ pub fn xjs_eval(XjsVm*? vm_opt, const char*? src_opt, usize len, XjsVal*? out_op
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     if vm->iso.heap.mem.oom { return XJS_ERR_OOM; }
 
-    var comp = Compiler();
+    Compiler comp;
     bool ok = comp.compile_eval(&vm->mod, src_opt as <const u8*>, len as <u32>);
     if !ok {
         memcpy((&vm->last_err[0]) as <void*>, (&comp.err_msg[0]) as <const void*>, 256);
@@ -1207,7 +1209,7 @@ pub fn xjs_last_error_msg(const XjsVm*? vm_opt) -> const char*? {
 pub fn xjs_compile_script(XjsVm*? vm_opt, const char*? src_opt, usize len, XjsVal*? out_fn) -> XjsStatus {
     if vm_opt == null || src_opt == null { return XJS_ERR_INVALID; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    var comp = Compiler();
+    Compiler comp;
     bool ok = comp.compile_eval(&vm->mod, src_opt as <const u8*>, len as <u32>);
     if !ok {
         memcpy((&vm->last_err[0]) as <void*>, (&comp.err_msg[0]) as <const void*>, 256);

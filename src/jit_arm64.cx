@@ -34,7 +34,7 @@ let u32 CC_LE = 13;
 //   w25 = u32 stack_budget    (remaining native recursion depth)
 //   x26 = 0xFFF8000000000000  (VAL_TAG_INT32 / VAL_QNAN_PREFIX)
 //   x27 = 0xFFFF000000000000  (VAL_TAG_MASK)
-//   x28 = 0xFFFA000000000000  (VAL_TAG_OBJ)
+//   x28 = JitEnv* shared across nested native calls
 
 pub struct JitEnv {
     const JsVal*?  consts = null;
@@ -49,6 +49,8 @@ pub struct JitEnv {
     u32            globals_len = 0;
     u32            pad0 = 0;
     JsVal          this_val = 0;
+    const JsVal*?  regs = null;
+    const IcEntry*? ics = null;
 }
 
 pub type JitCodeFn = fn(JsVal*, JsVal*, const JitEnv*, const u32*?, u32, u32) -> i32;
@@ -354,6 +356,11 @@ pub struct JitState {
     u32 sz_uv = 0;
     u32 off_uv_open = 0;
     u32 off_uv_closed = 0;
+    u32 off_uv_slot = 0;
+    u32 off_ic_second_shape = 0;
+    u32 off_ic_second_slot = 0;
+    u32 off_env_regs = 0;
+    u32 off_env_ics = 0;
 
     u32 off_env_consts = 0;
     u32 off_env_objs = 0;
@@ -374,7 +381,7 @@ pub struct JitState {
         self.protos_len = 0;
         self.enabled = true;
 
-        var o = JsObject();
+        JsObject o;
         usize ob = (&o) as <usize>;
         self.sz_obj         = sizeof<JsObject>() as <u32>;
         self.off_obj_shape  = ((&o.shape_id) as <usize> - ob) as <u32>;
@@ -384,33 +391,38 @@ pub struct JitState {
         self.off_obj_aux     = ((&o.aux) as <usize> - ob) as <u32>;
         self.off_obj_slots   = ((&o.inline_slots[0]) as <usize> - ob) as <u32>;
 
-        var a = JsArray();
+        JsArray a;
         usize ab = (&a) as <usize>;
         self.sz_arr       = sizeof<JsArray>() as <u32>;
         self.off_arr_data = ((&a.data) as <usize> - ab) as <u32>;
         self.off_arr_len  = ((&a.len) as <usize> - ab) as <u32>;
 
-        var t = JsTypedArray();
+        JsTypedArray t;
         usize tb = (&t) as <usize>;
         self.sz_ta       = sizeof<JsTypedArray>() as <u32>;
         self.off_ta_data = ((&t.data) as <usize> - tb) as <u32>;
         self.off_ta_len  = ((&t.len) as <usize> - tb) as <u32>;
         self.off_ta_kind = ((&t.kind) as <usize> - tb) as <u32>;
 
-        var cl = JsClosure();
+        JsClosure cl;
         usize clb = (&cl) as <usize>;
         self.sz_clo         = sizeof<JsClosure>() as <u32>;
         self.off_clo_proto  = ((&cl.proto_idx) as <usize> - clb) as <u32>;
         self.off_clo_ucnt   = ((&cl.upval_count) as <usize> - clb) as <u32>;
         self.off_clo_inline = ((&cl.inline_upvals[0]) as <usize> - clb) as <u32>;
 
-        var uv = JsUpval();
+        JsUpval uv;
         usize uvb = (&uv) as <usize>;
         self.sz_uv         = sizeof<JsUpval>() as <u32>;
         self.off_uv_open   = ((&uv.is_open) as <usize> - uvb) as <u32>;
         self.off_uv_closed = ((&uv.closed_val) as <usize> - uvb) as <u32>;
+        self.off_uv_slot   = ((&uv.stack_slot) as <usize> - uvb) as <u32>;
+        IcEntry entry;
+        usize icb = (&entry) as <usize>;
+        self.off_ic_second_shape = ((&entry.trans_from) as <usize> - icb) as <u32>;
+        self.off_ic_second_slot = ((&entry.trans_slot) as <usize> - icb) as <u32>;
 
-        var ev = JitEnv();
+        JitEnv ev;
         usize evb = (&ev) as <usize>;
         self.off_env_consts   = ((&ev.consts) as <usize> - evb) as <u32>;
         self.off_env_objs     = ((&ev.objs) as <usize> - evb) as <u32>;
@@ -423,6 +435,8 @@ pub struct JitState {
         self.off_env_globals  = ((&ev.globals) as <usize> - evb) as <u32>;
         self.off_env_globals_len = ((&ev.globals_len) as <usize> - evb) as <u32>;
         self.off_env_this     = ((&ev.this_val) as <usize> - evb) as <u32>;
+        self.off_env_regs     = ((&ev.regs) as <usize> - evb) as <u32>;
+        self.off_env_ics      = ((&ev.ics) as <usize> - evb) as <u32>;
     }
 
     fn destroy() {
@@ -443,73 +457,42 @@ pub struct JitState {
         if n <= self.protos_len { return; }
         void*? np = realloc(self.protos as <void*>, (n as <usize>) * sizeof<JitProto>());
         if np == null { return; }
-        void*? ne = realloc(self.fn_entries as <void*>, (n as <usize>) * sizeof<usize>());
-        void*? na = realloc(self.fn_arities as <void*>, (n as <usize>) * sizeof<u8>());
-        if ne == null || na == null {
-            self.protos = np as <JitProto*>;
-            return;
-        }
+        // realloc may invalidate the original pointer even if the next
+        // allocation fails. Publish each pointer before attempting the next.
         self.protos = np as <JitProto*>;
+        void*? ne = realloc(self.fn_entries as <void*>, (n as <usize>) * sizeof<usize>());
+        if ne == null { return; }
         self.fn_entries = ne as <usize*>;
+        void*? na = realloc(self.fn_arities as <void*>, (n as <usize>) * sizeof<u8>());
+        if na == null { return; }
         self.fn_arities = na as <u8*>;
+        JitProto empty;
         for (u32 i = self.protos_len; i < n; i++) {
-            self.protos[i] = JitProto();
+            self.protos[i] = empty;
             self.fn_entries[i] = 0;
             self.fn_arities[i] = 255;
         }
         self.protos_len = n;
     }
 
-    // Soundness check for native entry & JIT-to-JIT sub-calls:
-    // Either pure (0 mutations), OR once a mutation (OP_SET_UPVAL/PROP/ELEM) occurs,
-    // no fallible op appears after it (so bailout can NEVER leave partial mutations!).
-    fn check_callable(const FnProto* fp, const u32* code) -> bool {
-        if fp->flags != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
-        bool wrote = false;
-        u32 written_uv = 0xFFFFFFFFu;
+    // A VM entry can resume at its exact bailout PC. Native callers
+    // instead replay a failed child call, so every nested target must be
+    // free of observable writes, including writes through captured variables.
+    fn check_entry(const FnProto* fp, const u32* code, bool nested) -> bool {
+        if fp->flags != 0 && fp->flags != FN_FLAG_ARROW { return false; }
+        if fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
         for (u32 i = 0; i < fp->code_len; i++) {
             u32 ins = code[fp->code_off + i];
             u8 op = (ins & 0xFFu) as <u8>;
             switch op {
-                case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_RET, OP_RET_UNDEF:
-                    _ = 0;
-                case OP_GET_UPVAL:
-                    u32 uidx = (ins >> 16) & 0xFFu;
-                    if wrote && uidx != written_uv { return false; }
-                case OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_NEG,
-                     OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
-                     OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE,
-                     OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
-                     OP_GET_PROP, OP_GET_ELEM, OP_GET_GLOBAL,
-                     OP_SQRT, OP_ROUND, OP_FLOOR, OP_ABS,
-                     OP_CALL_DIRECT, OP_CALL, OP_CALL_METHOD:
-                    if wrote { return false; }
-                case OP_SET_UPVAL:
-                    if wrote { return false; }
-                    wrote = true;
-                    written_uv = (ins >> 8) & 0xFFu;
-                default:
-                    return false;
-            }
-        }
-        return true;
-    }
-
-    // Top-level VM-to-JIT entry check: VM resumes cleanly at bail_pc on jrc > 0,
-    // so OP_THIS / OP_SET_PROP / OP_SET_ELEM / OP_GET_GLOBAL are all sound!
-    fn check_entry_ok(const FnProto* fp, const u32* code) -> bool {
-        if fp->flags != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
-        for (u32 i = 0; i < fp->code_len; i++) {
-            u32 ins = code[fp->code_off + i];
-            u8 op = (ins & 0xFFu) as <u8>;
-            switch op {
-                case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_THIS, OP_GET_GLOBAL,
+                case OP_THIS, OP_SET_UPVAL, OP_SET_PROP, OP_SET_ELEM:
+                    if nested { return false; }
+                case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_GET_GLOBAL,
                      OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE,
                      OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
-                     OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM,
-                     OP_GET_UPVAL, OP_SET_UPVAL,
+                     OP_GET_PROP, OP_GET_ELEM, OP_LEN, OP_GET_UPVAL,
                      OP_CALL_DIRECT, OP_CALL, OP_CALL_METHOD,
                      OP_SQRT, OP_ROUND, OP_FLOOR, OP_ABS,
                      OP_RET, OP_RET_UNDEF:
@@ -561,11 +544,15 @@ pub struct JitState {
         }
 
         const u32* bc = m->code as <const u32*>;
-        bool is_callable = self.check_callable(fp, bc);
-        bool entry_ok = is_callable || self.check_entry_ok(fp, bc);
+        bool is_callable = self.check_entry(fp, bc, true);
+        bool entry_ok = is_callable || self.check_entry(fp, bc, false);
 
         xjs_jit_begin_write();
-        var a = A64Buf(code = exec_mem as <u32*>, len = 0, cap = (est_bytes / 4) as <u32>, oom = false);
+        A64Buf a;
+        a.code = exec_mem as <u32*>;
+        a.len = 0;
+        a.cap = (est_bytes / 4) as <u32>;
+        a.oom = false;
 
         // ─── Outer C-ABI Entry Wrapper ────────────────────────────────────────
         // Args: x0=R, x1=out_ret, x2=env, x3=cur_upvals, w4=entry_offset, w5=stack_budget
@@ -990,7 +977,12 @@ pub struct JitState {
                     u32 target_bc = ((rel as <i32>) + 1 + off) as <u32>;
                     u32 jidx = a.emit_b(0);
                     if patch_cnt < max_patches {
-                        patches[patch_cnt] = A64JumpPatch(ins_idx = jidx, target_bc = target_bc, kind = 0, cond = 0);
+                        A64JumpPatch patch;
+                        patch.ins_idx = jidx;
+                        patch.target_bc = target_bc;
+                        patch.kind = 0;
+                        patch.cond = 0;
+                        patches[patch_cnt] = patch;
                         patch_cnt += 1;
                     }
 
@@ -1022,7 +1014,12 @@ pub struct JitState {
                     a.patch_bcond(j_prim_take, op == OP_JMP_FALSE ? CC_NE : CC_EQ, a.len);
                     u32 jidx = a.emit_b(0);
                     if patch_cnt < max_patches {
-                        patches[patch_cnt] = A64JumpPatch(ins_idx = jidx, target_bc = target_bc, kind = 0, cond = 0);
+                        A64JumpPatch patch;
+                        patch.ins_idx = jidx;
+                        patch.target_bc = target_bc;
+                        patch.kind = 0;
+                        patch.cond = 0;
+                        patches[patch_cnt] = patch;
                         patch_cnt += 1;
                     }
                     a.patch_b(j_done1, a.len);
@@ -1044,7 +1041,12 @@ pub struct JitState {
                     a.cmp_w(0, 1);
                     u32 j_loop = a.emit_bcond(CC_LT, 0);
                     if patch_cnt < max_patches {
-                        patches[patch_cnt] = A64JumpPatch(ins_idx = j_loop, target_bc = target_bc, kind = 1, cond = CC_LT as <u8>);
+                        A64JumpPatch patch;
+                        patch.ins_idx = j_loop;
+                        patch.target_bc = target_bc;
+                        patch.kind = 1;
+                        patch.cond = CC_LT as <u8>;
+                        patches[patch_cnt] = patch;
                         patch_cnt += 1;
                     }
                     u32 j_done = a.emit_b(0);
@@ -1113,11 +1115,35 @@ pub struct JitState {
                             a.str_x(0, 19, ra * 8);
                             u32 j_done = a.emit_b(0);
 
+                            // Only the first shape is baked into the code. The
+                            // second may be populated later, or the IC table may
+                            // move on eval. Both slots are own data properties.
+                            a.patch_bcond(jb2, CC_NE, a.len);
+                            a.ldr_x(10, 28, self.off_env_ics);
+                            u32 jb_null = a.emit_cbz_x(10, 0);
+                            a.load_u32(12, (fp->ic_base + rc) * (sizeof<IcEntry>() as <u32>));
+                            a.add_x(10, 10, 12);
+                            a.movz_w(12, IC_SECOND_SHAPE >> 16, 1);
+                            a.orr_w(11, 11, 12);
+                            a.ldr_w(12, 10, self.off_ic_second_shape);
+                            a.cmp_w(11, 12);
+                            u32 jb_shape = a.emit_bcond(CC_NE, 0);
+                            a.ldr_h(12, 10, self.off_ic_second_slot);
+                            a.cmp_w_imm(12, OBJ_INLINE_SLOTS);
+                            u32 jb_slot = a.emit_bcond(CC_HS, 0);
+                            a.add_x_imm(9, 9, self.off_obj_slots);
+                            a.ldr_x_idx8(0, 9, 12);
+                            a.str_x(0, 19, ra * 8);
+                            u32 jd_second = a.emit_b(0);
+
                             a.patch_bcond(jb1, CC_NE, a.len);
                             a.patch_cbnz_x(jb_aux, 11, a.len);
                             a.patch_cbnz(jb_spc, 11, a.len);
-                            a.patch_bcond(jb2, CC_NE, a.len);
+                            a.patch_cbz_x(jb_null, 10, a.len);
+                            a.patch_bcond(jb_shape, CC_NE, a.len);
+                            a.patch_bcond(jb_slot, CC_HS, a.len);
                             a.emit_bail(rel);
+                            a.patch_b(jd_second, a.len);
                             a.patch_b(j_done, a.len);
                         } else if ic->shape_id != 0xFFFFFFFFu && ic->holder_obj != NO_PROTO && (ic->slot_idx & 0x8000u) == 0 && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
                             a.ldr_x(0, 19, rb * 8);
@@ -1226,6 +1252,42 @@ pub struct JitState {
                         }
                     } else {
                         a.emit_bail(rel);
+                    }
+
+                case OP_LEN:
+                    // Only ordinary length reads on arrays and typed arrays.
+                    // Other receivers and accessors resume at this instruction.
+                    if rc != 0 {
+                        a.emit_bail(rel);
+                    } else {
+                        a.ldr_x(0, 19, rb * 8);
+                        a.and_x(9, 0, 27);
+                        a.mov_w(0, 0);
+                        a.movz_x(10, 0xFFFBu, 3);
+                        a.cmp_x(9, 10);
+                        u32 j_typed = a.emit_bcond(CC_NE, 0);
+                        a.load_u32(10, self.sz_arr);
+                        a.mul_x(10, 0, 10);
+                        a.add_x(10, 23, 10);
+                        a.ldr_w(0, 10, self.off_arr_len);
+                        u32 j_box = a.emit_b(0);
+
+                        a.patch_bcond(j_typed, CC_NE, a.len);
+                        a.movz_x(10, 0xFFFEu, 3);
+                        a.cmp_x(9, 10);
+                        u32 j_other = a.emit_bcond(CC_NE, 0);
+                        a.load_u32(10, self.sz_ta);
+                        a.mul_x(10, 0, 10);
+                        a.add_x(10, 22, 10);
+                        a.ldr_w(0, 10, self.off_ta_len);
+
+                        a.patch_b(j_box, a.len);
+                        a.orr_x(0, 26, 0);
+                        a.str_x(0, 19, ra * 8);
+                        u32 j_done = a.emit_b(0);
+                        a.patch_bcond(j_other, CC_NE, a.len);
+                        a.emit_bail(rel);
+                        a.patch_b(j_done, a.len);
                     }
 
                 case OP_GET_ELEM:
@@ -1462,7 +1524,8 @@ pub struct JitState {
                     a.patch_b(j_done_u32, a.len);
 
                 case OP_GET_UPVAL:
-                    // Closed-upvalue inline fast path (x29 = cur_upvals*)
+                    // stack_slot is absolute in the isolate, even for an
+                    // upvalue captured several native frames above this one.
                     u32 jb_null = a.emit_cbz_x(29, 0);
                     a.ldr_w(9, 29, rb * 4);                // w9 = uid
                     a.ldr_x(10, 28, self.off_env_upvals);  // x10 = upvals*
@@ -1470,13 +1533,18 @@ pub struct JitState {
                     a.mul_x(9, 9, 11);
                     a.add_x(9, 10, 9);                     // x9 = &upvals[uid]
                     a.ldr_b(11, 9, self.off_uv_open);
-                    u32 jb_open = a.emit_cbnz(11, 0);      // open upval -> bail
+                    u32 jb_open = a.emit_cbnz(11, 0);
                     a.ldr_x(0, 9, self.off_uv_closed);
+                    u32 j_store = a.emit_b(0);
+                    a.patch_cbnz(jb_open, 11, a.len);
+                    a.ldr_w(11, 9, self.off_uv_slot);
+                    a.ldr_x(10, 28, self.off_env_regs);
+                    a.ldr_x_idx8(0, 10, 11);
+                    a.patch_b(j_store, a.len);
                     a.str_x(0, 19, ra * 8);
                     u32 j_done = a.emit_b(0);
 
                     a.patch_cbz_x(jb_null, 29, a.len);
-                    a.patch_cbnz(jb_open, 11, a.len);
                     a.emit_bail(rel);
                     a.patch_b(j_done, a.len);
 
@@ -1670,6 +1738,7 @@ pub struct JitState {
 
     // Try executing `proto_idx` natively from `rel_pc` (0 for fn entry, >0 for OSR loop).
     // Returns:
+    //   JIT_SKIP_SITE -> permanently unsupported at this PC
     //   -1 -> not compiled yet / skipped
     //    0 -> finished via OP_RET / OP_RET_UNDEF (*out_ret holds return value)
     //   >0 -> bailed out cleanly at relative bytecode PC = (rc - 1)
@@ -1697,7 +1766,7 @@ pub struct JitState {
                      OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE, OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
-                     OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM,
+                     OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM, OP_LEN,
                      OP_GET_UPVAL, OP_SET_UPVAL,
                      OP_CALL_DIRECT, OP_CALL, OP_CALL_METHOD,
                      OP_SQRT, OP_ROUND, OP_FLOOR, OP_ABS,
@@ -1729,8 +1798,9 @@ pub struct JitState {
         u32 proto_idx,
         u32 rel_pc,
         JsVal* R,
+        const JsVal* regs,
         JsObject*? objs,
-        IcEntry*? ic_base,
+        IcEntry*? ic_all,
         JsArray*? arrs,
         JsTypedArray*? typeds,
         JsClosure*? closures,
@@ -1746,17 +1816,17 @@ pub struct JitState {
         self.ensure_protos(m->protos_len);
         if proto_idx >= self.protos_len { return -1; }
         JitProto* jp = &self.protos[proto_idx];
-        if jp->state == 2 { return -1; }
-        if rel_pc == 0 && jp->entry_skip != 0 { return -1; }
+        if jp->state == 2 { return JIT_SKIP_SITE; }
+        if rel_pc == 0 && jp->entry_skip != 0 { return JIT_SKIP_SITE; }
         u32 loop_end = 0;
         u32 loop_iv_reg = 0xFFFFFFFFu;
         if rel_pc > 0 {
-            if self.is_bad_osr(jp, rel_pc) { return -1; }
+            if self.is_bad_osr(jp, rel_pc) { return JIT_SKIP_SITE; }
             const FnProto* fp = &m->protos[proto_idx];
             loop_end = self.find_osr_loop_end(m->code as <const u32*>, fp->code_off, fp->code_len, rel_pc);
             if loop_end == 0 {
                 self.mark_bad_osr(jp, rel_pc);
-                return -1;
+                return JIT_SKIP_SITE;
             }
             u32 end_ins = (m->code as <const u32*>)[fp->code_off + loop_end];
             if ((end_ins & 0xFFu) as <u8>) == OP_FOR_LT_INC {
@@ -1768,14 +1838,15 @@ pub struct JitState {
             if jp->hot_hits < 16 { return -1; }
             if rel_pc == 0 {
                 const FnProto* fp = &m->protos[proto_idx];
-                if !self.check_callable(fp, m->code as <const u32*>) && !self.check_entry_ok(fp, m->code as <const u32*>) {
+                if !self.check_entry(fp, m->code as <const u32*>, false) {
                     jp->entry_skip = 1;
-                    return -1;
+                    return JIT_SKIP_SITE;
                 }
             }
+            IcEntry*? ic_base = ic_all != null ? &ic_all[m->protos[proto_idx].ic_base] : null;
             if !self.compile_proto(m, proto_idx, ic_base) { return -1; }
         }
-        if rel_pc == 0 && jp->entry_ok == 0 { jp->entry_skip = 1; return -1; }
+        if rel_pc == 0 && jp->entry_ok == 0 { jp->entry_skip = 1; return JIT_SKIP_SITE; }
         if rel_pc >= jp->code_len { return -1; }
 
         const u32*? cur_uv = null;
@@ -1785,18 +1856,28 @@ pub struct JitState {
                 cur_uv = cl->upval_ptr() as <const u32*>;
             }
         }
-        var env = JitEnv(
-            consts = m->consts, objs = objs, typeds = typeds, arrs = arrs,
-            closures = closures, upvals = upvals,
-            fn_entries = self.fn_entries, fn_arities = self.fn_arities,
-            globals = globals, globals_len = globals_len, this_val = cur_this
-        );
+        JitEnv env;
+        env.consts = m->consts;
+        env.objs = objs;
+        env.typeds = typeds;
+        env.arrs = arrs;
+        env.closures = closures;
+        env.upvals = upvals;
+        env.fn_entries = self.fn_entries;
+        env.fn_arities = self.fn_arities;
+        env.globals = globals;
+        env.globals_len = globals_len;
+        env.this_val = cur_this;
+        env.regs = regs;
+        env.ics = ic_all;
         JsVal prev_iv = loop_iv_reg != 0xFFFFFFFFu ? R[loop_iv_reg] : 0;
         JitCodeFn fn_ptr = jp->mem as <JitCodeFn>;
         i32 rc = fn_ptr(R, out_ret, &env, cur_uv, jp->pc_offsets[rel_pc], stack_budget);
         if rc > 0 && rel_pc > 0 {
             u32 bail_pc = (rc - 1) as <u32>;
-            bool made_progress = (bail_pc > loop_end) || (loop_iv_reg != 0xFFFFFFFFu && R[loop_iv_reg] != prev_iv);
+            // Generic for-loops put their step before the body. A later
+            // bailout PC alone does not prove the loop ran an iteration.
+            bool made_progress = loop_iv_reg != 0xFFFFFFFFu && (bail_pc > loop_end || R[loop_iv_reg] != prev_iv);
             if made_progress {
                 jp->bail_streak = 0;
             } else if jp->last_bail_pc == rel_pc {
@@ -1814,6 +1895,7 @@ pub struct JitState {
 }
 
 pub fn jit_arm64_create() -> void*? {
+    if xjs_jit_can_arm64() == 0 { return null; }
     void*? p = malloc(sizeof<JitState>());
     if p == null { return null; }
     JitState* js = p as <JitState*>;
@@ -1835,8 +1917,9 @@ pub fn jit_arm64_dispatch(
     u32 proto_idx,
     u32 rel_pc,
     JsVal* R,
+    const JsVal* regs,
     JsObject*? objs,
-    IcEntry*? ic_base,
+    IcEntry*? ic_all,
     JsArray*? arrs,
     JsTypedArray*? typeds,
     JsClosure*? closures,
@@ -1850,7 +1933,7 @@ pub fn jit_arm64_dispatch(
 ) -> i32 {
     if let p = ctx {
         JitState* js = p as <JitState*>;
-        return js->try_exec(m, proto_idx, rel_pc, R, objs, ic_base, arrs, typeds, closures, upvals, cur_closure_id, globals, globals_len, cur_this, out_ret, stack_budget);
+        return js->try_exec(m, proto_idx, rel_pc, R, regs, objs, ic_all, arrs, typeds, closures, upvals, cur_closure_id, globals, globals_len, cur_this, out_ret, stack_budget);
     }
     return -1;
 }

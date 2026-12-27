@@ -39,7 +39,8 @@ struct WorkerTask {
 priv fn worker_entry(void* arg) -> void*? {
     WorkerTask* t = arg as <WorkerTask*>;
     u64 t0 = now_ns();
-    var iso = VmIsolate(t->mod as <const SharedModule*>);
+    VmIsolate iso;
+    iso.init(t->mod as <const SharedModule*>);
     iso.quiet_print = true;
     iso.attach_bin(t->handoff_bin);
     u64 t1 = now_ns();
@@ -83,12 +84,11 @@ pub fn run_multicore_module(const SharedModule* mod, i32 nthreads, i32 iters_per
     WorkerTask[16] tasks;
 
     for (i32 i = 0; i < nthreads; i++) {
-        tasks[i] = WorkerTask(
-            worker_id = i,
-            mod = mod,
-            handoff_bin = null,
-            iterations = iters_per_thread
-        );
+        WorkerTask task;
+        task.worker_id = i;
+        task.mod = mod;
+        task.iterations = iters_per_thread;
+        tasks[i] = task;
     }
 
     u64 t0 = now_ns();
@@ -139,19 +139,18 @@ pub fn run_bin_zero_copy_handoff(const SharedModule* mod, i32 nthreads, u32 reco
         TransferRecord* recs = bins[w].records as <TransferRecord*>;
         for (u32 i = 0; i < records_per_worker; i++) {
             u32 gid = (w as <u32>) * records_per_worker + i;
-            recs[i] = TransferRecord(
-                id = gid as <i32>,
-                x = ((gid & 255u) as <f64>) * 0.5,
-                y = (((gid >> 3) & 255u) as <f64>) * 0.25,
-                weight = 1.5
-            );
+            TransferRecord rec;
+            rec.id = gid as <i32>;
+            rec.x = ((gid & 255u) as <f64>) * 0.5;
+            rec.y = (((gid >> 3) & 255u) as <f64>) * 0.25;
+            rec.weight = 1.5;
+            recs[i] = rec;
         }
-        tasks[w] = WorkerTask(
-            worker_id = w,
-            mod = mod,
-            handoff_bin = &bins[w], // O(1) ownership handoff: zero copy, zero serialization!
-            iterations = 1
-        );
+        WorkerTask task;
+        task.worker_id = w;
+        task.mod = mod;
+        task.handoff_bin = &bins[w];
+        tasks[w] = task;
     }
     u64 p1 = now_ns();
 

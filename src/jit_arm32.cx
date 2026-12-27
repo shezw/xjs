@@ -366,40 +366,40 @@ pub struct JitArm32State {
         self.protos_len = 0;
         self.enabled = true;
 
-        var o = JsObject();
+        JsObject o;
         usize ob = (&o) as <usize>;
         self.sz_obj         = sizeof<JsObject>() as <u32>;
         self.off_obj_shape  = ((&o.shape_id) as <usize> - ob) as <u32>;
         self.off_obj_frozen = ((&o.frozen) as <usize> - ob) as <u32>;
         self.off_obj_slots  = ((&o.inline_slots[0]) as <usize> - ob) as <u32>;
 
-        var a = JsArray();
+        JsArray a;
         usize ab = (&a) as <usize>;
         self.sz_arr       = sizeof<JsArray>() as <u32>;
         self.off_arr_data = ((&a.data) as <usize> - ab) as <u32>;
         self.off_arr_len  = ((&a.len) as <usize> - ab) as <u32>;
 
-        var t = JsTypedArray();
+        JsTypedArray t;
         usize tb = (&t) as <usize>;
         self.sz_ta       = sizeof<JsTypedArray>() as <u32>;
         self.off_ta_data = ((&t.data) as <usize> - tb) as <u32>;
         self.off_ta_len  = ((&t.len) as <usize> - tb) as <u32>;
         self.off_ta_kind = ((&t.kind) as <usize> - tb) as <u32>;
 
-        var cl = JsClosure();
+        JsClosure cl;
         usize clb = (&cl) as <usize>;
         self.sz_clo         = sizeof<JsClosure>() as <u32>;
         self.off_clo_proto  = ((&cl.proto_idx) as <usize> - clb) as <u32>;
         self.off_clo_ucnt   = ((&cl.upval_count) as <usize> - clb) as <u32>;
         self.off_clo_inline = ((&cl.inline_upvals[0]) as <usize> - clb) as <u32>;
 
-        var uv = JsUpval();
+        JsUpval uv;
         usize uvb = (&uv) as <usize>;
         self.sz_uv         = sizeof<JsUpval>() as <u32>;
         self.off_uv_open   = ((&uv.is_open) as <usize> - uvb) as <u32>;
         self.off_uv_closed = ((&uv.closed_val) as <usize> - uvb) as <u32>;
 
-        var ev = JitArm32Env();
+        JitArm32Env ev;
         usize evb = (&ev) as <usize>;
         self.off_env_consts   = ((&ev.consts) as <usize> - evb) as <u32>;
         self.off_env_objs     = ((&ev.objs) as <usize> - evb) as <u32>;
@@ -429,17 +429,18 @@ pub struct JitArm32State {
         if n <= self.protos_len { return; }
         void*? np = realloc(self.protos as <void*>, (n as <usize>) * sizeof<JitArm32Proto>());
         if np == null { return; }
-        void*? ne = realloc(self.fn_entries as <void*>, (n as <usize>) * sizeof<usize>());
-        void*? na = realloc(self.fn_arities as <void*>, (n as <usize>) * sizeof<u8>());
-        if ne == null || na == null {
-            self.protos = np as <JitArm32Proto*>;
-            return;
-        }
+        // realloc may invalidate the original pointer even if the next
+        // allocation fails. Publish each pointer before attempting the next.
         self.protos = np as <JitArm32Proto*>;
+        void*? ne = realloc(self.fn_entries as <void*>, (n as <usize>) * sizeof<usize>());
+        if ne == null { return; }
         self.fn_entries = ne as <usize*>;
+        void*? na = realloc(self.fn_arities as <void*>, (n as <usize>) * sizeof<u8>());
+        if na == null { return; }
         self.fn_arities = na as <u8*>;
+        JitArm32Proto empty;
         for (u32 i = self.protos_len; i < n; i++) {
-            self.protos[i] = JitArm32Proto();
+            self.protos[i] = empty;
             self.fn_entries[i] = 0;
             self.fn_arities[i] = 255;
         }
@@ -520,7 +521,11 @@ pub struct JitArm32State {
         bool is_callable = self.check_callable(fp, bc);
 
         xjs_jit_begin_write();
-        var a = A32Buf(code = exec_mem as <u32*>, len = 0, cap = (est_bytes / 4) as <u32>, oom = false);
+        A32Buf a;
+        a.code = exec_mem as <u32*>;
+        a.len = 0;
+        a.cap = (est_bytes / 4) as <u32>;
+        a.oom = false;
 
         // ─── Outer C-ABI Entry Wrapper (AAPCS-VFP) ────────────────────────────
         // Args: r0=R, r1=out_ret, r2=env, r3=cur_upvals, [sp+0]=entry_offset, [sp+4]=stack_budget
@@ -946,7 +951,12 @@ pub struct JitArm32State {
                     u32 target_bc = ((rel as <i32>) + 1 + off) as <u32>;
                     u32 jidx = a.emit_b(0);
                     if patch_cnt < max_patches {
-                        patches[patch_cnt] = A32JumpPatch(ins_idx = jidx, target_bc = target_bc, kind = 0, cond = 0);
+                        A32JumpPatch patch;
+                        patch.ins_idx = jidx;
+                        patch.target_bc = target_bc;
+                        patch.kind = 0;
+                        patch.cond = 0;
+                        patches[patch_cnt] = patch;
                         patch_cnt += 1;
                     }
 
@@ -975,7 +985,12 @@ pub struct JitArm32State {
                     a.patch_bcond(j_prim_take, op == OP_JMP_FALSE ? A32_NE : A32_EQ, a.len);
                     u32 jidx = a.emit_b(0);
                     if patch_cnt < max_patches {
-                        patches[patch_cnt] = A32JumpPatch(ins_idx = jidx, target_bc = target_bc, kind = 0, cond = 0);
+                        A32JumpPatch patch;
+                        patch.ins_idx = jidx;
+                        patch.target_bc = target_bc;
+                        patch.kind = 0;
+                        patch.cond = 0;
+                        patches[patch_cnt] = patch;
                         patch_cnt += 1;
                     }
                     a.patch_b(j_done1, a.len);
@@ -996,7 +1011,12 @@ pub struct JitArm32State {
                     a.cmp_r(0, 2);
                     u32 j_loop = a.emit_bcond(A32_LT, 0);
                     if patch_cnt < max_patches {
-                        patches[patch_cnt] = A32JumpPatch(ins_idx = j_loop, target_bc = target_bc, kind = 1, cond = A32_LT as <u8>);
+                        A32JumpPatch patch;
+                        patch.ins_idx = j_loop;
+                        patch.target_bc = target_bc;
+                        patch.kind = 1;
+                        patch.cond = A32_LT as <u8>;
+                        patches[patch_cnt] = patch;
                         patch_cnt += 1;
                     }
                     u32 j_done = a.emit_b(0);
@@ -1573,17 +1593,17 @@ pub struct JitArm32State {
         self.ensure_protos(m->protos_len);
         if proto_idx >= self.protos_len { return -1; }
         JitArm32Proto* jp = &self.protos[proto_idx];
-        if jp->state == 2 { return -1; }
-        if rel_pc == 0 && jp->entry_skip != 0 { return -1; }
+        if jp->state == 2 { return JIT_SKIP_SITE; }
+        if rel_pc == 0 && jp->entry_skip != 0 { return JIT_SKIP_SITE; }
         u32 loop_end = 0;
         u32 loop_iv_reg = 0xFFFFFFFFu;
         if rel_pc > 0 {
-            if self.is_bad_osr(jp, rel_pc) { return -1; }
+            if self.is_bad_osr(jp, rel_pc) { return JIT_SKIP_SITE; }
             const FnProto* fp = &m->protos[proto_idx];
             loop_end = self.find_osr_loop_end(m->code as <const u32*>, fp->code_off, fp->code_len, rel_pc);
             if loop_end == 0 {
                 self.mark_bad_osr(jp, rel_pc);
-                return -1;
+                return JIT_SKIP_SITE;
             }
             u32 end_ins = (m->code as <const u32*>)[fp->code_off + loop_end];
             if ((end_ins & 0xFFu) as <u8>) == OP_FOR_LT_INC {
@@ -1597,12 +1617,12 @@ pub struct JitArm32State {
                 const FnProto* fp = &m->protos[proto_idx];
                 if !self.check_callable(fp, m->code as <const u32*>) {
                     jp->entry_skip = 1;
-                    return -1;
+                    return JIT_SKIP_SITE;
                 }
             }
             if !self.compile_proto(m, proto_idx, ic_base) { return -1; }
         }
-        if rel_pc == 0 && jp->is_callable == 0 { jp->entry_skip = 1; return -1; }
+        if rel_pc == 0 && jp->is_callable == 0 { jp->entry_skip = 1; return JIT_SKIP_SITE; }
         if rel_pc >= jp->code_len { return -1; }
 
         const u32*? cur_uv = null;
@@ -1612,17 +1632,23 @@ pub struct JitArm32State {
                 cur_uv = cl->upval_ptr() as <const u32*>;
             }
         }
-        var env = JitArm32Env(
-            consts = m->consts, objs = objs, typeds = typeds, arrs = arrs,
-            closures = closures, upvals = upvals,
-            fn_entries = self.fn_entries, fn_arities = self.fn_arities
-        );
+        JitArm32Env env;
+        env.consts = m->consts;
+        env.objs = objs;
+        env.typeds = typeds;
+        env.arrs = arrs;
+        env.closures = closures;
+        env.upvals = upvals;
+        env.fn_entries = self.fn_entries;
+        env.fn_arities = self.fn_arities;
         JsVal prev_iv = loop_iv_reg != 0xFFFFFFFFu ? R[loop_iv_reg] : 0;
         JitArm32CodeFn fn_ptr = jp->mem as <JitArm32CodeFn>;
         i32 rc = fn_ptr(R, out_ret, &env, cur_uv, jp->pc_offsets[rel_pc], stack_budget);
         if rc > 0 && rel_pc > 0 {
             u32 bail_pc = (rc - 1) as <u32>;
-            bool made_progress = (bail_pc > loop_end) || (loop_iv_reg != 0xFFFFFFFFu && R[loop_iv_reg] != prev_iv);
+            // Generic for-loops put their step before the body. A later
+            // bailout PC alone does not prove the loop ran an iteration.
+            bool made_progress = loop_iv_reg != 0xFFFFFFFFu && (bail_pc > loop_end || R[loop_iv_reg] != prev_iv);
             if made_progress {
                 jp->bail_streak = 0;
             } else if jp->last_bail_pc == rel_pc {
@@ -1640,6 +1666,7 @@ pub struct JitArm32State {
 }
 
 pub fn jit_arm32_create() -> void*? {
+    if xjs_jit_can_arm32() == 0 { return null; }
     void*? p = malloc(sizeof<JitArm32State>());
     if p == null { return null; }
     JitArm32State* js = p as <JitArm32State*>;
@@ -1661,18 +1688,23 @@ pub fn jit_arm32_dispatch(
     u32 proto_idx,
     u32 rel_pc,
     JsVal* R,
+    const JsVal* regs,
     JsObject*? objs,
-    IcEntry*? ic_base,
+    IcEntry*? ic_all,
     JsArray*? arrs,
     JsTypedArray*? typeds,
     JsClosure*? closures,
     JsUpval*? upvals,
     u32 cur_closure_id,
+    const JsVal*? globals,
+    u32 globals_len,
+    JsVal cur_this,
     JsVal* out_ret,
     u32 stack_budget
 ) -> i32 {
     if let p = ctx {
         JitArm32State* js = p as <JitArm32State*>;
+        IcEntry*? ic_base = ic_all != null ? &ic_all[m->protos[proto_idx].ic_base] : null;
         return js->try_exec(m, proto_idx, rel_pc, R, objs, ic_base, arrs, typeds, closures, upvals, cur_closure_id, out_ret, stack_budget);
     }
     return -1;

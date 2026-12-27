@@ -2,7 +2,7 @@
  * Pure C11 Host Embedding Acceptance Test for XJS (Aster Integration Contract)
  * projects/xjs/tests/c_host_test.c
  *
- * Verifies 5 critical Aster requirements with ZERO CX dependencies:
+ * Verifies the Aster embedding contract using the C API and standard library.
  *   1. Custom host allocator accounting: live_bytes == 0 && live_blocks == 0 after destroy
  *   2. Tight memory budget (256 KiB) OOM containment without crash or memory leak
  *   3. Cross-boundary DOM Wrapper + self-capturing JS listener cycle GC reclamation & finalizer
@@ -11,6 +11,7 @@
  */
 
 #include "xjs.h"
+#include "xjs_stdlib.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,8 +169,10 @@ static void test_dom_cycle_gc_and_callbacks(void) {
 
     /* JS installs a self-capturing closure: DomNode (C) -> closure (JS) -> btn (JS) -> DomNode (C)! */
     const char *s1 =
-        "let target = btn;"
+        /* A top-level binding would keep the node rooted across evaluations. */
+        "(function(target) {"
         "target.onClick(delta => { target.clicks += delta; return target.clicks; });"
+        "})(btn);"
         "btn.dispatchClick(5) + btn.dispatchClick(7);";
     XjsVal r1 = xjs_undefined();
     assert(xjs_eval(vm, s1, strlen(s1), &r1) == XJS_OK);
@@ -206,6 +209,7 @@ static void test_zero_copy_typed_array_and_exceptions(void) {
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm != NULL);
+    xjs_install_stdlib(vm);
 
     assert(xjs_set_global(vm, "sumBytes", xjs_new_native_function(vm, host_sum_bytes, NULL)));
 
@@ -248,6 +252,7 @@ static void test_tight_budget_oom_containment(void) {
     XjsConfig cfg = make_cfg(&ta, 256 * 1024); /* Strict 256 KiB cap */
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm != NULL);
+    xjs_install_stdlib(vm);
 
     /* Deliberately retain arrays so GC cannot free them -> must hit XJS_ERR_OOM cleanly! */
     const char *oom_script =
@@ -305,6 +310,7 @@ static void test_host_async_event_loop(void) {
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm != NULL);
+    xjs_install_stdlib(vm);
 
     FetchQueue fq = {0};
     uint16_t fq_cls = xjs_register_host_class(vm, NULL, fetch_queue_trace, NULL);
@@ -374,6 +380,7 @@ static void test_map_set_modern_es_gc_zero_leak(void) {
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm != NULL);
+    xjs_install_stdlib(vm);
 
     const char *src =
         "const m = new Map([['a', { v: 10 }], ['b', { v: 20 }]]);"
@@ -397,12 +404,56 @@ static void test_map_set_modern_es_gc_zero_leak(void) {
     printf("  -> Map/Set + templates/spread/for-of verified result=45188 (live_bytes=0, live_blocks=0!)\n");
 }
 
+static int stop_loop(void *opaque) {
+    ++*(int *)opaque;
+    return 1;
+}
+
+static void test_hot_reentry(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm != NULL);
+    const char *src =
+        "(function() {"
+        "  const left = {x: 2, y: 0}, right = {y: 0, x: 3};"
+        "  return function sum(n) {"
+        "    let s = 0;"
+        "    for (let i = 0; i < n; i++) s += (i & 1 ? left : right).x;"
+        "    return s;"
+        "  };"
+        "})();";
+    XjsVal fn, result, n = xjs_i32(10000);
+    assert(xjs_eval(vm, src, strlen(src), &fn) == XJS_OK);
+    xjs_pin(vm, fn);
+    for (int i = 0; i < 3; i++) {
+        assert(xjs_call(vm, fn, xjs_undefined(), 1, &n, &result) == XJS_OK);
+        assert(xjs_as_i32(result) == 25000);
+        /* Grow the module and its IC table between native entries. */
+        const char *grow = "(function(){let p={a:1,b:2,c:3};return p.a+p.b+p.c;})();";
+        assert(xjs_eval(vm, grow, strlen(grow), &result) == XJS_OK);
+        assert(xjs_as_i32(result) == 6);
+        xjs_gc_collect(vm);
+    }
+    int interrupted = 0;
+    xjs_set_interrupt_handler(vm, stop_loop, &interrupted);
+    assert(xjs_call(vm, fn, xjs_undefined(), 1, &n, &result) == XJS_ERR_EXCEPTION);
+    assert(interrupted == 1);
+    xjs_clear_exception(vm);
+    xjs_set_interrupt_handler(vm, NULL, NULL);
+    xjs_unpin(vm, fn);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    printf("[c_host_test] Repeated eval, GC and host interruption passed.\n");
+}
+
 int main(void) {
     test_dom_cycle_gc_and_callbacks();
     test_zero_copy_typed_array_and_exceptions();
     test_tight_budget_oom_containment();
     test_host_async_event_loop();
     test_map_set_modern_es_gc_zero_leak();
+    test_hot_reentry();
     printf("[c_host_test] ALL PURE-C11 EMBEDDING TESTS PASSED!\n");
     return 0;
 }

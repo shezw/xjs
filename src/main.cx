@@ -22,8 +22,7 @@ import jit_arm64;
 import worker;
 
 priv fn compile_str(SharedModule* m, str code) -> bool {
-    m->init();
-    var c = Compiler();
+    Compiler c;
     if !c.compile(m, code.ptr as <const u8*>, code.len as <u32>) {
         printf("Compile error: %s\n", &c.err_msg[0]);
         m->destroy();
@@ -33,10 +32,12 @@ priv fn compile_str(SharedModule* m, str code) -> bool {
 }
 
 priv fn eval_to_f64(str code) -> f64 {
-    var m = SharedModule();
+    SharedModule m;
+    m.init();
     assert(compile_str(&m, code), "eval compile failed");
     defer m.destroy();
-    var iso = VmIsolate(&m);
+    VmIsolate iso;
+    iso.init(&m);
     defer iso.destroy();
     iso.quiet_print = true;
     return val_as_f64(iso.run());
@@ -50,9 +51,11 @@ priv fn run_selftest() -> i32 {
 
     printf("[xjs selftest] 2. Objects, Shape transitions & Monomorphic IC...\n");
     str obj_js = "function makePoint(x, y) { return { x: x, y: y, vx: 1, vy: 2 }; } let p = makePoint(10, 20); for (let i = 0; i < 1000; i++) { p.x += p.vx; p.y += p.vy; } p.x + p.y;";
-    var m_obj = SharedModule();
+    SharedModule m_obj;
+    m_obj.init();
     assert(compile_str(&m_obj, obj_js), "compile obj_js");
-    var iso_obj = VmIsolate(&m_obj);
+    VmIsolate iso_obj;
+    iso_obj.init(&m_obj);
     iso_obj.track_ic = true;
     JsVal r_obj = iso_obj.run();
     assert(val_as_f64(r_obj) == 3030.0, "object IC result");
@@ -72,23 +75,27 @@ priv fn run_selftest() -> i32 {
     assert(fabs(sq - 12.5) < 1e-9, "Math.sqrt");
 
     printf("[xjs selftest] 4. AOT `.xjb` bytecode save/load roundtrip...\n");
-    var m_aot = SharedModule();
+    SharedModule m_aot;
+    m_aot.init();
     assert(compile_str(&m_aot, "function sq(x) { return x * x; } let acc = 0; for (let i = 1; i < 11; i++) { acc += sq(i); } acc;"), "compile aot");
     assert(xjb_save(&m_aot, "/tmp/xjs_selftest.xjb"), "save .xjb");
     m_aot.destroy();
 
-    var m_loaded = SharedModule();
+    SharedModule m_loaded;
     assert(xjb_load(&m_loaded, "/tmp/xjs_selftest.xjb"), "load .xjb");
-    var iso_loaded = VmIsolate(&m_loaded);
+    VmIsolate iso_loaded;
+    iso_loaded.init(&m_loaded);
     assert(val_as_f64(iso_loaded.run()) == 385.0, "loaded .xjb execution == 385");
     iso_loaded.destroy();
     m_loaded.destroy();
 
     printf("[xjs selftest] 5. Multi-core SharedModule + Zero-Copy TransferBin handoff...\n");
     str bin_js = "let n = __bin_count(); let acc = 0.0; for (let i = 0; i < n; i++) { acc += (__bin_field(i, 1) + __bin_field(i, 2)) * __bin_field(i, 3); } acc;";
-    var m_bin = SharedModule();
+    SharedModule m_bin;
+    m_bin.init();
     assert(compile_str(&m_bin, bin_js), "compile bin_js");
     let brep = run_bin_zero_copy_handoff(&m_bin, 4, 10000);
+    defer brep.deinit();
     // Verify against exact C calculation
     f64 expected = 0.0;
     for (u32 gid = 0; gid < 40000u; gid++) {
@@ -107,9 +114,11 @@ priv fn run_selftest() -> i32 {
 
     printf("[xjs selftest] 7. Native JSON.stringify / JSON.parse & Mark-Sweep GC Reclamation...\n");
     str json_gc_js = "let acc = 0; for (let k = 0; k < 200; k++) { let arr = []; for (let i = 0; i < 200; i++) { arr.push({ id: i, tag: 't-' + i }); } let s = JSON.stringify({ items: arr }); let p = JSON.parse(s); acc += p.items[199].id; } acc;";
-    var m_gc = SharedModule();
+    SharedModule m_gc;
+    m_gc.init();
     assert(compile_str(&m_gc, json_gc_js), "compile json_gc_js");
-    var iso_gc = VmIsolate(&m_gc);
+    VmIsolate iso_gc;
+    iso_gc.init(&m_gc);
     JsVal r_gc = iso_gc.run();
     assert(val_as_f64(r_gc) == 39800.0, "JSON+GC result == 39800");
     assert(iso_gc.heap.gc_runs > 0, "Mark-Sweep GC actually ran");
@@ -127,11 +136,13 @@ priv fn run_selftest() -> i32 {
 }
 
 priv fn bench_single(str label, str code) {
-    var m = SharedModule();
+    SharedModule m;
+    m.init();
     assert(compile_str(&m, code), "bench compile");
     defer m.destroy();
 
-    var iso = VmIsolate(&m);
+    VmIsolate iso;
+    iso.init(&m);
     defer iso.destroy();
     iso.quiet_print = true;
 
@@ -171,7 +182,8 @@ priv fn run_benchmarks() -> i32 {
     // 2. Multi-Core SharedModule Scaling (1, 2, 4, 8 workers executing 8 total jobs of fib(30))
     printf("\n[2] Multi-Core Scaling (Shared Immutable Module, 0-copy bytecode/atoms, total work = 8 x fib(30)):\n");
     str mc_js = "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(30);";
-    var m_mc = SharedModule();
+    SharedModule m_mc;
+    m_mc.init();
     assert(compile_str(&m_mc, mc_js), "compile mc_js");
     defer m_mc.destroy();
 
@@ -181,6 +193,7 @@ priv fn run_benchmarks() -> i32 {
         i32 nt = thread_counts[k];
         i32 per_t = 8 / nt;
         let rep = run_multicore_module(&m_mc, nt, per_t);
+        defer rep.deinit();
         f64 ms = (rep.wall_ns as <f64>) / 1e6;
         if k == 0 { base_ms = ms; }
         f64 speedup = base_ms / ms;
@@ -194,7 +207,8 @@ priv fn run_benchmarks() -> i32 {
     // 3. Zero-Copy CX `Bin` Cross-Core Ownership Handoff (4 workers x 500K records = 2M records)
     printf("\n[3] Cross-Core Zero-Copy CX `Bin` Ownership Handoff (2,000,000 structured records = 64 MB):\n");
     str bin_js = "let n = __bin_count(); let acc = 0.0; for (let i = 0; i < n; i++) { acc += (__bin_field(i, 1) + __bin_field(i, 2)) * __bin_field(i, 3); } acc;";
-    var m_bin = SharedModule();
+    SharedModule m_bin;
+    m_bin.init();
     assert(compile_str(&m_bin, bin_js), "compile bin_js");
     defer m_bin.destroy();
 
@@ -203,6 +217,7 @@ priv fn run_benchmarks() -> i32 {
         i32 nt = bin_threads[k];
         u32 per_w = 2000000u / (nt as <u32>);
         let brep = run_bin_zero_copy_handoff(&m_bin, nt, per_w);
+        defer brep.deinit();
         f64 exec_ms = (brep.handoff_and_exec_ns as <f64>) / 1e6;
         f64 mrec_s = ((brep.total_records as <f64>) / 1e6) / (exec_ms / 1e3);
         printf("  %d worker(s) (%7u rec) | prep=%6.2f ms | zero-copy+JS=%6.2f ms | %.2f M rec/s | sum=%.1f\n",
@@ -230,8 +245,14 @@ priv fn read_whole_file(const char* path, u32* out_len) -> u8*? {
 }
 
 fn main(i32 argc, char** argv) -> i32 {
+    bool use_jit = true;
+    if argc > 1 && strcmp(argv[1], "--no-jit") == 0 {
+        use_jit = false;
+        argv = &argv[1];
+        argc -= 1;
+    }
     if argc < 2 {
-        printf("Usage: xjs <selftest | bench | run <file.js> | bench-file <file.js> | eval \"<code>\" | compile <in.js> <out.xjb> | run-bc <in.xjb>>\n");
+        printf("Usage: xjs [--no-jit] <selftest | bench | run <file.js> | bench-file <file.js> | eval \"<code>\" | compile <in.js> <out.xjb> | run-bc <in.xjb>>\n");
         return 0;
     }
     const char* cmd = argv[1];
@@ -245,9 +266,9 @@ fn main(i32 argc, char** argv) -> i32 {
         bool show_time = (strcmp(cmd, "bench-file") == 0);
         u32 len = 0;
         if let buf = read_whole_file(argv[2], &len) {
-            var m = SharedModule();
+            SharedModule m;
             m.init();
-            var ml = ModuleLoader();
+            ModuleLoader ml;
             bool ok = false;
             if ml.is_es_module(argv[2], buf, len) {
                 free(buf as <void*>);
@@ -258,7 +279,7 @@ fn main(i32 argc, char** argv) -> i32 {
                     return 1;
                 }
             } else {
-                var c = Compiler();
+                Compiler c;
                 ok = c.compile(&m, buf, len);
                 free(buf as <void*>);
                 if !ok {
@@ -268,9 +289,10 @@ fn main(i32 argc, char** argv) -> i32 {
                 }
             }
             defer m.destroy();
-            var iso = VmIsolate(&m);
+            VmIsolate iso;
+            iso.init(&m);
             defer iso.destroy();
-            iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy);
+            if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
             u64 t0 = now_ns();
             _ = iso.run();
             _ = iso.drain_microtasks();
@@ -285,12 +307,14 @@ fn main(i32 argc, char** argv) -> i32 {
     }
     if strcmp(cmd, "eval") == 0 && argc >= 3 {
         str code = str_from_cstr(argv[2]);
-        var m = SharedModule();
+        SharedModule m;
+        m.init();
         if !compile_str(&m, code) { return 1; }
         defer m.destroy();
-        var iso = VmIsolate(&m);
+        VmIsolate iso;
+        iso.init(&m);
         defer iso.destroy();
-        iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy);
+        if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
         JsVal r = iso.run();
         _ = iso.drain_microtasks();
         if r != JS_UNDEFINED { iso.print_val(r); }
@@ -299,9 +323,9 @@ fn main(i32 argc, char** argv) -> i32 {
     if strcmp(cmd, "compile") == 0 && argc >= 4 {
         u32 len = 0;
         if let buf = read_whole_file(argv[2], &len) {
-            var m = SharedModule();
+            SharedModule m;
             m.init();
-            var ml = ModuleLoader();
+            ModuleLoader ml;
             bool ok = false;
             if ml.is_es_module(argv[2], buf, len) {
                 free(buf as <void*>);
@@ -312,7 +336,7 @@ fn main(i32 argc, char** argv) -> i32 {
                     return 1;
                 }
             } else {
-                var c = Compiler();
+                Compiler c;
                 ok = c.compile(&m, buf, len);
                 free(buf as <void*>);
                 if !ok {
@@ -331,15 +355,16 @@ fn main(i32 argc, char** argv) -> i32 {
         return 1;
     }
     if strcmp(cmd, "run-bc") == 0 && argc >= 3 {
-        var m = SharedModule();
+        SharedModule m;
         if !xjb_load(&m, argv[2]) {
             printf("Cannot load bytecode %s\n", argv[2]);
             return 1;
         }
         defer m.destroy();
-        var iso = VmIsolate(&m);
+        VmIsolate iso;
+        iso.init(&m);
         defer iso.destroy();
-        iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy);
+        if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
         JsVal r = iso.run();
         _ = iso.drain_microtasks();
         if r != JS_UNDEFINED { iso.print_val(r); }

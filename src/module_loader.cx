@@ -652,7 +652,7 @@ pub struct ModuleLoader {
             return false;
         }
 
-        var bundled = StrBuf();
+        StrBuf bundled;
         defer bundled.destroy();
         for (u32 i = 0; i < self.topo_count; i++) {
             self.lower_module(self.topo_order[i], &bundled);
@@ -663,7 +663,7 @@ pub struct ModuleLoader {
         }
         self.destroy();
 
-        var comp = Compiler();
+        Compiler comp;
         bool ok = comp.compile(m, bundled.data as <const u8*>, bundled.len);
         if !ok {
             _ = snprintf(&self.err_msg[0], 256, "%s", &comp.err_msg[0]);

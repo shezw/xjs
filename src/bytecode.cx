@@ -8,6 +8,9 @@ extern "C" include "string.h";
 
 import value;
 
+// Dispatch status distinct from -1 (cold) and positive bailout PCs.
+pub let i32 JIT_SKIP_SITE = -2;
+
 // ─── Opcode Table ─────────────────────────────────────────────────────────────
 pub let u8 OP_NOP           = 0;
 pub let u8 OP_MOV           = 1;   // R[A] = R[B]
@@ -418,7 +421,11 @@ pub struct SharedModule {
             self.atoms_cap = ncap;
         }
         u32 id = self.atoms_len;
-        self.atoms[id] = AtomEntry(off = off, len = len, hash = h);
+        AtomEntry atom;
+        atom.off = off;
+        atom.len = len;
+        atom.hash = h;
+        self.atoms[id] = atom;
         self.atoms_len += 1;
         if (self.atoms_len + 1) * 2 > self.atom_ht_cap {
             u32 ncap = self.atom_ht_cap == 0 ? 128 : self.atom_ht_cap * 2;
@@ -494,12 +501,18 @@ pub struct SharedModule {
             self.upvals_cap = ncap;
         }
         u32 idx = self.upvals_len;
-        self.upvals[idx] = UpvalDesc(is_local = is_local, index = index, pad = 0);
+        UpvalDesc record;
+        record.is_local = is_local;
+        record.index = index;
+        record.pad = 0;
+        self.upvals[idx] = record;
         self.upvals_len += 1;
         return idx;
     }
 
-    fn add_proto(FnProto p) -> u32 {
+    fn add_proto(u32 name_atom, u8 arity, u16 flags) -> u32 {
+        FnProto p;
+        p.name_atom = name_atom; p.arity = arity; p.flags = flags;
         if self.protos_len + 1 > self.protos_cap {
             u32 ncap = self.protos_cap == 0 ? 16 : self.protos_cap * 2;
             self.protos = realloc(self.protos as <void*>, (ncap as <usize>) * sizeof<FnProto>()) as <FnProto*>;
