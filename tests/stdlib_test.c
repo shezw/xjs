@@ -520,6 +520,28 @@ int main(void) {
         "Iterator.from('ab').find(x=>x==='b')].join('|');})()",
         "123,234,345|12,3|true|b");
 
+    run_check(vm, "Frozen disposable stack, move and reentry",
+        "(()=>{const log=[],s=Object.freeze(new DisposableStack());"
+        "s.defer(()=>log.push('end'));"
+        "s.adopt(4,function(v){'use strict';log.push(this===undefined?v:-1);collectNow();});"
+        "s.use({[Symbol.dispose](){log.push(1);collectNow();t.dispose();}});"
+        "const t=s.move();t.dispose();let error;"
+        "try{s.use(null);}catch(e){error=e.name;}"
+        "return [log.join(),s.disposed,t.disposed,error,Reflect.ownKeys(s).length].join('|');})()",
+        "1,4,end|true|true|ReferenceError|0");
+    run_check(vm, "Disposable stack error chain",
+        "(()=>{const s=new DisposableStack();s.defer(()=>{throw 1;});s.defer(()=>{throw 2;});"
+        "s.defer(()=>{throw 3;});try{s.dispose();}catch(e){"
+        "return [e.name,e.error,e.suppressed.error,e.suppressed.suppressed].join('|');}})()",
+        "SuppressedError|1|2|3");
+    run_check(vm, "Async disposal and ignored sync return",
+        "var disposalLog=[];(async()=>{await using s=new AsyncDisposableStack();"
+        "s.defer(async()=>{disposalLog.push('a');collectNow();await 0;disposalLog.push('b');});"
+        "s.use({[Symbol.dispose](){disposalLog.push('s');return {then(){throw 7;}};}});"
+        "s.adopt(4,async x=>{disposalLog.push(x);collectNow();await 0;disposalLog.push(5);});"
+        "})().then(()=>disposalLog.push('done'),e=>disposalLog.push(e));disposalLog.join();", "4");
+    run_check(vm, "Async disposal after drain", "disposalLog.join()", "4,5,s,a,b,done");
+
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"
         "var st = new Set([1, 2, 2, 3]);"

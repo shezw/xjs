@@ -2097,6 +2097,139 @@ static XjsVal fn_decodeURI_impl(XjsVm *vm, void *ud, XjsVal this_v, int argc, co
 
 /* ─── WeakMap, WeakSet, WeakRef, FinalizationRegistry, Map, Set ─────────── */
 
+/* The list is private to the stack, even when the public object is frozen.
+   The factory captures intrinsics once and uses the VM's await machinery. */
+enum { STACK_SYNC = 22, STACK_ASYNC = 23 };
+
+static XjsVal fn_stack_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)self; (void)argc; (void)argv;
+    XjsVal target = xjs_get_new_target(vm);
+    if (xjs_is_undefined(target)) return throw_te(vm, "Disposable stack requires new");
+    const char *name = ud ? "AsyncDisposableStack" : "DisposableStack";
+    XjsVal fallback = xjs_class_get_proto(vm, xjs_get_global(vm, name));
+    XjsVal proto = constructor_prototype(vm, target, fallback);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    XjsVal obj = xjs_new_object_proto(vm, proto);
+    XjsVal state = xjs_new_object_proto(vm, xjs_null());
+    xjs_obj_set(vm, state, "head", xjs_null());
+    xjs_obj_set(vm, state, "disposed", xjs_bool(false));
+    xjs_obj_set_special(vm, obj, ud ? STACK_ASYNC : STACK_SYNC, state, xjs_undefined(), xjs_undefined(), 0);
+    return obj;
+}
+
+static XjsVal fn_stack_slots(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)self;
+    XjsVal state;
+    uint8_t kind;
+    if (!argc || !xjs_obj_get_special(vm, argv[0], &kind, &state, NULL, NULL, NULL) ||
+        kind != (ud ? STACK_ASYNC : STACK_SYNC)) return throw_te(vm, "Invalid disposable stack receiver");
+    return state;
+}
+
+static void install_stacks(XjsVm *vm, XjsVal parent) {
+    /* Record kinds distinguish use, adopt, defer, synchronous fallback and
+       empty asynchronous resources. Remove the list before invoking user code. */
+    static const char factory_src[] =
+        "(function(C,slots,isAsync){\n"
+        "'use strict';\n"
+        "const def=Object.defineProperty, desc=Object.getOwnPropertyDescriptor, apply=Reflect.apply;\n"
+        "const Type=TypeError, Ref=ReferenceError, Suppressed=SuppressedError;\n"
+        "const dispose=Symbol.dispose, asyncDispose=Symbol.asyncDispose;\n"
+        "const USE=0, ADOPT=1, DEFER=2, SYNC_FALLBACK=3, EMPTY=4;\n"
+        "function pending(obj){\n"
+            "const s=slots(obj);\n"
+            "if(s.disposed)throw new Ref('Stack is disposed');\n"
+            "return s;\n"
+        "}\n"
+        "function push(s,value,fn,kind){\n"
+            "if(typeof fn!=='function')throw new Type('Expected a disposer');\n"
+            "s.head={value,fn,kind,next:s.head};\n"
+        "}\n"
+        "function begin(obj){\n"
+            "const s=slots(obj);\n"
+            "if(s.disposed)return null;\n"
+            "s.disposed=true;\n"
+            "const head=s.head;\n"
+            "s.head=null;\n"
+            "return head;\n"
+        "}\n"
+        "function invoke(r){\n"
+            "const f=r.fn;\n"
+            "if(r.kind===ADOPT)return f(r.value);\n"
+            "if(r.kind===DEFER)return f();\n"
+            "return apply(f,r.value,[]);\n"
+        "}\n"
+        "async function cleanup(obj){\n"
+            "let failed=false, error, needsAwait=false, awaited=false;\n"
+            "for(let r=begin(obj);r!==null;r=r.next){\n"
+                "if(r.kind===EMPTY){needsAwait=true;continue;}\n"
+                "try{\n"
+                    "if(r.kind===SYNC_FALLBACK){\n"
+                        "awaited=true;\n"
+                        "try{invoke(r);}catch(e){await undefined;throw e;}\n"
+                        "await undefined;\n"
+                    "}else{\n"
+                        "const out=invoke(r);\n"
+                        "awaited=true;await out;\n"
+                    "}\n"
+                "}catch(e){error=failed?new Suppressed(e,error):e;failed=true;}\n"
+            "}\n"
+            "if(needsAwait&&!awaited)await undefined;\n"
+            "if(failed)throw error;\n"
+        "}\n"
+        "const methods={\n"
+            "get disposed(){return slots(this).disposed;},\n"
+            "use(value){\n"
+                "const s=pending(this);\n"
+                "if(value===null||value===undefined){\n"
+                    "if(isAsync)s.head={kind:EMPTY,next:s.head};\n"
+                    "return value;\n"
+                "}\n"
+                "if(typeof value!=='object'&&typeof value!=='function')throw new Type('Expected a resource');\n"
+                "let fn=isAsync?value[asyncDispose]:undefined;\n"
+                "if(fn===null||fn===undefined)push(s,value,value[dispose],isAsync?SYNC_FALLBACK:USE);\n"
+                "else push(s,value,fn,USE);\n"
+                "return value;\n"
+            "},\n"
+            "adopt(value,fn){push(pending(this),value,fn,ADOPT);return value;},\n"
+            "defer(fn){push(pending(this),undefined,fn,DEFER);},\n"
+            "move(){\n"
+                "const s=pending(this), out=new C();\n"
+                "slots(out).head=s.head;\n"
+                "s.disposed=true;s.head=null;\n"
+                "return out;\n"
+            "},\n"
+            "dispose(){\n"
+                "let failed=false,error;\n"
+                "for(let r=begin(this);r!==null;r=r.next){\n"
+                    "try{invoke(r);}catch(e){error=failed?new Suppressed(e,error):e;failed=true;}\n"
+                "}\n"
+                "if(failed)throw error;\n"
+            "},\n"
+            "disposeAsync(){return cleanup(this);}\n"
+        "};\n"
+        "const key=isAsync?'disposeAsync':'dispose';\n"
+        "const p=C.prototype;\n"
+        "for(const k of ['disposed','use','adopt','defer','move',key]){\n"
+            "const d=desc(methods,k);d.enumerable=false;def(p,k,d);\n"
+        "}\n"
+        "def(p,isAsync?asyncDispose:dispose,desc(p,key));\n"
+        "def(p,Symbol.toStringTag,{value:isAsync?'AsyncDisposableStack':'DisposableStack',configurable:true});\n"
+        "})\n";
+    XjsVal factory;
+    if (xjs_eval(vm, factory_src, sizeof factory_src - 1, &factory) != XJS_OK) return;
+    xjs_pin(vm, factory);
+    for (uintptr_t i = 0; i < 2; i++) {
+        const char *name = i ? "AsyncDisposableStack" : "DisposableStack";
+        XjsVal ctor = xjs_stdlib_ctor(vm, name, 0, fn_stack_ctor, (void *)i);
+        xjs_set_proto(vm, xjs_class_get_proto(vm, ctor), parent);
+        XjsVal args[] = {ctor, xjs_new_native_function(vm, fn_stack_slots, (void *)i), xjs_bool(i != 0)};
+        if (xjs_call(vm, factory, xjs_undefined(), 3, args, NULL) != XJS_OK) break;
+        xjs_set_builtin_global(vm, name, ctor);
+    }
+    xjs_unpin(vm, factory);
+}
+
 #include "xjs_iterator.inc"
 
 static XjsVal fn_collection_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
@@ -2769,6 +2902,8 @@ void xjs_install_stdlib(XjsVm *vm) {
             def_val(vm, arr_ctor, "fromAsync", fn, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
         }
     }
+
+    install_stacks(vm, obj_proto);
 
     /* console */
     XjsVal con = xjs_new_object_proto(vm, obj_proto);
