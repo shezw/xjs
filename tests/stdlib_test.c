@@ -24,13 +24,19 @@ static void run_check(XjsVm *vm, const char *name, const char *code, const char 
         xjs_clear_exception(vm);
         exit(1);
     }
-    xjs_drain_microtasks(vm);
+    /* Draining jobs may collect and reuse an unrooted result slot. */
+    xjs_pin(vm, out);
+    if (xjs_drain_microtasks(vm) != XJS_OK) {
+        fprintf(stderr, "[FAIL] %s during microtask drain\n", name);
+        exit(1);
+    }
     XjsVal s = xjs_to_string(vm, out);
     size_t l = 0; const char *got = xjs_as_cstr(vm, s, &l);
     if (!got || strcmp(got, expected) != 0) {
         fprintf(stderr, "[FAIL] %s: expected '%s', got '%.*s'\n", name, expected, (int)l, got ? got : "<null>");
         exit(1);
     }
+    xjs_unpin(vm, out);
     printf("[PASS] %s => %s\n", name, expected);
 }
 
@@ -446,6 +452,44 @@ int main(void) {
         "Array.fromAsync({0:Promise.resolve(7),1:4,length:2},async(v,i)=>v+i)"
         ".then(a=>{fromValues=a.join();});fromLog;", "");
     run_check(vm, "Array.fromAsync after drain", "[fromLog,fromValues].join('|');", "c31|7,5");
+
+    run_check(vm, "Weak references kept through jobs",
+        "var weakRefs, weakSeen='';"
+        "(()=>{let m=new WeakMap(),a={},s=Symbol('k'),t=new Uint8Array(1);"
+        "m.set(a,s);m.set(s,t);m.set(t,a);"
+        "weakRefs=[a,s,t].map(v=>new WeakRef(v));})();"
+        "queueMicrotask(()=>{collectNow();weakSeen=weakRefs.map(r=>typeof r.deref()).join();});"
+        "weakRefs.length;", "3");
+    xjs_gc_collect(vm);
+    run_check(vm, "Weak references after host GC",
+        "[weakSeen,weakRefs.every(r=>r.deref()===undefined)].join('|');", "object,symbol,object|true");
+
+    run_check(vm, "Branded collection methods and weak keys",
+        "(function(){let n=0;const wm=new WeakMap(),k=Symbol(),m=new Map();"
+        "for(const f of [()=>wm.set(Symbol.for('x'),1),()=>new WeakRef(Symbol.for('x')),"
+        "()=>Map.prototype.has.call(wm,k),()=>Set.prototype.add.call(m,2),"
+        "()=>m.keys().next.call(new Set().keys())]){"
+        "try{f();}catch(e){if(e instanceof TypeError)n++;}"
+        "}"
+        "wm.getOrInsertComputed(k,x=>{collectNow();return x===k?3:0;});"
+        "return [n,wm.get(k),wm.has(0),wm.delete(0)].join('|');})()",
+        "5|3|false|false");
+
+    run_check(vm, "Set snapshots, live traversal and iterator closing",
+        "(function(){const a=new Set([1,2]),b={size:2,has(v){collectNow();a.delete(2);return v===1;},"
+        "*keys(){a.add(3);yield 4;yield 4;yield 1;}};"
+        "const diff=a.difference(b),sym=a.symmetricDifference(b);"
+        "return [[...diff],[...sym],[...a]].join('|');})()",
+        "2|4|1,3");
+
+    run_check(vm, "Collection adder overrides and iterator errors",
+        "(function(){let closed=false,calls=0;class Custom extends Map{set(k,v){calls++;return super.set(k,v);}}"
+        "const m=new Custom([{0:3,1:7}]);let err;"
+        "function* pairs(){try{yield {get 0(){throw 4;}};}finally{closed=true;throw 5;}}"
+        "try{new Map(pairs());}catch(e){err=e;}"
+        "Object.defineProperty(m,'size',{value:17});"
+        "return [closed,err,calls,m.size,m.get(3)].join('|');})()",
+        "true|4|1|17|7");
 
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"

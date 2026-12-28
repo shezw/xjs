@@ -173,6 +173,38 @@ CASES = {
         console.log(out.y);
     """, "x 1.000\ny undefined\n0 1234567890123456789\n1 -0\n2 null\nz undefined\nroot undefined\n2"),
     "object-duplicate-proto": ("({__proto__:0, '__proto__':null});", None),
+    "collection-init": ("""
+        function* pairs(){yield {0:'k',1:8};yield ['b',4];}
+        const m=new Map(pairs()), s=new Set(m.keys());m.extra=5;s.extra=6;
+        console.log(m.size,s.size,m.get('k'),s.has('b'),s['size']);
+        let closed=0;function* bad(){try{yield 4;}finally{closed++;}}
+        try{new Map(bad());}catch(e){console.log(e.name,closed);}
+    """, "2 2 8 true 2\nTypeError 1"),
+    "collection-update": ("""
+        const m=new Map([[1,2],[2,3]]),seen=[];
+        m.forEach((v,k)=>{seen.push(v);if(k===1){m.clear();m.set(4,5);}});
+        console.log(seen.join(),m.size);
+        m.forEach=function(){return 18;};console.log(m.forEach());
+        console.log(1/[...new Set([-0])][0]);
+    """, "2,5 1\n18\nInfinity"),
+    "collection-operations": ("""
+        const a=new Set([1,2,3]),b=new Set([4,2]);
+        console.log([...a.union(b)].join(),[...a.intersection(b)].join(),[...a.difference(b)].join());
+        console.log([...a.symmetricDifference(b)].join(),a.isSubsetOf(b),a.isSupersetOf(b),a.isDisjointFrom(b));
+        const m=new Map();m.set('a',undefined);
+        console.log(m.getOrInsert('a',1),m.getOrInsertComputed('b',k=>{m.set(k,5);return 6;}),m.get('b'));
+    """, "1,2,3,4 2 1,3\n1,3,4 false false false\nundefined 6 6"),
+    "collection-close": ("""
+        const s=new Set([1,2,3]);let closed=0;
+        const o={size:2,has(){return false;},*keys(){try{yield 1;yield 4;}finally{closed++;}}};
+        console.log(s.isDisjointFrom(o),s.isSupersetOf(o),closed);
+    """, "false false 2"),
+    "collection-gc": ("""
+        let s=new Set([1,2,3]),a=[];
+        const t={size:4,keys(){},has(i){if(i===1){s.delete(2);s.add(4);}
+        for(let j=0;j<64;j++){let m=new Map([[j,1]]);}a.push(i);return i!==3;}};
+        console.log([...s.intersection(t)].join(),a.join());
+    """, "1,4 1,3,4"),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));

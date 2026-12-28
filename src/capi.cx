@@ -157,6 +157,7 @@ priv fn capi_invoke(XjsVm*? vm_opt, XjsVal fn_val, XjsVal this_val, i32 argc, co
     JsVal res = construct ? vm->iso.construct_value_at(fn_val, &regs[first], argc as <u8>, call_base)
                           : vm->iso.call_value_at(fn_val, this_val, &regs[first], argc as <u8>, call_base);
     vm->iso.reg_sp = root;
+    vm->iso.finish_job();
     if let out = out_opt { *out = res; }
     if vm->iso.heap.mem.oom { return XJS_ERR_OOM; }
     if vm->iso.has_exception { return XJS_ERR_EXCEPTION; }
@@ -1120,6 +1121,8 @@ pub fn xjs_set_builtin_proto(XjsVm*? vm_opt, i32 which, XjsVal proto_obj) {
         case 9:  vm->iso.map_proto_obj = oid;
         case 10: vm->iso.set_proto_obj = oid;
         case 27: vm->iso.boolean_proto_obj = oid;
+        case 28: vm->iso.weakmap_proto_obj = oid;
+        case 29: vm->iso.weakset_proto_obj = oid;
         default: {
             if which >= 11 && which < 24 { vm->iso.typed_kind_protos[which - 11] = oid; }
             else if which >= 24 && which <= 26 {
@@ -1338,148 +1341,113 @@ pub fn xjs_typed_info(XjsVm*? vm_opt, XjsVal v, u8*? out_kind, u32*? out_len, u3
 pub fn xjs_collect_items(XjsVm*? vm_opt, XjsVal target, XjsVal src, XjsVal callback, bool pairs, bool group) -> XjsVal {
     if vm_opt == null { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.collect_items(target, src, callback, pairs, group);
+}
+
+pub fn xjs_install_collection_proto(XjsVm*? vm_opt, XjsVal proto, u8 kind) {
+    if vm_opt == null || !val_is_obj(proto) || !capi_map_kind(kind) { return; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    vm->iso.install_collection_proto(val_as_u32(proto), kind);
+}
+
+pub fn xjs_keep_during_job(XjsVm*? vm_opt, XjsVal target) {
+    if vm_opt == null || target == JS_UNDEFINED { return; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     VmIsolate* iso = &vm->iso;
-    if !val_is_obj(target) || (group && !iso->callable(callback)) {
-        iso->throw_type_error("Invalid collection or callback"); return JS_UNDEFINED;
+    if iso->kept_objects == NO_PROTO {
+        u32 id = iso->heap.new_map_obj(true);
+        if iso->heap.mem.oom { return; }
+        iso->kept_objects = id;
     }
-    u32 oid = val_as_u32(target);
-    bool map = iso->heap.objs[oid].special_kind == OBJ_KIND_MAP;
-    u32 root = iso->reg_sp;
-    if root + 32 >= VM_REG_STACK_SIZE { iso->has_error = true; return JS_UNDEFINED; }
-    defer iso->restore_reg_sp(root);
-    JsVal* it = &iso->regs[root];
-    for (u32 i = 0; i < 12; i++) { it[i] = JS_UNDEFINED; }
-    it[5] = target; it[6] = src; it[7] = callback;
-    iso->reg_sp = root + 12;
-    iso->open_iterator(it, src, false);
-    f64 index = 0.0;
-    while !iso->has_exception && !iso->has_error && !iso->heap.mem.oom {
-        iso->iterator_step(it, &it[3], false);
-        if iso->has_exception || iso->heap.mem.oom { break; }
-        iso->iterator_read(it, &it[3], false);
-        if iso->has_exception || iso->heap.mem.oom || it[4] == JS_TRUE { break; }
-        if group {
-            it[8] = it[3]; it[9] = val_num(index);
-            it[10] = iso->call_value_at(callback, JS_UNDEFINED, &it[8], 2, iso->reg_sp + 8);
-            index += 1.0;
-            if !iso->has_exception && !iso->heap.mem.oom {
-                if map {
-                    JsVal key = it[10];
-                    if val_is_num(key) && val_as_f64(key) == 0.0 { key = val_i32(0); }
-                    it[11] = xjs_map_get(vm_opt, target, key);
-                    if it[11] == JS_UNDEFINED {
-                        it[11] = xjs_new_array(vm_opt);
-                        xjs_map_set(vm_opt, target, key, it[11]);
-                    }
-                } else {
-                    u32 atom = iso->property_key(it[10]);
-                    if !iso->has_exception && !iso->heap.mem.oom {
-                        if iso->heap.obj_has_own_prop(oid, atom) {
-                            it[11] = iso->get_prop_full(target, atom, iso->reg_sp + 8);
-                        } else {
-                            it[11] = xjs_new_array(vm_opt);
-                            iso->heap.obj_set_prop_direct(oid, atom, it[11]);
-                        }
-                    }
-                }
-                if !iso->has_exception && !iso->heap.mem.oom && val_is_arr(it[11]) {
-                    iso->heap.arr_push(val_as_u32(it[11]), it[3]);
-                }
-            }
-        } else {
-            if pairs {
-                if !iso->object_like(it[3]) { iso->throw_type_error("Iterator entry is not an object"); }
-                else {
-                    it[8] = xjs_obj_get_val(vm_opt, it[3], val_i32(0));
-                    if !iso->has_exception { it[9] = xjs_obj_get_val(vm_opt, it[3], val_i32(1)); }
-                }
-            } else { it[8] = it[3]; }
-            if !iso->has_exception && !iso->heap.mem.oom {
-                if callback == JS_UNDEFINED {
-                    _ = xjs_create_data(vm_opt, target, it[8], it[9]);
-                } else {
-                    _ = iso->call_value_at(callback, target, &it[8], pairs ? 2 : 1, iso->reg_sp + 8);
-                }
-            }
-        }
-        if iso->has_exception {
-            it[11] = iso->exception_val;
-            iso->has_exception = false; iso->exception_val = JS_UNDEFINED;
-            iso->iterator_close(it, true, false);
-            iso->has_exception = true; iso->exception_val = it[11];
-            break;
-        }
-        if iso->heap.alloc_since_gc >= iso->heap.gc_threshold && !iso->heap.mem.oom {
-            iso->run_gc(iso->reg_sp, NO_CLOSURE, JS_UNDEFINED);
-        }
-    }
-    return target;
+    u32 mid = (iso->heap.objs[iso->kept_objects].native_ptr as <usize>) as <u32>;
+    iso->heap.map_set(&vm->mod, mid, target, JS_TRUE);
+}
+
+pub fn xjs_can_hold_weakly(XjsVm*? vm_opt, XjsVal key) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.heap.can_hold_weakly(key);
+}
+
+priv fn capi_map_kind(u8 kind) -> bool {
+    return kind == OBJ_KIND_MAP || kind == OBJ_KIND_SET || kind == OBJ_KIND_WEAKMAP || kind == OBJ_KIND_WEAKSET;
+}
+
+priv fn capi_map_id(XjsVmImpl* vm, XjsVal obj) -> u32 {
+    u32 oid = val_as_u32(obj);
+    if oid >= vm->iso.heap.objs_len || !capi_map_kind(vm->iso.heap.objs[oid].special_kind) { return FREE_NONE; }
+    return (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
 }
 
 pub fn xjs_new_map_obj(XjsVm*? vm_opt, u8 special_kind, XjsVal proto_obj) -> XjsVal {
     if vm_opt == null { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if !capi_map_kind(special_kind) { return JS_UNDEFINED; }
     bool is_set = (special_kind == OBJ_KIND_SET || special_kind == OBJ_KIND_WEAKSET);
     u32 oid = vm->iso.heap.new_map_obj(is_set);
     if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
     vm->iso.heap.objs[oid].special_kind = special_kind;
-    if val_is_obj(proto_obj) { vm->iso.heap.objs[oid].proto_obj = val_as_u32(proto_obj); }
+    if val_is_obj(proto_obj) { vm->iso.heap.objs[oid].proto_obj = val_as_u32(proto_obj); } else if proto_obj == JS_UNDEFINED {
+        u32 proto = special_kind == OBJ_KIND_MAP ? vm->iso.map_proto_obj : vm->iso.set_proto_obj;
+        if special_kind == OBJ_KIND_WEAKMAP { proto = vm->iso.weakmap_proto_obj; }
+        if special_kind == OBJ_KIND_WEAKSET { proto = vm->iso.weakset_proto_obj; }
+        vm->iso.heap.objs[oid].proto_obj = proto;
+    }
     return val_obj(oid);
 }
 
 pub fn xjs_map_get(XjsVm*? vm_opt, XjsVal map_obj, XjsVal key) -> XjsVal {
     if vm_opt == null || !val_is_obj(map_obj) { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
     return vm->iso.heap.map_get(&vm->mod, mid, key);
 }
 
 pub fn xjs_map_set(XjsVm*? vm_opt, XjsVal map_obj, XjsVal key, XjsVal val) {
     if vm_opt == null || !val_is_obj(map_obj) { return; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
+    if mid == FREE_NONE { return; }
+    u8 kind = vm->iso.heap.objs[val_as_u32(map_obj)].special_kind;
+    if (kind == OBJ_KIND_WEAKMAP || kind == OBJ_KIND_WEAKSET) && !vm->iso.heap.can_hold_weakly(key) {
+        vm->iso.throw_type_error("Invalid weak key"); return;
+    }
     vm->iso.heap.map_set(&vm->mod, mid, key, val);
 }
 
 pub fn xjs_map_has(XjsVm*? vm_opt, XjsVal map_obj, XjsVal key) -> bool {
     if vm_opt == null || !val_is_obj(map_obj) { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
     return vm->iso.heap.map_has(&vm->mod, mid, key);
 }
 
 pub fn xjs_map_delete(XjsVm*? vm_opt, XjsVal map_obj, XjsVal key) -> bool {
     if vm_opt == null || !val_is_obj(map_obj) { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
     return vm->iso.heap.map_delete(&vm->mod, mid, key);
 }
 
 pub fn xjs_map_clear(XjsVm*? vm_opt, XjsVal map_obj) {
     if vm_opt == null || !val_is_obj(map_obj) { return; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
     vm->iso.heap.map_clear(mid);
 }
 
 pub fn xjs_map_size(XjsVm*? vm_opt, XjsVal map_obj) -> u32 {
     if vm_opt == null || !val_is_obj(map_obj) { return 0; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
     return mid < vm->iso.heap.maps_len ? vm->iso.heap.maps[mid].size : 0;
 }
 
 pub fn xjs_map_entries_arr(XjsVm*? vm_opt, XjsVal map_obj) -> XjsVal {
     if vm_opt == null || !val_is_obj(map_obj) { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    u32 oid = val_as_u32(map_obj);
-    u32 mid = (vm->iso.heap.objs[oid].native_ptr as <usize>) as <u32>;
+    u32 mid = capi_map_id(vm, map_obj);
+    if mid == FREE_NONE { return JS_UNDEFINED; }
     u32 out = vm->iso.heap.new_array(8);
     if mid < vm->iso.heap.maps_len {
         JsMap* mp = &vm->iso.heap.maps[mid];

@@ -214,6 +214,8 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_PROTO_GENERATOR_FUNCTION 25
 #define XJS_PROTO_ASYNC_GENERATOR_FUNCTION 26
 #define XJS_PROTO_BOOLEAN 27
+#define XJS_PROTO_WEAKMAP 28
+#define XJS_PROTO_WEAKSET 29
 
 /* External GC root pinning (for C ref-counted handles such as QuickJS JS_DupValue/JS_FreeValue) */
 void      xjs_pin(XjsVm *vm, XjsVal val);

@@ -3941,7 +3941,7 @@ pub struct Compiler {
                         self.compile_postfix_tail(dst);
                         return;
                     }
-                    if atom == self.atom_Map || atom == self.atom_Set {
+                    if (atom == self.atom_Map || atom == self.atom_Set) && !self.inherited_object_properties {
                         u8 mop = atom == self.atom_Map ? OP_NEW_MAP : OP_NEW_SET;
                         self.next_token();
                         self.expect(TK_LPAREN, "expected '(' after new Map/Set");

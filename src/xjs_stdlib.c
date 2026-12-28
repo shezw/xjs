@@ -25,14 +25,6 @@ static void def_val(XjsVm *vm, XjsVal obj, const char *name, XjsVal v, uint8_t f
     xjs_obj_define_prop(vm, obj, k, flags, v, xjs_undefined(), xjs_undefined());
 }
 
-static void def_get(XjsVm *vm, XjsVal obj, const char *name, XjsNativeFn getter, void *ud) {
-    char label[64];
-    snprintf(label, sizeof(label), "get %s", name);
-    XjsVal gv = xjs_native_info(vm, xjs_new_native_function(vm, getter, ud), label, 0);
-    XjsVal k = xjs_string(vm, name, strlen(name));
-    xjs_obj_define_prop(vm, obj, k, XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE, xjs_undefined(), gv, xjs_undefined());
-}
-
 static XjsVal mk_str(XjsVm *vm, const char *s) {
     return xjs_string(vm, s, strlen(s));
 }
@@ -221,7 +213,7 @@ static XjsVal fn_groupBy(XjsVm *vm, void *ud, XjsVal this_v, int argc, const Xjs
     (void)this_v;
     if (argc < 2 || missing_object(argc, argv) || !is_callable(vm, argv[1]))
         return throw_te(vm, "Expected iterable and grouping callback");
-    XjsVal result = ud ? xjs_new_map_obj(vm, XJS_OBJ_MAP, xjs_class_get_proto(vm, xjs_get_global(vm, "Map")))
+    XjsVal result = ud ? xjs_new_map_obj(vm, XJS_OBJ_MAP, xjs_undefined())
                        : xjs_new_object_proto(vm, xjs_null());
     return xjs_collect_items(vm, result, argv[0], argv[1], false, true);
 }
@@ -2105,109 +2097,59 @@ static XjsVal fn_decodeURI_impl(XjsVm *vm, void *ud, XjsVal this_v, int argc, co
 
 /* ─── WeakMap, WeakSet, WeakRef, FinalizationRegistry, Map, Set ─────────── */
 
-static XjsVal fn_MapProto_get(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; return argc > 0 ? xjs_map_get(vm, this_v, argv[0]) : xjs_undefined();
-}
-static XjsVal fn_MapProto_set(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (argc >= 1) xjs_map_set(vm, this_v, argv[0], argc >= 2 ? argv[1] : xjs_undefined());
-    return this_v;
-}
-static XjsVal fn_MapProto_has(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; return xjs_bool(argc > 0 && xjs_map_has(vm, this_v, argv[0]));
-}
-static XjsVal fn_MapProto_delete(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; return xjs_bool(argc > 0 && xjs_map_delete(vm, this_v, argv[0]));
-}
-static XjsVal fn_MapProto_clear(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)argc; (void)argv; xjs_map_clear(vm, this_v); return xjs_undefined();
-}
-static XjsVal fn_MapProto_size(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)argc; (void)argv; return xjs_i32((int32_t)xjs_map_size(vm, this_v));
-}
-static XjsVal fn_SetProto_add(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (argc >= 1) xjs_map_set(vm, this_v, argv[0], xjs_bool(true));
-    return this_v;
-}
-static XjsVal fn_MapProto_forEach(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (argc < 1) return xjs_undefined();
-    XjsVal fn = argv[0], this_arg = argc > 1 ? argv[1] : xjs_undefined();
-    XjsVal arr = xjs_map_entries_arr(vm, this_v);
-    uint32_t n = xjs_arr_len(vm, arr);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal item = xjs_arr_get(vm, arr, i);
-        XjsVal a[3], dummy;
-        if (xjs_is_array(item)) { a[0] = xjs_arr_get(vm, item, 1); a[1] = xjs_arr_get(vm, item, 0); }
-        else { a[0] = item; a[1] = item; }
-        a[2] = this_v;
-        xjs_call(vm, fn, this_arg, 3, a, &dummy);
+static XjsVal fn_collection_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)self;
+    uint8_t kind = (uint8_t)(uintptr_t)ud;
+    XjsVal target = xjs_get_new_target(vm);
+    if (xjs_is_undefined(target)) return throw_te(vm, "Collection requires new");
+    XjsVal proto = constructor_prototype(vm, target, xjs_undefined());
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    XjsVal obj = xjs_new_map_obj(vm, kind, proto);
+    if (!xjs_is_object(obj) || missing_object(argc, argv)) return obj;
+    bool pairs = kind == XJS_OBJ_MAP || kind == XJS_OBJ_WEAKMAP;
+    xjs_pin(vm, obj);
+    XjsVal adder = xjs_obj_get(vm, obj, pairs ? "set" : "add");
+    if (!xjs_has_exception(vm)) {
+        if (!is_callable(vm, adder)) throw_te(vm, "Invalid collection adder");
+        else xjs_collect_items(vm, obj, argv[0], adder, pairs, false);
     }
-    return xjs_undefined();
+    xjs_unpin(vm, obj);
+    return obj;
 }
 
-static XjsVal fn_Map_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal proto = xjs_class_get_proto(vm, xjs_get_global(vm, "Map"));
-    XjsVal m = xjs_new_map_obj(vm, XJS_OBJ_MAP, proto);
-    if (argc > 0 && xjs_is_array(argv[0])) {
-        uint32_t n = xjs_arr_len(vm, argv[0]);
-        for (uint32_t i = 0; i < n; i++) {
-            XjsVal pair = xjs_arr_get(vm, argv[0], i);
-            if (xjs_is_array(pair)) xjs_map_set(vm, m, xjs_arr_get(vm, pair, 0), xjs_arr_get(vm, pair, 1));
-        }
+static void install_collection(XjsVm *vm, XjsVal parent, const char *name, uint8_t kind, int slot) {
+    bool set = kind == XJS_OBJ_SET || kind == XJS_OBJ_WEAKSET;
+    bool weak = kind == XJS_OBJ_WEAKMAP || kind == XJS_OBJ_WEAKSET;
+    XjsVal ctor = xjs_stdlib_ctor(vm, name, 0, fn_collection_ctor, (void *)(uintptr_t)kind);
+    XjsVal proto = xjs_class_get_proto(vm, ctor);
+    xjs_set_proto(vm, proto, parent);
+    xjs_set_builtin_proto(vm, slot, proto);
+    xjs_install_collection_proto(vm, proto, kind);
+    if (!weak) {
+        xjs_install_species(vm, ctor);
+        if (!set) def_fn(vm, ctor, "groupBy", 2, fn_groupBy, (void *)1);
     }
-    return m;
+    xjs_set_builtin_global(vm, name, ctor);
 }
-static XjsVal fn_Set_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal proto = xjs_class_get_proto(vm, xjs_get_global(vm, "Set"));
-    XjsVal s = xjs_new_map_obj(vm, XJS_OBJ_SET, proto);
-    if (argc > 0 && (xjs_is_array(argv[0]) || xjs_is_string(argv[0]))) {
-        XjsVal items = xjs_is_string(argv[0]) ? xjs_string_chars(vm, argv[0], true, UINT32_MAX) : argv[0];
-        uint32_t n = xjs_arr_len(vm, items);
-        for (uint32_t i = 0; i < n; i++) xjs_map_set(vm, s, xjs_arr_get(vm, items, i), xjs_bool(true));
-    }
-    return s;
-}
-static XjsVal fn_WeakMap_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal proto = xjs_class_get_proto(vm, xjs_get_global(vm, "WeakMap"));
-    XjsVal m = xjs_new_map_obj(vm, XJS_OBJ_WEAKMAP, proto);
-    if (argc > 0 && xjs_is_array(argv[0])) {
-        uint32_t n = xjs_arr_len(vm, argv[0]);
-        for (uint32_t i = 0; i < n; i++) {
-            XjsVal pair = xjs_arr_get(vm, argv[0], i);
-            if (xjs_is_array(pair)) xjs_map_set(vm, m, xjs_arr_get(vm, pair, 0), xjs_arr_get(vm, pair, 1));
-        }
-    }
-    return m;
-}
-static XjsVal fn_WeakSet_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal proto = xjs_class_get_proto(vm, xjs_get_global(vm, "WeakSet"));
-    XjsVal s = xjs_new_map_obj(vm, XJS_OBJ_WEAKSET, proto);
-    if (argc > 0 && xjs_is_array(argv[0])) {
-        uint32_t n = xjs_arr_len(vm, argv[0]);
-        for (uint32_t i = 0; i < n; i++) xjs_map_set(vm, s, xjs_arr_get(vm, argv[0], i), xjs_bool(true));
-    }
-    return s;
-}
+
 static XjsVal fn_WeakRef_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
     if (xjs_is_undefined(xjs_get_new_target(vm))) return throw_te(vm, "WeakRef requires new");
-    if (argc < 1 || !is_object_value(argv[0])) return throw_te(vm, "WeakRef target must be an object");
+    if (argc < 1 || !xjs_can_hold_weakly(vm, argv[0])) return throw_te(vm, "Invalid WeakRef target");
     XjsVal proto = constructor_prototype(vm, xjs_get_new_target(vm), xjs_class_get_proto(vm, xjs_get_global(vm, "WeakRef")));
     if (xjs_has_exception(vm)) return xjs_undefined();
     XjsVal wr = xjs_new_object_proto(vm, proto);
     xjs_obj_set_special(vm, wr, XJS_OBJ_WEAKREF, argv[0], xjs_undefined(), xjs_undefined(), 0.0);
+    xjs_keep_during_job(vm, argv[0]);
     return wr;
 }
 static XjsVal fn_WeakRef_deref(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)argc; (void)argv;
     XjsVal target = xjs_undefined();
-    xjs_obj_get_special(vm, this_v, NULL, &target, NULL, NULL, NULL);
+    uint8_t kind;
+    if (!xjs_obj_get_special(vm, this_v, &kind, &target, NULL, NULL, NULL) || kind != XJS_OBJ_WEAKREF)
+        return throw_te(vm, "Invalid WeakRef receiver");
+    xjs_keep_during_job(vm, target);
     return target;
 }
 static XjsVal fn_FinReg_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -2583,63 +2525,17 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_set_builtin_global(vm, "Date", date_ctor);
 
     /* Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry */
-    XjsVal map_ctor = xjs_stdlib_ctor(vm, "Map", 0, fn_Map_ctor, NULL);
-    def_fn(vm, map_ctor, "groupBy", 2, fn_groupBy, (void *)1);
-    XjsVal map_proto = xjs_class_get_proto(vm, map_ctor);
-    xjs_set_proto(vm, map_proto, obj_proto);
-    xjs_set_builtin_proto(vm, XJS_PROTO_MAP, map_proto);
-    def_fn(vm, map_proto, "get", 1, fn_MapProto_get, NULL);
-    def_fn(vm, map_proto, "set", 2, fn_MapProto_set, NULL);
-    def_fn(vm, map_proto, "has", 1, fn_MapProto_has, NULL);
-    def_fn(vm, map_proto, "delete", 1, fn_MapProto_delete, NULL);
-    def_fn(vm, map_proto, "clear", 0, fn_MapProto_clear, NULL);
-    def_get(vm, map_proto, "size", fn_MapProto_size, NULL);
-    def_val(vm, map_proto, "values", xjs_native_info(vm, xjs_iterator_builtin(XJS_MAP_VALUES), "values", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    def_val(vm, map_proto, "keys", xjs_native_info(vm, xjs_iterator_builtin(XJS_MAP_KEYS), "keys", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    def_val(vm, map_proto, "entries", xjs_native_info(vm, xjs_iterator_builtin(XJS_MAP_ENTRIES), "entries", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    xjs_obj_define_prop(vm, map_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
-                        xjs_native_info(vm, xjs_iterator_builtin(XJS_MAP_ENTRIES), "entries", 0), xjs_undefined(), xjs_undefined());
-    def_fn(vm, map_proto, "forEach", 1, fn_MapProto_forEach, NULL);
-    xjs_set_builtin_global(vm, "Map", map_ctor);
-
-    XjsVal set_ctor = xjs_stdlib_ctor(vm, "Set", 0, fn_Set_ctor, NULL);
-    XjsVal set_proto = xjs_class_get_proto(vm, set_ctor);
-    xjs_set_proto(vm, set_proto, obj_proto);
-    xjs_set_builtin_proto(vm, XJS_PROTO_SET, set_proto);
-    def_fn(vm, set_proto, "add", 1, fn_SetProto_add, NULL);
-    def_fn(vm, set_proto, "has", 1, fn_MapProto_has, NULL);
-    def_fn(vm, set_proto, "delete", 1, fn_MapProto_delete, NULL);
-    def_fn(vm, set_proto, "clear", 0, fn_MapProto_clear, NULL);
-    def_get(vm, set_proto, "size", fn_MapProto_size, NULL);
-    def_val(vm, set_proto, "values", xjs_native_info(vm, xjs_iterator_builtin(XJS_SET_VALUES), "values", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    def_val(vm, set_proto, "keys", xjs_native_info(vm, xjs_iterator_builtin(XJS_SET_VALUES), "values", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    def_val(vm, set_proto, "entries", xjs_native_info(vm, xjs_iterator_builtin(XJS_SET_ENTRIES), "entries", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    xjs_obj_define_prop(vm, set_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
-                        xjs_native_info(vm, xjs_iterator_builtin(XJS_SET_VALUES), "values", 0), xjs_undefined(), xjs_undefined());
-    def_fn(vm, set_proto, "forEach", 1, fn_MapProto_forEach, NULL);
-    xjs_set_builtin_global(vm, "Set", set_ctor);
-
-    XjsVal wm_ctor = xjs_stdlib_ctor(vm, "WeakMap", 0, fn_WeakMap_ctor, NULL);
-    XjsVal wm_proto = xjs_class_get_proto(vm, wm_ctor);
-    xjs_set_proto(vm, wm_proto, obj_proto);
-    def_fn(vm, wm_proto, "get", 1, fn_MapProto_get, NULL);
-    def_fn(vm, wm_proto, "set", 2, fn_MapProto_set, NULL);
-    def_fn(vm, wm_proto, "has", 1, fn_MapProto_has, NULL);
-    def_fn(vm, wm_proto, "delete", 1, fn_MapProto_delete, NULL);
-    xjs_set_builtin_global(vm, "WeakMap", wm_ctor);
-
-    XjsVal ws_ctor = xjs_stdlib_ctor(vm, "WeakSet", 0, fn_WeakSet_ctor, NULL);
-    XjsVal ws_proto = xjs_class_get_proto(vm, ws_ctor);
-    xjs_set_proto(vm, ws_proto, obj_proto);
-    def_fn(vm, ws_proto, "add", 1, fn_SetProto_add, NULL);
-    def_fn(vm, ws_proto, "has", 1, fn_MapProto_has, NULL);
-    def_fn(vm, ws_proto, "delete", 1, fn_MapProto_delete, NULL);
-    xjs_set_builtin_global(vm, "WeakSet", ws_ctor);
+    install_collection(vm, obj_proto, "Map", XJS_OBJ_MAP, XJS_PROTO_MAP);
+    install_collection(vm, obj_proto, "Set", XJS_OBJ_SET, XJS_PROTO_SET);
+    install_collection(vm, obj_proto, "WeakMap", XJS_OBJ_WEAKMAP, XJS_PROTO_WEAKMAP);
+    install_collection(vm, obj_proto, "WeakSet", XJS_OBJ_WEAKSET, XJS_PROTO_WEAKSET);
 
     XjsVal wr_ctor = xjs_stdlib_ctor(vm, "WeakRef", 1, fn_WeakRef_ctor, NULL);
     XjsVal wr_proto = xjs_class_get_proto(vm, wr_ctor);
     xjs_set_proto(vm, wr_proto, obj_proto);
     def_fn(vm, wr_proto, "deref", 0, fn_WeakRef_deref, NULL);
+    xjs_obj_define_prop(vm, wr_proto, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
+                        mk_str(vm, "WeakRef"), xjs_undefined(), xjs_undefined());
     xjs_set_builtin_global(vm, "WeakRef", wr_ctor);
 
     XjsVal fr_ctor = xjs_stdlib_ctor(vm, "FinalizationRegistry", 1, fn_FinReg_ctor, NULL);

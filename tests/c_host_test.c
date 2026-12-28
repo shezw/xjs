@@ -481,6 +481,65 @@ static void test_weak_target_order(void) {
     puts("[c_host_test] Weak target lifetime passed in both allocation orders.");
 }
 
+static void test_weak_collections(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 0);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    XjsVal wm = xjs_new_map_obj(vm, XJS_OBJ_WEAKMAP, xjs_null());
+    XjsVal ws = xjs_new_map_obj(vm, XJS_OBJ_WEAKSET, xjs_null());
+    xjs_pin(vm, wm);
+    xjs_pin(vm, ws);
+    XjsVal first = xjs_new_object(vm), second = xjs_new_array(vm);
+    XjsVal last = xjs_new_symbol(vm, xjs_undefined(), false);
+    xjs_pin(vm, first);
+    /* Reverse insertion order requires more than one tracing pass. The
+       cycle must be reclaimed once its sole external root disappears. */
+    xjs_map_set(vm, wm, last, first);
+    xjs_map_set(vm, wm, second, last);
+    xjs_map_set(vm, wm, first, second);
+    xjs_map_set(vm, ws, last, xjs_bool(true));
+    xjs_gc_collect(vm);
+    assert(xjs_map_size(vm, wm) == 3 && xjs_map_has(vm, ws, last));
+    assert(xjs_map_get(vm, wm, xjs_map_get(vm, wm, first)) == last);
+    xjs_unpin(vm, first);
+    xjs_gc_collect(vm);
+    assert(xjs_map_size(vm, wm) == 0 && xjs_map_size(vm, ws) == 0);
+
+    XjsVal obj = xjs_new_object(vm);
+    xjs_pin(vm, obj);
+    XjsVal key = xjs_new_symbol(vm, xjs_undefined(), false);
+    assert(xjs_obj_set_val(vm, obj, key, xjs_i32(1)));
+    xjs_map_set(vm, wm, key, xjs_i32(8));
+    xjs_gc_collect(vm);
+    assert(xjs_as_i32(xjs_map_get(vm, wm, key)) == 8);
+    xjs_pin(vm, key);
+    assert(xjs_obj_delete(vm, obj, key));
+    xjs_gc_collect(vm);
+    assert(xjs_map_size(vm, wm) == 1);
+    xjs_unpin(vm, key);
+    xjs_gc_collect(vm);
+    assert(xjs_map_size(vm, wm) == 0);
+
+    for (int i = 0; i < 128; ++i) {
+        XjsVal k = xjs_new_object(vm);
+        xjs_map_set(vm, wm, k, k);
+        xjs_map_set(vm, ws, k, xjs_bool(true));
+        xjs_gc_collect(vm);
+        assert(!xjs_map_size(vm, wm) && !xjs_map_size(vm, ws));
+    }
+    xjs_map_set(vm, wm, xjs_i32(2), xjs_i32(1));
+    assert(xjs_has_exception(vm));
+    xjs_clear_exception(vm);
+    assert(!xjs_map_size(vm, wm));
+    xjs_unpin(vm, obj);
+    xjs_unpin(vm, wm);
+    xjs_unpin(vm, ws);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    puts("[c_host_test] Weak collections released cycles and retained live keys.");
+}
+
 static void test_gc_mark_oom(void) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 0);
@@ -1346,6 +1405,7 @@ int main(int argc, char **argv) {
     test_map_set_modern_es_gc_zero_leak();
     test_hot_reentry();
     test_weak_target_order();
+    test_weak_collections();
     test_gc_mark_oom();
     test_object_integrity();
     test_object_churn();

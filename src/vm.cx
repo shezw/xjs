@@ -109,6 +109,17 @@ let u32 NATIVE_SYMBOL_PRIMITIVE = 245;
 pub let u32 NATIVE_MAP_ITER = 246;
 let u32 NATIVE_SET_ITER = 249;
 let u32 NATIVE_TYPED_ITER = 252;
+let u32 NATIVE_MAP_NEXT = 322;
+let u32 NATIVE_SET_NEXT = 323;
+let u32 NATIVE_STRING_NEXT = 324;
+let u32 SET_UNION = 9;
+let u32 SET_INTERSECTION = 10;
+let u32 SET_DIFFERENCE = 11;
+let u32 SET_SYMMETRIC = 12;
+let u32 SET_SUBSET = 13;
+let u32 SET_SUPERSET = 14;
+let u32 SET_DISJOINT = 15;
+pub let u32 NATIVE_COLLECTION = 336; // base + (brand << 4) + operation
 let u32 NATIVE_OBJ_SEAL = 320;
 let u32 NATIVE_OBJ_IS_SEALED = 321;
 
@@ -210,6 +221,9 @@ pub struct VmIsolate {
 
     u32                  map_proto_obj = 0xFFFFFFFFu;
     u32                  set_proto_obj = 0xFFFFFFFFu;
+    u32                  weakmap_proto_obj = 0xFFFFFFFFu;
+    u32                  weakset_proto_obj = 0xFFFFFFFFu;
+    u32                  kept_objects = NO_PROTO;
     u32                  object_proto_obj = 0xFFFFFFFFu;
     u32                  array_proto_obj = 0xFFFFFFFFu;
     u32                  plain_array_shape = NO_PROTO;
@@ -225,7 +239,7 @@ pub struct VmIsolate {
     u32                  regexp_proto_obj = 0xFFFFFFFFu;
     u32                  reflect_obj = 0xFFFFFFFFu;
     u32[3]               function_kinds; // async, generator, async generator
-    u32[6]               iterator_protos; // generators, matchAll, indexed values, sync/async bases
+    u32[9]               iterator_protos; // generators, matchAll, array, sync/async bases, Map, Set, String
     u32                  regexp_class = 0xFFFFFFFFu;
     void*?               regexp_driver = null;
     u32                  date_proto_obj = 0xFFFFFFFFu;
@@ -260,7 +274,7 @@ pub struct VmIsolate {
         self.heap.init_with_mem(mem_cfg);
         self.regexp_driver = xjs_rx_default();
         self.regexp_class = NO_CLASS;
-        for (u32 i = 0; i < 6; i++) { self.iterator_protos[i] = NO_PROTO; }
+        for (u32 i = 0; i < 9; i++) { self.iterator_protos[i] = NO_PROTO; }
         for (u32 i = 0; i < 3; i++) { self.function_kinds[i] = NO_PROTO; }
         self.mut_mod = null;
         for (u32 i = 0; i < self.heap.classes_len; i++) { self.init_error_proto(i); }
@@ -273,6 +287,8 @@ pub struct VmIsolate {
         self.interrupt_tick = 0;
         self.map_proto_obj = NO_PROTO;
         self.set_proto_obj = NO_PROTO;
+        self.weakmap_proto_obj = NO_PROTO;
+        self.weakset_proto_obj = NO_PROTO;
         self.object_proto_obj = NO_PROTO;
         self.array_proto_obj = NO_PROTO;
         self.plain_array_shape = NO_PROTO; self.plain_object_shape = NO_PROTO;
@@ -289,6 +305,7 @@ pub struct VmIsolate {
         self.date_proto_obj = NO_PROTO;
         self.promise_proto_obj = NO_PROTO;
         self.global_obj = NO_PROTO;
+        self.kept_objects = NO_PROTO;
         self.with_depth = 0;
         self.cur_new_target = JS_UNDEFINED;
         self.has_error = false;
@@ -382,6 +399,8 @@ pub struct VmIsolate {
         self.interrupt_tick = 0;
         self.map_proto_obj = NO_PROTO;
         self.set_proto_obj = NO_PROTO;
+        self.weakmap_proto_obj = NO_PROTO;
+        self.weakset_proto_obj = NO_PROTO;
         self.object_proto_obj = NO_PROTO;
         self.array_proto_obj = NO_PROTO;
         self.plain_array_shape = NO_PROTO; self.plain_object_shape = NO_PROTO;
@@ -397,6 +416,7 @@ pub struct VmIsolate {
         self.date_proto_obj = NO_PROTO;
         self.promise_proto_obj = NO_PROTO;
         self.global_obj = NO_PROTO;
+        self.kept_objects = NO_PROTO;
         self.with_depth = 0;
         self.cur_new_target = JS_UNDEFINED;
         if let p = self.regs     { self.heap.mem.free_sized(p as <void*>, (VM_REG_STACK_SIZE as <usize>) * sizeof<JsVal>()); self.regs = null; }
@@ -512,6 +532,8 @@ pub struct VmIsolate {
         if self.has_exception { self.heap.gc_mark_val(self.exception_val); }
         if self.map_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.map_proto_obj)); }
         if self.set_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.set_proto_obj)); }
+        if self.weakmap_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.weakmap_proto_obj)); }
+        if self.weakset_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.weakset_proto_obj)); }
         if self.object_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.object_proto_obj)); }
         if self.array_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.array_proto_obj)); }
         if self.string_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.string_proto_obj)); }
@@ -529,11 +551,12 @@ pub struct VmIsolate {
         }
         if self.regexp_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.regexp_proto_obj)); }
         if self.reflect_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.reflect_obj)); }
-        for (u32 i = 0; i < 6; i++) {
+        for (u32 i = 0; i < 9; i++) {
             if self.iterator_protos[i] != NO_PROTO { self.heap.gc_mark_val(val_obj(self.iterator_protos[i])); }
         }
         if self.date_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.date_proto_obj)); }
         if self.promise_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.promise_proto_obj)); }
+        if self.kept_objects != NO_PROTO { self.heap.gc_mark_val(val_obj(self.kept_objects)); }
         if self.global_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.global_obj)); }
         self.heap.gc_mark_val(self.cur_new_target);
         for (u32 wi = 0; wi < self.with_depth; wi++) { self.heap.gc_mark_val(self.with_stack[wi]); }
@@ -3166,39 +3189,57 @@ pub struct VmIsolate {
         return reflect ? JS_TRUE : obj;
     }
 
-    fn install_collection_iterators(u32 p, bool set_mode) {
+    // Host and bytecode builds share the same prototype methods. The
+    // operation ID also encodes the brand used for borrowed-method checks.
+    fn install_collection_proto(u32 p, u8 kind) {
+        u32 base = NATIVE_COLLECTION + ((kind as <u32>) << 4);
+        bool set_mode = kind == OBJ_KIND_SET || kind == OBJ_KIND_WEAKSET;
+        bool weak = kind == OBJ_KIND_WEAKMAP || kind == OBJ_KIND_WEAKSET;
+        str name = "Map";
+        if kind == OBJ_KIND_SET { name = "Set"; }
+        if kind == OBJ_KIND_WEAKMAP { name = "WeakMap"; }
+        if kind == OBJ_KIND_WEAKSET { name = "WeakSet"; }
+        u32 tag = self.intern_key_bytes(name.ptr as <const u8*>, name.len as <u32>);
+        self.builtin_slot(p, ATOM_SYM_BIT | SYM_TO_STRING_TAG, self.key_atom_to_val(tag), PROP_CONFIGURABLE);
+        if set_mode {
+            self.primitive_method(p, base + 1, "add", 1);
+        } else {
+            self.primitive_method(p, base, "get", 1);
+            self.primitive_method(p, base + 1, "set", 2);
+            self.primitive_method(p, base + 7, "getOrInsert", 2);
+            self.primitive_method(p, base + 8, "getOrInsertComputed", 2);
+        }
+        self.primitive_method(p, base + 2, "has", 1);
+        self.primitive_method(p, base + 3, "delete", 1);
+        if weak { return; }
+        self.primitive_method(p, base + 4, "clear", 0);
+        u32 size = self.intern_key_bytes("size".ptr as <const u8*>, 4);
+        self.heap.obj_define_accessor(p, size, false, self.native_method(base + 5, "get size", 0), false);
+        self.primitive_method(p, base + 6, "forEach", 1);
         u32 id = set_mode ? NATIVE_SET_ITER : NATIVE_MAP_ITER;
+        self.primitive_method(p, id, "values", 0);
+        self.primitive_method(p, id + 2, "entries", 0);
+        if set_mode {
+            self.heap.define_hidden(p, self.intern_key_bytes("keys".ptr as <const u8*>, 4), val_native_func(id));
+            self.primitive_method(p, base + SET_UNION, "union", 1);
+            self.primitive_method(p, base + SET_INTERSECTION, "intersection", 1);
+            self.primitive_method(p, base + SET_DIFFERENCE, "difference", 1);
+            self.primitive_method(p, base + SET_SYMMETRIC, "symmetricDifference", 1);
+            self.primitive_method(p, base + SET_SUBSET, "isSubsetOf", 1);
+            self.primitive_method(p, base + SET_SUPERSET, "isSupersetOf", 1);
+            self.primitive_method(p, base + SET_DISJOINT, "isDisjointFrom", 1);
+        } else { self.primitive_method(p, id + 1, "keys", 0); }
         self.heap.define_hidden(p, ATOM_SYM_BIT | SYM_ITERATOR, val_native_func(set_mode ? id : id + 2));
-        self.heap.define_hidden(p, self.intern_key_bytes("keys".ptr as <const u8*>, 4), val_native_func(set_mode ? id : id + 1));
-        self.heap.define_hidden(p, self.intern_key_bytes("values".ptr as <const u8*>, 6), val_native_func(id));
-        self.heap.define_hidden(p, self.intern_key_bytes("entries".ptr as <const u8*>, 7), val_native_func(id + 2));
     }
 
-    fn ensure_map_proto() -> u32 {
-        if self.map_proto_obj != NO_PROTO { return self.map_proto_obj; }
-        const SharedModule* m = self.mod as <const SharedModule*>;
-        u32 p = self.heap.new_object();
-        self.map_proto_obj = p;
-        self.install_collection_iterators(p, false);
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "get" as <const u8*>, 3),    val_native_func(NATIVE_MAP_GET));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "set" as <const u8*>, 3),    val_native_func(NATIVE_MAP_SET));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "has" as <const u8*>, 3),    val_native_func(NATIVE_MAP_HAS));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "delete" as <const u8*>, 6), val_native_func(NATIVE_MAP_DELETE));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "clear" as <const u8*>, 5),  val_native_func(NATIVE_MAP_CLEAR));
-        return p;
-    }
-
-    fn ensure_set_proto() -> u32 {
-        if self.set_proto_obj != NO_PROTO { return self.set_proto_obj; }
-        const SharedModule* m = self.mod as <const SharedModule*>;
-        u32 p = self.heap.new_object();
-        self.set_proto_obj = p;
-        self.install_collection_iterators(p, true);
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "add" as <const u8*>, 3),    val_native_func(NATIVE_MAP_ADD));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "has" as <const u8*>, 3),    val_native_func(NATIVE_MAP_HAS));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "delete" as <const u8*>, 6), val_native_func(NATIVE_MAP_DELETE));
-        self.heap.obj_set_prop_direct(p, self.heap.find_or_intern_atom(m, "clear" as <const u8*>, 5),  val_native_func(NATIVE_MAP_CLEAR));
-        return p;
+    fn ensure_collection_proto(bool is_map) -> u32 {
+        u32 proto = is_map ? self.map_proto_obj : self.set_proto_obj;
+        if proto != NO_PROTO { return proto; }
+        proto = self.heap.new_object();
+        if self.heap.mem.oom { return NO_PROTO; }
+        if is_map { self.map_proto_obj = proto; } else { self.set_proto_obj = proto; }
+        self.install_collection_proto(proto, is_map ? OBJ_KIND_MAP : OBJ_KIND_SET);
+        return proto;
     }
 
     fn list_element(JsVal src, u32 i) -> JsVal {
@@ -3206,6 +3247,88 @@ pub struct VmIsolate {
             return self.array_element(val_as_u32(src), i);
         }
         return self.get_prop_full(src, self.val_to_key_atom(val_num(i as <f64>)), self.reg_sp + 8);
+    }
+
+    // Iterate constructors, fromEntries and groupBy with the same closing
+    // rules as for-of. The target and callback stay rooted across user code.
+    fn collect_items(JsVal target, JsVal src, JsVal callback, bool pairs, bool group) -> JsVal {
+        if !val_is_obj(target) || (group && !self.callable(callback)) {
+            self.throw_type_error("Invalid collection or callback"); return JS_UNDEFINED;
+        }
+        u32 oid = val_as_u32(target);
+        bool map = self.heap.objs[oid].special_kind == OBJ_KIND_MAP;
+        u32 mid = map ? (self.heap.objs[oid].native_ptr as <usize>) as <u32> : 0;
+        u32 root = self.reg_sp;
+        if root + 32 >= VM_REG_STACK_SIZE { self.has_error = true; return JS_UNDEFINED; }
+        defer self.restore_reg_sp(root);
+        JsVal* it = &self.regs[root];
+        for (u32 i = 0; i < 12; i++) { it[i] = JS_UNDEFINED; }
+        it[5] = target; it[6] = src; it[7] = callback;
+        self.reg_sp = root + 12;
+        self.open_iterator(it, src, false);
+        f64 index = 0.0;
+        while !self.has_exception && !self.has_error && !self.heap.mem.oom {
+            self.iterator_step(it, &it[3], false);
+            if self.has_exception || self.heap.mem.oom { break; }
+            self.iterator_read(it, &it[3], false);
+            if self.has_exception || self.heap.mem.oom || it[4] == JS_TRUE { break; }
+            if xjs_runtime_only() == 0 && group {
+                it[8] = it[3]; it[9] = val_num(index);
+                it[10] = self.call_value_at(callback, JS_UNDEFINED, &it[8], 2, self.reg_sp + 8);
+                index += 1.0;
+                if !self.has_exception && !self.heap.mem.oom {
+                    if map {
+                        JsVal key = it[10];
+                        if val_is_num(key) && val_as_f64(key) == 0.0 { key = val_i32(0); }
+                        it[11] = self.heap.map_get(self.mod as <const SharedModule*>, mid, key);
+                        if it[11] == JS_UNDEFINED {
+                            it[11] = val_arr(self.heap.new_array(4));
+                            self.heap.map_set(self.mod as <const SharedModule*>, mid, key, it[11]);
+                        }
+                    } else {
+                        u32 atom = self.property_key(it[10]);
+                        if !self.has_exception && !self.heap.mem.oom {
+                            if self.heap.obj_has_own_prop(oid, atom) {
+                                it[11] = self.get_prop_full(target, atom, self.reg_sp + 8);
+                            } else {
+                                it[11] = val_arr(self.heap.new_array(4));
+                                self.heap.obj_set_prop_direct(oid, atom, it[11]);
+                            }
+                        }
+                    }
+                    if !self.has_exception && !self.heap.mem.oom && val_is_arr(it[11]) {
+                        self.heap.arr_push(val_as_u32(it[11]), it[3]);
+                    }
+                }
+            } else {
+                if pairs {
+                    if !self.object_like(it[3]) { self.throw_type_error("Iterator entry is not an object"); }
+                    else {
+                        it[8] = self.list_element(it[3], 0);
+                        if !self.has_exception { it[9] = self.list_element(it[3], 1); }
+                    }
+                } else { it[8] = it[3]; }
+                if !self.has_exception && !self.heap.mem.oom {
+                    if xjs_runtime_only() == 0 && callback == JS_UNDEFINED {
+                        u32 atom = self.property_key(it[8]);
+                        if !self.has_exception && !self.heap.mem.oom { self.heap.obj_set_prop_direct(oid, atom, it[9]); }
+                    } else {
+                        _ = self.call_value_at(callback, target, &it[8], pairs ? 2 : 1, self.reg_sp + 8);
+                    }
+                }
+            }
+            if self.has_exception {
+                it[11] = self.exception_val;
+                self.has_exception = false; self.exception_val = JS_UNDEFINED;
+                self.iterator_close(it, true, false);
+                self.has_exception = true; self.exception_val = it[11];
+                break;
+            }
+            if self.heap.alloc_since_gc >= self.heap.gc_threshold && !self.heap.mem.oom {
+                self.run_gc(self.reg_sp, NO_CLOSURE, JS_UNDEFINED);
+            }
+        }
+        return target;
     }
 
     fn restore_reg_sp(u32 top) { self.reg_sp = top; }
@@ -3241,7 +3364,174 @@ pub struct VmIsolate {
         return self.call_value_at(fn_v, recv, &self.regs[mark], count, self.reg_sp + 8);
     }
 
+    // GetSetRecord observes size, has and keys exactly once, in that order.
+    // Callbacks can rehash either set or allocate more maps. Retain map IDs
+    // and insertion cursors across those calls, never pointers to entries.
+    fn set_operation(u32 method, JsVal recv, u32 mid, JsVal other) -> JsVal {
+        if !self.object_like(other) { self.throw_type_error("Expected a set-like object"); return JS_UNDEFINED; }
+        u32 root = self.reg_sp;
+        if root + 32 >= VM_REG_STACK_SIZE { self.has_error = true; return JS_UNDEFINED; }
+        defer self.restore_reg_sp(root);
+        JsVal* r = &self.regs[root];
+        for (u32 i = 0; i < 12; i++) { r[i] = JS_UNDEFINED; }
+        r[5] = recv; r[6] = other;
+        self.reg_sp = root + 12;
+        r[7] = self.get_prop_full(other, self.intern_key_bytes("size".ptr as <const u8*>, 4), self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        f64 n = trunc(self.coerce_number(r[7]));
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if n != n { self.throw_type_error("Invalid set size"); return JS_UNDEFINED; }
+        if n < 0.0 {
+            self.exception_val = self.named_error("RangeError", "Negative set size");
+            self.has_exception = true; return JS_UNDEFINED;
+        }
+        r[8] = self.get_prop_full(other, self.intern_key_bytes("has".ptr as <const u8*>, 3), self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if !self.callable(r[8]) { self.throw_type_error("Expected a has method"); return JS_UNDEFINED; }
+        r[9] = self.get_prop_full(other, self.intern_key_bytes("keys".ptr as <const u8*>, 4), self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if !self.callable(r[9]) { self.throw_type_error("Expected a keys method"); return JS_UNDEFINED; }
+        f64 size = self.heap.maps[mid].size as <f64>;
+        if (method == SET_SUBSET && size > n) || (method == SET_SUPERSET && size < n) { return JS_FALSE; }
+        bool direct = method == SET_SUBSET || ((method == SET_INTERSECTION || method == SET_DIFFERENCE ||
+                       method == SET_DISJOINT) && size <= n);
+        // union and symmetricDifference acquire the iterator before the copy.
+        // difference copies first, even when keys() will mutate the receiver.
+        if method == SET_UNION || method == SET_SYMMETRIC {
+            self.open_iterator(r, other, false, false, r[9]);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        }
+        u32 out = FREE_NONE;
+        const SharedModule* m = self.mod as <const SharedModule*>;
+        if method <= SET_SYMMETRIC {
+            u32 oid = self.heap.new_map_obj(true);
+            if self.heap.mem.oom { return JS_UNDEFINED; }
+            r[10] = val_obj(oid);
+            self.heap.objs[oid].proto_obj = self.set_proto_obj;
+            out = (self.heap.objs[oid].native_ptr as <usize>) as <u32>;
+            if method != SET_INTERSECTION {
+                JsMap* mp = &self.heap.maps[mid];
+                for (u32 i = 0; i < mp->entries_len && !self.heap.mem.oom; i++) {
+                    JsVal k = mp->entries[i].key;
+                    if k != JS_HOLE_V { self.heap.map_set(m, out, k, JS_TRUE); }
+                }
+            }
+        } else { r[10] = JS_TRUE; }
+        if direct {
+            u32 from = method == SET_DIFFERENCE ? out : mid;
+            u32 cursor = self.heap.maps[from].first_sequence();
+            while !self.has_exception && !self.has_error && !self.heap.mem.oom {
+                JsMap* mp = &self.heap.maps[from];
+                u32 i = mp->cursor_index(cursor);
+                if i >= mp->entries_len { break; }
+                cursor = mp->entries[i].sequence + 1;
+                r[11] = mp->entries[i].key;
+                JsVal answer = self.call_value_at(r[8], other, &r[11], 1, self.reg_sp + 8);
+                if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+                bool found = self.truthy(answer);
+                if method == SET_SUBSET && !found { return JS_FALSE; }
+                if method == SET_DISJOINT && found { return JS_FALSE; }
+                if method == SET_DIFFERENCE && found { _ = self.heap.map_delete(m, out, r[11]); }
+                if method == SET_INTERSECTION && found { self.heap.map_set(m, out, r[11], JS_TRUE); }
+            }
+        } else {
+            if method != SET_UNION && method != SET_SYMMETRIC && !self.heap.mem.oom {
+                self.open_iterator(r, other, false, false, r[9]);
+            }
+            while !self.has_exception && !self.has_error && !self.heap.mem.oom {
+                self.iterator_step(r, &r[3], false);
+                if self.has_exception || self.heap.mem.oom { break; }
+                self.iterator_read(r, &r[3], false);
+                if self.has_exception || self.heap.mem.oom || r[4] == JS_TRUE { break; }
+                JsVal k = r[3];
+                if method == SET_UNION { self.heap.map_set(m, out, k, JS_TRUE); }
+                else if method == SET_DIFFERENCE { _ = self.heap.map_delete(m, out, k); }
+                else {
+                    bool found = self.heap.map_has(m, mid, k);
+                    if (method == SET_SUPERSET && !found) || (method == SET_DISJOINT && found) {
+                        self.iterator_close(r, false, false);
+                        return JS_FALSE;
+                    }
+                    if method == SET_INTERSECTION && found { self.heap.map_set(m, out, k, JS_TRUE); }
+                    if method == SET_SYMMETRIC {
+                        if found { _ = self.heap.map_delete(m, out, k); }
+                        else { self.heap.map_set(m, out, k, JS_TRUE); }
+                    }
+                }
+                if self.heap.alloc_since_gc >= self.heap.gc_threshold && !self.heap.mem.oom {
+                    self.run_gc(self.reg_sp, NO_CLOSURE, JS_UNDEFINED);
+                }
+            }
+        }
+        return r[10];
+    }
+
+    // Each prototype gets distinct native identities, even for operations
+    // with the same name. Calling one with a different brand must throw.
+    fn collection_call(u32 id, JsVal recv, const JsVal* args, u8 argc) -> JsVal {
+        u8 kind = (id >> 4) as <u8>;
+        u32 method = id & 15;
+        if !val_is_obj(recv) || self.heap.objs[val_as_u32(recv)].special_kind != kind {
+            self.throw_type_error("Invalid collection receiver"); return JS_UNDEFINED;
+        }
+        u32 mid = (self.heap.objs[val_as_u32(recv)].native_ptr as <usize>) as <u32>;
+        const SharedModule* m = self.mod as <const SharedModule*>;
+        bool is_set = kind == OBJ_KIND_SET || kind == OBJ_KIND_WEAKSET;
+        bool weak = kind == OBJ_KIND_WEAKMAP || kind == OBJ_KIND_WEAKSET;
+        JsVal key = argc > 0 ? args[0] : JS_UNDEFINED;
+        JsVal arg = argc > 1 ? args[1] : JS_UNDEFINED;
+        if val_is_num(key) && val_as_f64(key) == 0.0 { key = val_i32(0); }
+        switch method {
+            case 0: return self.heap.map_get(m, mid, key);
+            case 1:
+                if weak && !self.heap.can_hold_weakly(key) {
+                    self.throw_type_error("Invalid weak key"); return JS_UNDEFINED;
+                }
+                self.heap.map_set(m, mid, key, is_set ? JS_TRUE : arg);
+                return recv;
+            case 2: return val_bool(self.heap.map_has(m, mid, key));
+            case 3: return val_bool(self.heap.map_delete(m, mid, key));
+            case 4:
+                self.heap.map_clear(mid);
+                return JS_UNDEFINED;
+            case 5: return val_u32(self.heap.maps[mid].size);
+            case 6:
+                if !self.callable(key) { self.throw_type_error("Expected a callback"); return JS_UNDEFINED; }
+                u32 cursor = self.heap.maps[mid].first_sequence();
+                while !self.has_exception && !self.has_error && !self.heap.mem.oom {
+                    JsMap* mp = &self.heap.maps[mid];
+                    u32 i = mp->cursor_index(cursor);
+                    if i == mp->entries_len { break; }
+                    cursor = mp->entries[i].sequence + 1;
+                    JsVal[3] params;
+                    params[0] = is_set ? mp->entries[i].key : mp->entries[i].val;
+                    params[1] = mp->entries[i].key;
+                    params[2] = recv;
+                    _ = self.call_value_at(key, arg, &params[0], 3, self.reg_sp + 8);
+                }
+                return JS_UNDEFINED;
+            case 7, 8:
+                if weak && !self.heap.can_hold_weakly(key) {
+                    self.throw_type_error("Invalid weak key"); return JS_UNDEFINED;
+                }
+                if method == 8 && !self.callable(arg) {
+                    self.throw_type_error("Expected a callback"); return JS_UNDEFINED;
+                }
+                if self.heap.map_has(m, mid, key) { return self.heap.map_get(m, mid, key); }
+                if method == 8 {
+                    arg = self.call_value_at(arg, JS_UNDEFINED, &key, 1, self.reg_sp + 8);
+                    if self.has_exception || self.has_error || self.heap.mem.oom { return JS_UNDEFINED; }
+                }
+                self.heap.map_set(m, mid, key, arg);
+                return arg;
+            default: return self.set_operation(method, recv, mid, key);
+        }
+    }
+
     fn call_native(u32 native_id, JsVal this_v, const JsVal* args, u8 argc, JsVal new_target = JS_UNDEFINED) -> JsVal {
+        if native_id >= NATIVE_COLLECTION && native_id < NATIVE_COLLECTION + 128 {
+            return self.collection_call(native_id - NATIVE_COLLECTION, this_v, args, argc);
+        }
         if native_id >= NATIVE_GEN_NEXT && native_id < NATIVE_ASYNC_GEN_NEXT + 3 {
             return self.generator_request(native_id, this_v, argc > 0 ? args[0] : JS_UNDEFINED);
         }
@@ -3250,7 +3540,9 @@ pub struct VmIsolate {
            (native_id >= NATIVE_MAP_ITER && native_id <= NATIVE_TYPED_ITER + 2) {
             return self.index_iterator(this_v, native_id);
         }
-        if native_id == NATIVE_INDEX_NEXT { return self.indexed_next(this_v); }
+        if native_id == NATIVE_INDEX_NEXT || (native_id >= NATIVE_MAP_NEXT && native_id <= NATIVE_STRING_NEXT) {
+            return self.indexed_next(this_v, native_id);
+        }
         if native_id >= NATIVE_PROMISE_METHOD && native_id < NATIVE_PROMISE_METHOD + 3 {
             if !val_is_promise(this_v) { self.throw_type_error("Expected Promise receiver"); return JS_UNDEFINED; }
             u8 bm = BM_THEN + ((native_id - NATIVE_PROMISE_METHOD) as <u8>);
@@ -3518,65 +3810,13 @@ pub struct VmIsolate {
                     return val_i32(val_as_i32(args[0]) + 1);
                 }
                 return val_num((argc >= 1 ? val_as_f64(args[0]) : 0.0) + 1.0);
-            case NATIVE_MAP_GET:
-                if val_is_obj(this_v) {
-                    JsObject* o = &self.heap.objs[val_as_u32(this_v)];
-                    if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_WEAKMAP {
-                        u32 mid = (o->native_ptr as <usize>) as <u32>;
-                        return self.heap.map_get(self.mod as <const SharedModule*>, mid, argc >= 1 ? args[0] : JS_UNDEFINED);
-                    }
-                }
-                return JS_UNDEFINED;
-            case NATIVE_MAP_SET:
-                if val_is_obj(this_v) {
-                    JsObject* o = &self.heap.objs[val_as_u32(this_v)];
-                    if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_WEAKMAP {
-                        u32 mid = (o->native_ptr as <usize>) as <u32>;
-                        self.heap.map_set(self.mod as <const SharedModule*>, mid, argc >= 1 ? args[0] : JS_UNDEFINED, argc >= 2 ? args[1] : JS_UNDEFINED);
-                        return this_v;
-                    }
-                }
-                return JS_UNDEFINED;
-            case NATIVE_MAP_ADD:
-                if val_is_obj(this_v) {
-                    JsObject* o = &self.heap.objs[val_as_u32(this_v)];
-                    if o->special_kind == OBJ_KIND_SET || o->special_kind == OBJ_KIND_WEAKSET {
-                        u32 mid = (o->native_ptr as <usize>) as <u32>;
-                        self.heap.map_set(self.mod as <const SharedModule*>, mid, argc >= 1 ? args[0] : JS_UNDEFINED, JS_TRUE);
-                        return this_v;
-                    }
-                }
-                return JS_UNDEFINED;
-            case NATIVE_MAP_HAS:
-                if val_is_obj(this_v) {
-                    JsObject* o = &self.heap.objs[val_as_u32(this_v)];
-                    if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_SET
-                        || o->special_kind == OBJ_KIND_WEAKMAP || o->special_kind == OBJ_KIND_WEAKSET {
-                        u32 mid = (o->native_ptr as <usize>) as <u32>;
-                        return val_bool(self.heap.map_has(self.mod as <const SharedModule*>, mid, argc >= 1 ? args[0] : JS_UNDEFINED));
-                    }
-                }
-                return JS_FALSE;
-            case NATIVE_MAP_DELETE:
-                if val_is_obj(this_v) {
-                    JsObject* o = &self.heap.objs[val_as_u32(this_v)];
-                    if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_SET
-                        || o->special_kind == OBJ_KIND_WEAKMAP || o->special_kind == OBJ_KIND_WEAKSET {
-                        u32 mid = (o->native_ptr as <usize>) as <u32>;
-                        return val_bool(self.heap.map_delete(self.mod as <const SharedModule*>, mid, argc >= 1 ? args[0] : JS_UNDEFINED));
-                    }
-                }
-                return JS_FALSE;
-            case NATIVE_MAP_CLEAR:
-                if val_is_obj(this_v) {
-                    JsObject* o = &self.heap.objs[val_as_u32(this_v)];
-                    if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_SET
-                        || o->special_kind == OBJ_KIND_WEAKMAP || o->special_kind == OBJ_KIND_WEAKSET {
-                        u32 mid = (o->native_ptr as <usize>) as <u32>;
-                        self.heap.map_clear(mid);
-                    }
-                }
-                return JS_UNDEFINED;
+            case NATIVE_MAP_GET, NATIVE_MAP_SET, NATIVE_MAP_ADD, NATIVE_MAP_HAS, NATIVE_MAP_DELETE, NATIVE_MAP_CLEAR:
+                // Preserve the original native IDs in older bytecode.
+                u32 kind = native_id == NATIVE_MAP_ADD ? OBJ_KIND_SET : OBJ_KIND_MAP;
+                if native_id >= NATIVE_MAP_HAS && val_is_obj(this_v) &&
+                   self.heap.objs[val_as_u32(this_v)].special_kind == OBJ_KIND_SET { kind = OBJ_KIND_SET; }
+                u32 method = native_id - (native_id >= NATIVE_MAP_ADD ? NATIVE_MAP_SET : NATIVE_MAP_GET);
+                return self.collection_call((kind << 4) + method, this_v, args, argc);
             case NATIVE_PRINT:
                 if !self.quiet_print {
                     for (u8 i = 0; i < argc; i++) {
@@ -4351,7 +4591,15 @@ pub struct VmIsolate {
         return 1;
     }
 
+    // A dereferenced target remains live until control returns to the host
+    // and outstanding microtasks are drained. Nested eval/call cannot shorten
+    // the interval. The temporary Set deduplicates repeated dereferences.
+    fn finish_job() {
+        if self.reg_sp == 0 && self.heap.jobs_head == self.heap.jobs_tail { self.kept_objects = NO_PROTO; }
+    }
+
     pub fn drain_microtasks() -> bool {
+        defer self.finish_job();
         while true {
             i32 rc = self.step_microtask();
             if rc == 0 { break; }
@@ -4596,7 +4844,7 @@ pub struct VmIsolate {
         if it[2] == JS_FALSE {
             method = cached == JS_UNINIT_V ? self.get_prop_full(src, ATOM_SYM_BIT | SYM_ITERATOR, self.reg_sp + 8) : cached;
             if self.has_exception { return; }
-            if method != JS_UNDEFINED && method == self.default_iteration(src) && self.plain_index_iterator() {
+            if method != JS_UNDEFINED && method == self.default_iteration(src) && self.plain_index_iterator(val_as_u32(method) & (~FUNC_NATIVE_BIT)) {
                 it[1] = self.initial_cursor(src);
                 return;
             }
@@ -4614,15 +4862,30 @@ pub struct VmIsolate {
         if !self.has_exception && !self.callable(it[1]) { it[1] = JS_NULL; }
     }
 
+    fn index_proto_kind(u32 method) -> u32 {
+        if method == NATIVE_ITER_STRING { return 8; }
+        if method >= NATIVE_MAP_ITER && method < NATIVE_TYPED_ITER {
+            return method >= NATIVE_SET_ITER ? 7 : 6;
+        }
+        return 3;
+    }
+
+    fn index_next_id(u32 kind) -> u32 {
+        if kind == 6 { return NATIVE_MAP_NEXT; }
+        if kind == 7 { return NATIVE_SET_NEXT; }
+        return kind == 8 ? NATIVE_STRING_NEXT : NATIVE_INDEX_NEXT;
+    }
+
     // The integer cursor bypasses iterator allocation and caches next.
     // Stop using it after observable next, return or throw overrides.
-    fn plain_index_iterator() -> bool {
-        u32 proto = self.iterator_protos[3];
+    fn plain_index_iterator(u32 method) -> bool {
+        u32 kind = self.index_proto_kind(method);
+        u32 proto = self.iterator_protos[kind];
         u32 base = self.iterator_protos[4];
         if proto != NO_PROTO {
             if self.heap.objs[proto].proto_obj != base { return false; }
             u32 next = self.intern_key_bytes("next".ptr as <const u8*>, 4);
-            if self.heap.obj_get_prop_no_ic(proto, next) != val_native_func(NATIVE_INDEX_NEXT) { return false; }
+            if self.heap.obj_get_prop_no_ic(proto, next) != val_native_func(self.index_next_id(kind)) { return false; }
         }
         if base != NO_PROTO && self.heap.objs[base].proto_obj != self.object_proto_obj { return false; }
         if proto == NO_PROTO && base == NO_PROTO && self.object_proto_obj == NO_PROTO { return true; }
@@ -4675,7 +4938,7 @@ pub struct VmIsolate {
             }
         } else { src = self.to_object(src); }
         if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-        u32 oid = self.heap.new_object_with_proto(self.iterator_proto(3));
+        u32 oid = self.heap.new_object_with_proto(self.iterator_proto(self.index_proto_kind(method)));
         if self.heap.mem.oom { return JS_UNDEFINED; }
         self.heap.objs[oid].special_kind = OBJ_KIND_INDEX_ITER;
         if let ax = self.heap.ensure_obj_aux(oid) {
@@ -4686,11 +4949,14 @@ pub struct VmIsolate {
         return val_obj(oid);
     }
 
-    fn indexed_next(JsVal recv) -> JsVal {
+    fn indexed_next(JsVal recv, u32 method) -> JsVal {
         if !val_is_obj(recv) || self.heap.objs[val_as_u32(recv)].special_kind != OBJ_KIND_INDEX_ITER {
             self.throw_type_error("Invalid iterator receiver"); return JS_UNDEFINED;
         }
         JsObjectAux* ax = self.heap.objs[val_as_u32(recv)].aux as <JsObjectAux*>;
+        if method != self.index_next_id(self.index_proto_kind(val_as_u32(ax->aux_val2))) {
+            self.throw_type_error("Incompatible iterator receiver"); return JS_UNDEFINED;
+        }
         if ax->aux_val0 == JS_UNDEFINED { return self.iterator_result(JS_UNDEFINED, true); }
         JsVal[2] it; JsVal[2] step;
         it[0] = ax->aux_val0; it[1] = ax->aux_val1;
@@ -5533,68 +5799,6 @@ pub struct VmIsolate {
             }
         }
 
-        // 3c. Native Map / Set / WeakMap / WeakSet methods (set / get / add / has / delete / clear / forEach)
-        if val_is_obj(recv) {
-            JsObject* o = &self.heap.objs[val_as_u32(recv)];
-            if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_SET
-                || o->special_kind == OBJ_KIND_WEAKMAP || o->special_kind == OBJ_KIND_WEAKSET {
-                const SharedModule* m = self.mod as <const SharedModule*>;
-                u32 mid = (o->native_ptr as <usize>) as <u32>;
-                bool is_set = (o->special_kind == OBJ_KIND_SET || o->special_kind == OBJ_KIND_WEAKSET);
-                switch bm_id {
-                    case BM_SET:
-                        if !is_set {
-                            JsVal k = argc >= 1 ? args[0] : JS_UNDEFINED;
-                            JsVal v = argc >= 2 ? args[1] : JS_UNDEFINED;
-                            self.heap.map_set(m, mid, k, v);
-                            return recv;
-                        }
-                    case BM_GET:
-                        if !is_set {
-                            JsVal k = argc >= 1 ? args[0] : JS_UNDEFINED;
-                            return self.heap.map_get(m, mid, k);
-                        }
-                    case BM_ADD:
-                        if is_set {
-                            JsVal k = argc >= 1 ? args[0] : JS_UNDEFINED;
-                            self.heap.map_set(m, mid, k, JS_TRUE);
-                            return recv;
-                        }
-                    case BM_HAS:
-                        JsVal k = argc >= 1 ? args[0] : JS_UNDEFINED;
-                        return val_bool(self.heap.map_has(m, mid, k));
-                    case BM_DELETE:
-                        JsVal k = argc >= 1 ? args[0] : JS_UNDEFINED;
-                        return val_bool(self.heap.map_delete(m, mid, k));
-                    case BM_CLEAR:
-                        self.heap.map_clear(mid);
-                        return JS_UNDEFINED;
-                    case BM_FOREACH:
-                        if argc < 1 || !val_is_func(args[0]) { return JS_UNDEFINED; }
-                        JsVal cb = args[0];
-                        JsVal* regs = self.regs as <JsVal*>;
-                        regs[scratch_base] = recv;
-                        regs[scratch_base + 1] = cb;
-                        u32 cursor = self.heap.maps[mid].first_sequence();
-                        while true {
-                            JsMap* map = &self.heap.maps[mid];
-                            u32 i = map->cursor_index(cursor);
-                            if i >= map->entries_len { break; }
-                            cursor = map->entries[i].sequence + 1;
-                            JsVal[3] cargs;
-                            cargs[0] = is_set ? map->entries[i].key : map->entries[i].val;
-                            cargs[1] = map->entries[i].key;
-                            cargs[2] = recv;
-                            _ = self.call_value_at(cb, argc > 1 ? args[1] : JS_UNDEFINED, &cargs[0], 3, scratch_base + 2);
-                            if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
-                        }
-                        return JS_UNDEFINED;
-                    default:
-                        _ = 0;
-                }
-            }
-        }
-
         // 4. Fallback: resolve method via full prototype/getter/Proxy lookup on any receiver
         if recv != JS_NULL && recv != JS_UNDEFINED {
             const SharedModule* m = self.mod as <const SharedModule*>;
@@ -6106,21 +6310,30 @@ pub struct VmIsolate {
 
     fn iterator_proto(u32 kind) -> u32 {
         if self.iterator_protos[kind] != NO_PROTO { return self.iterator_protos[kind]; }
-        u32 base = kind == 1 ? 5 : 4;
+        u32 base = kind == 1 || kind == 5 ? 5 : 4;
         if self.iterator_protos[base] == NO_PROTO {
             u32 parent = self.heap.new_object_with_proto(self.object_proto_obj);
             if self.heap.mem.oom { return NO_PROTO; }
             self.iterator_protos[base] = parent;
-            self.heap.define_hidden(parent, ATOM_SYM_BIT | (kind == 1 ? SYM_ASYNC_ITERATOR : SYM_ITERATOR), val_native_func(NATIVE_ITER_SELF));
+            self.heap.define_hidden(parent, ATOM_SYM_BIT | (base == 5 ? SYM_ASYNC_ITERATOR : SYM_ITERATOR), val_native_func(NATIVE_ITER_SELF));
         }
+        if kind == base { return self.iterator_protos[base]; }
         u32 oid = self.heap.new_object_with_proto(self.iterator_protos[base]);
         if self.heap.mem.oom { return NO_PROTO; }
         self.iterator_protos[kind] = oid;
-        u32 method = kind == 0 ? NATIVE_GEN_NEXT : (kind == 1 ? NATIVE_ASYNC_GEN_NEXT : (kind == 2 ? NATIVE_RE_ITER_NEXT : NATIVE_INDEX_NEXT));
+        u32 method = kind == 0 ? NATIVE_GEN_NEXT : (kind == 1 ? NATIVE_ASYNC_GEN_NEXT : (kind == 2 ? NATIVE_RE_ITER_NEXT : self.index_next_id(kind)));
         self.primitive_method(oid, method, "next", kind < 2 ? 1 : 0);
         if kind < 2 {
             self.primitive_method(oid, method + 1, "throw", 1);
             self.primitive_method(oid, method + 2, "return", 1);
+        } else {
+            str tag = "Array Iterator";
+            if kind == 2 { tag = "RegExp String Iterator"; }
+            if kind == 6 { tag = "Map Iterator"; }
+            if kind == 7 { tag = "Set Iterator"; }
+            if kind == 8 { tag = "String Iterator"; }
+            u32 atom = self.intern_key_bytes(tag.ptr as <const u8*>, tag.len as <u32>);
+            self.builtin_slot(oid, ATOM_SYM_BIT | SYM_TO_STRING_TAG, self.key_atom_to_val(atom), PROP_CONFIGURABLE);
         }
         return oid;
     }
@@ -7144,6 +7357,7 @@ pub struct VmIsolate {
     // ─── Core VM Execution Loop ───────────────────────────────────────────────
 
     pub fn run() -> JsVal {
+        defer self.finish_job();
         const SharedModule* m = self.mod as <const SharedModule*>;
         const FnProto* fp = &m->protos[m->entry_proto];
         u32 run_base = self.reg_sp == 0 ? 0u : (self.reg_sp + 16u);
@@ -8247,20 +8461,8 @@ pub struct VmIsolate {
                     JsVal va = R[(ins >> 16) & 0xFFu];
                     u8 mode = ((ins >> 24) & 0xFFu) as <u8>;
                     if mode == 2 {
-                        // `.size` on Map / Set (with full property/getter fallback for Blob/FormData/etc.)
-                        if val_is_obj(va) {
-                            JsObject* o = &self.heap.objs[val_as_u32(va)];
-                            if o->special_kind == OBJ_KIND_MAP || o->special_kind == OBJ_KIND_SET {
-                                u32 mid = (o->native_ptr as <usize>) as <u32>;
-                                R[a] = val_i32(self.heap.maps[mid].size as <i32>);
-                            } else {
-                                u32 satom = self.intern_key_bytes("size".ptr as <const u8*>, 4);
-                                R[a] = self.get_prop_full(va, satom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
-                            }
-                        } else {
-                            u32 satom = self.intern_key_bytes("size".ptr as <const u8*>, 4);
-                            R[a] = self.get_prop_full(va, satom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
-                        }
+                        u32 size = self.intern_key_bytes("size".ptr as <const u8*>, 4);
+                        R[a] = self.get_prop_full(va, size, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     } else if mode == 1 {
                         if val_is_typed(va) && self.typed_proto_obj == NO_PROTO {
                             JsTypedArray* t = &self.heap.typeds[val_as_u32(va)];
@@ -8407,59 +8609,23 @@ pub struct VmIsolate {
                         R[a] = val_arr(out_id);
                     }
 
-                case OP_NEW_MAP:
-                    u32 mp = self.ensure_map_proto();
-                    u32 oid = self.heap.new_map_obj(false);
+                case OP_NEW_MAP, OP_NEW_SET:
+                    bool is_map = op == OP_NEW_MAP;
+                    u32 proto = self.ensure_collection_proto(is_map);
+                    JsVal src = ((ins >> 24) & 0xFFu) != 0 ? R[(ins >> 16) & 0xFFu] : JS_UNDEFINED;
+                    u32 oid = self.heap.new_map_obj(!is_map);
                     if !self.heap.mem.oom {
-                        self.heap.objs[oid].proto_obj = mp;
-                    }
-                    if !self.heap.mem.oom && ((ins >> 24) & 0xFFu) != 0 {
-                        JsVal init_v = R[(ins >> 16) & 0xFFu];
-                        u32 mid = (self.heap.objs[oid].native_ptr as <usize>) as <u32>;
-                        if val_is_arr(init_v) {
-                            u32 aid = val_as_u32(init_v);
-                            u32 n = self.heap.arrs[aid].len;
-                            for (u32 i = 0; i < n; i++) {
-                                JsVal pair = self.heap.arrs[aid].get(i);
-                                if val_is_arr(pair) {
-                                    JsArray* pa = &self.heap.arrs[val_as_u32(pair)];
-                                    JsVal pk = pa->get(0);
-                                    JsVal pv = pa->get(1);
-                                    self.heap.map_set(m, mid, pk, pv);
-                                }
+                        self.heap.objs[oid].proto_obj = proto;
+                        R[a] = val_obj(oid);
+                        if src != JS_NULL && src != JS_UNDEFINED {
+                            u32 atom = self.intern_key_bytes(is_map ? "set".ptr as <const u8*> : "add".ptr as <const u8*>, 3);
+                            JsVal adder = self.get_prop_full(R[a], atom, self.reg_sp + 8);
+                            if !self.has_exception && !self.heap.mem.oom {
+                                if !self.callable(adder) { self.throw_type_error("Invalid collection adder"); }
+                                else { _ = self.collect_items(R[a], src, adder, is_map, false); }
                             }
                         }
                     }
-                    R[a] = val_obj(oid);
-
-                case OP_NEW_SET:
-                    u32 sp = self.ensure_set_proto();
-                    u32 oid = self.heap.new_map_obj(true);
-                    if !self.heap.mem.oom {
-                        self.heap.objs[oid].proto_obj = sp;
-                    }
-                    if !self.heap.mem.oom && ((ins >> 24) & 0xFFu) != 0 {
-                        JsVal init_v = R[(ins >> 16) & 0xFFu];
-                        u32 mid = (self.heap.objs[oid].native_ptr as <usize>) as <u32>;
-                        if val_is_arr(init_v) {
-                            u32 aid = val_as_u32(init_v);
-                            u32 n = self.heap.arrs[aid].len;
-                            for (u32 i = 0; i < n; i++) {
-                                self.heap.map_set(m, mid, self.heap.arrs[aid].get(i), JS_TRUE);
-                            }
-                        } else if val_is_str(init_v) {
-                            const u8*? sp = null; u32 sl = 0;
-                            self.get_str_slice(init_v, &sp, &sl);
-                            u32 i = 0;
-                            while i < sl && !self.heap.mem.oom {
-                                u32 start = i;
-                                _ = utf8_next(sp as <const u8*>, sl, &i);
-                                JsVal ch = val_local_str(self.heap.new_local_str(&sp[start], i - start));
-                                self.heap.map_set(m, mid, ch, JS_TRUE);
-                            }
-                        }
-                    }
-                    R[a] = val_obj(oid);
 
                 case OP_TO_STR:
                     R[a] = self.coerce_string(R[(ins >> 16) & 0xFFu]);

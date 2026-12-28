@@ -55,6 +55,9 @@ enum {
     XJS_SET_VALUES, XJS_SET_KEYS, XJS_SET_ENTRIES,
     XJS_TYPED_VALUES, XJS_TYPED_KEYS, XJS_TYPED_ENTRIES
 };
+void xjs_install_collection_proto(XjsVm *vm, XjsVal proto, uint8_t kind);
+bool xjs_can_hold_weakly(XjsVm *vm, XjsVal key);
+void xjs_keep_during_job(XjsVm *vm, XjsVal target);
 XjsVal xjs_iterator_builtin(uint8_t mode);
 XjsVal xjs_register_eval(XjsVm *vm, XjsNativeFn fn);
 XjsVal xjs_promise_resolver(XjsVal promise, bool reject);
