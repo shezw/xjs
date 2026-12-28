@@ -1162,6 +1162,25 @@ pub fn xjs_instanceof(XjsVm*? vm_opt, XjsVal obj, XjsVal ctor) -> bool {
 }
 
 pub fn xjs_array_from_builtin() -> XjsVal { return val_native_func(NATIVE_ARRAY_FROM); }
+pub fn xjs_iteration_poll(XjsVm*? vm_opt) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.iteration_poll();
+}
+
+pub fn xjs_iterator_result(XjsVm*? vm_opt, XjsVal value, bool done) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.iterator_result(value, done);
+}
+
+pub fn xjs_iterator_prototype(XjsVm*? vm_opt, u8 kind) -> XjsVal {
+    if vm_opt == null || (kind != 4 && kind != 5 && kind != 9 && kind != 10) { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    u32 oid = vm->iso.iterator_proto(kind as <u32>);
+    return vm->iso.heap.mem.oom ? JS_UNDEFINED : val_obj(oid);
+}
+
 pub fn xjs_iterator_builtin(u8 mode) -> XjsVal {
     if mode <= 3 { return val_native_func(NATIVE_ITER_VALUES + (mode as <u32>)); }
     return mode < 13 ? val_native_func(NATIVE_MAP_ITER + (mode as <u32>) - 4) : JS_UNDEFINED;

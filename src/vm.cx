@@ -109,6 +109,7 @@ let u32 NATIVE_SYMBOL_PRIMITIVE = 245;
 pub let u32 NATIVE_MAP_ITER = 246;
 let u32 NATIVE_SET_ITER = 249;
 let u32 NATIVE_TYPED_ITER = 252;
+let u32 NATIVE_ASYNC_ITER_SELF = 325;
 let u32 NATIVE_MAP_NEXT = 322;
 let u32 NATIVE_SET_NEXT = 323;
 let u32 NATIVE_STRING_NEXT = 324;
@@ -239,7 +240,7 @@ pub struct VmIsolate {
     u32                  regexp_proto_obj = 0xFFFFFFFFu;
     u32                  reflect_obj = 0xFFFFFFFFu;
     u32[3]               function_kinds; // async, generator, async generator
-    u32[9]               iterator_protos; // generators, matchAll, array, sync/async bases, Map, Set, String
+    u32[11]              iterator_protos; // generators, matchAll, array, sync/async bases, Map, Set, String, wrapper, helper
     u32                  regexp_class = 0xFFFFFFFFu;
     void*?               regexp_driver = null;
     u32                  date_proto_obj = 0xFFFFFFFFu;
@@ -274,7 +275,7 @@ pub struct VmIsolate {
         self.heap.init_with_mem(mem_cfg);
         self.regexp_driver = xjs_rx_default();
         self.regexp_class = NO_CLASS;
-        for (u32 i = 0; i < 9; i++) { self.iterator_protos[i] = NO_PROTO; }
+        for (u32 i = 0; i < 11; i++) { self.iterator_protos[i] = NO_PROTO; }
         for (u32 i = 0; i < 3; i++) { self.function_kinds[i] = NO_PROTO; }
         self.mut_mod = null;
         for (u32 i = 0; i < self.heap.classes_len; i++) { self.init_error_proto(i); }
@@ -551,7 +552,7 @@ pub struct VmIsolate {
         }
         if self.regexp_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.regexp_proto_obj)); }
         if self.reflect_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.reflect_obj)); }
-        for (u32 i = 0; i < 9; i++) {
+        for (u32 i = 0; i < 11; i++) {
             if self.iterator_protos[i] != NO_PROTO { self.heap.gc_mark_val(val_obj(self.iterator_protos[i])); }
         }
         if self.date_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.date_proto_obj)); }
@@ -3249,6 +3250,24 @@ pub struct VmIsolate {
         return self.get_prop_full(src, self.val_to_key_atom(val_num(i as <f64>)), self.reg_sp + 8);
     }
 
+    // Native loops may never hit a bytecode back edge. Check for a host
+    // interrupt and collect dead results while inputs are in traced slots.
+    fn iteration_poll() -> bool {
+        if self.has_exception || self.has_error || self.heap.mem.oom { return false; }
+        if let cb = self.interrupt_fn {
+            self.interrupt_tick += 1;
+            if (self.interrupt_tick & 4095u) == 0 && cb(self.interrupt_opaque) != 0 {
+                self.has_error = true;
+                self.throw_type_error("interrupted");
+                return false;
+            }
+        }
+        if self.heap.alloc_since_gc >= self.heap.gc_threshold {
+            self.run_gc(self.reg_sp, NO_CLOSURE, JS_UNDEFINED);
+        }
+        return !self.heap.mem.oom;
+    }
+
     // Iterate constructors, fromEntries and groupBy with the same closing
     // rules as for-of. The target and callback stay rooted across user code.
     fn collect_items(JsVal target, JsVal src, JsVal callback, bool pairs, bool group) -> JsVal {
@@ -3324,9 +3343,7 @@ pub struct VmIsolate {
                 self.has_exception = true; self.exception_val = it[11];
                 break;
             }
-            if self.heap.alloc_since_gc >= self.heap.gc_threshold && !self.heap.mem.oom {
-                self.run_gc(self.reg_sp, NO_CLOSURE, JS_UNDEFINED);
-            }
+            if !self.iteration_poll() { break; }
         }
         return target;
     }
@@ -3433,6 +3450,7 @@ pub struct VmIsolate {
                 if method == SET_DISJOINT && found { return JS_FALSE; }
                 if method == SET_DIFFERENCE && found { _ = self.heap.map_delete(m, out, r[11]); }
                 if method == SET_INTERSECTION && found { self.heap.map_set(m, out, r[11], JS_TRUE); }
+                if !self.iteration_poll() { break; }
             }
         } else {
             if method != SET_UNION && method != SET_SYMMETRIC && !self.heap.mem.oom {
@@ -3458,9 +3476,7 @@ pub struct VmIsolate {
                         else { self.heap.map_set(m, out, k, JS_TRUE); }
                     }
                 }
-                if self.heap.alloc_since_gc >= self.heap.gc_threshold && !self.heap.mem.oom {
-                    self.run_gc(self.reg_sp, NO_CLOSURE, JS_UNDEFINED);
-                }
+                if !self.iteration_poll() { break; }
             }
         }
         return r[10];
@@ -3508,6 +3524,7 @@ pub struct VmIsolate {
                     params[1] = mp->entries[i].key;
                     params[2] = recv;
                     _ = self.call_value_at(key, arg, &params[0], 3, self.reg_sp + 8);
+                    if !self.iteration_poll() { break; }
                 }
                 return JS_UNDEFINED;
             case 7, 8:
@@ -3535,7 +3552,7 @@ pub struct VmIsolate {
         if native_id >= NATIVE_GEN_NEXT && native_id < NATIVE_ASYNC_GEN_NEXT + 3 {
             return self.generator_request(native_id, this_v, argc > 0 ? args[0] : JS_UNDEFINED);
         }
-        if native_id == NATIVE_ITER_SELF { return this_v; }
+        if native_id == NATIVE_ITER_SELF || native_id == NATIVE_ASYNC_ITER_SELF { return this_v; }
         if (native_id >= NATIVE_ITER_VALUES && native_id <= NATIVE_ITER_STRING) ||
            (native_id >= NATIVE_MAP_ITER && native_id <= NATIVE_TYPED_ITER + 2) {
             return self.index_iterator(this_v, native_id);
@@ -6315,12 +6332,15 @@ pub struct VmIsolate {
             u32 parent = self.heap.new_object_with_proto(self.object_proto_obj);
             if self.heap.mem.oom { return NO_PROTO; }
             self.iterator_protos[base] = parent;
-            self.heap.define_hidden(parent, ATOM_SYM_BIT | (base == 5 ? SYM_ASYNC_ITERATOR : SYM_ITERATOR), val_native_func(NATIVE_ITER_SELF));
+            self.heap.define_hidden(parent, ATOM_SYM_BIT | (base == 5 ? SYM_ASYNC_ITERATOR : SYM_ITERATOR),
+                    self.native_method(base == 5 ? NATIVE_ASYNC_ITER_SELF : NATIVE_ITER_SELF,
+                                       base == 5 ? "[Symbol.asyncIterator]" : "[Symbol.iterator]", 0));
         }
         if kind == base { return self.iterator_protos[base]; }
         u32 oid = self.heap.new_object_with_proto(self.iterator_protos[base]);
         if self.heap.mem.oom { return NO_PROTO; }
         self.iterator_protos[kind] = oid;
+        if kind >= 9 { return oid; } // Iterator.from wrapper and helper methods are installed by the host.
         u32 method = kind == 0 ? NATIVE_GEN_NEXT : (kind == 1 ? NATIVE_ASYNC_GEN_NEXT : (kind == 2 ? NATIVE_RE_ITER_NEXT : self.index_next_id(kind)));
         self.primitive_method(oid, method, "next", kind < 2 ? 1 : 0);
         if kind < 2 {

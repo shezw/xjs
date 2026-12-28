@@ -643,6 +643,46 @@ static int stop_loop(void *opaque) {
     return 1;
 }
 
+static void test_native_iterator_budget(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    const char *scripts[] = {
+        ("Iterator.from({i:0,next(){return this.i<150000?{value:this.i++,done:false}:{done:true};}})"
+         ".map(x=>x+1).filter(x=>!(x&1)).reduce((a,b)=>a+b,0)"),
+        "new Uint8Array(200000).values().drop(199999).toArray().length",
+        "Iterator.zip([new Uint8Array(60000),new Set([2,3])],{mode:'longest'}).reduce((n,row)=>n+1,0)"
+    };
+    const double expected[] = {5625075000.0, 1, 60000};
+    for (size_t i = 0; i < sizeof(scripts) / sizeof(scripts[0]); i++) {
+        XjsVal result;
+        assert(xjs_eval(vm, scripts[i], strlen(scripts[i]), &result) == XJS_OK);
+        assert(xjs_is_number(result) && xjs_as_f64(result) == expected[i]);
+    }
+
+    /* The callback contains no backward branch. Interruption and GC must
+       work without waiting for one in the bytecode interpreter. */
+    int interrupted = 0;
+    xjs_set_interrupt_handler(vm, stop_loop, &interrupted);
+    const char *loop = "new Uint8Array(200000).values().forEach(()=>{});";
+    assert(xjs_eval(vm, loop, strlen(loop), NULL) == XJS_ERR_EXCEPTION);
+    assert(interrupted == 1);
+    xjs_clear_exception(vm);
+    xjs_set_interrupt_handler(vm, NULL, NULL);
+    XjsVal result;
+    const char *after = "Iterator.from([3,4]).reduce((a,b)=>a+b)";
+    assert(xjs_eval(vm, after, strlen(after), &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 7);
+    XjsStats stats;
+    xjs_stats(vm, &stats);
+    assert(stats.gc_runs && !stats.oom_triggered && ta.peak_bytes <= cfg.memory_limit);
+    printf("[c_host_test] Native iteration peak=%zu B collections=%u\n", ta.peak_bytes, stats.gc_runs);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+}
+
 static XjsVal check_log(XjsVm *vm, void *opaque, XjsVal receiver, int argc, const XjsVal *args) {
     (void)vm;
     (void)receiver;
@@ -1408,6 +1448,7 @@ int main(int argc, char **argv) {
     test_weak_collections();
     test_gc_mark_oom();
     test_object_integrity();
+    test_native_iterator_budget();
     test_object_churn();
     for (int interpreter = 0; interpreter <= 1; ++interpreter) {
         test_persistent_declarations(interpreter);

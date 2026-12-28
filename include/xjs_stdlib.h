@@ -58,6 +58,10 @@ enum {
 void xjs_install_collection_proto(XjsVm *vm, XjsVal proto, uint8_t kind);
 bool xjs_can_hold_weakly(XjsVm *vm, XjsVal key);
 void xjs_keep_during_job(XjsVm *vm, XjsVal target);
+enum { XJS_ITER_BASE = 4, XJS_ASYNC_BASE = 5, XJS_ITER_WRAP = 9, XJS_ITER_HELPER = 10 };
+bool xjs_iteration_poll(XjsVm *vm);
+XjsVal xjs_iterator_result(XjsVm *vm, XjsVal value, bool done);
+XjsVal xjs_iterator_prototype(XjsVm *vm, uint8_t kind);
 XjsVal xjs_iterator_builtin(uint8_t mode);
 XjsVal xjs_register_eval(XjsVm *vm, XjsNativeFn fn);
 XjsVal xjs_promise_resolver(XjsVal promise, bool reject);

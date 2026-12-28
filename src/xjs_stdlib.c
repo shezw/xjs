@@ -2097,6 +2097,8 @@ static XjsVal fn_decodeURI_impl(XjsVm *vm, void *ud, XjsVal this_v, int argc, co
 
 /* ─── WeakMap, WeakSet, WeakRef, FinalizationRegistry, Map, Set ─────────── */
 
+#include "xjs_iterator.inc"
+
 static XjsVal fn_collection_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)self;
     uint8_t kind = (uint8_t)(uintptr_t)ud;
@@ -2525,6 +2527,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_set_builtin_global(vm, "Date", date_ctor);
 
     /* Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry */
+    install_iterators(vm);
     install_collection(vm, obj_proto, "Map", XJS_OBJ_MAP, XJS_PROTO_MAP);
     install_collection(vm, obj_proto, "Set", XJS_OBJ_SET, XJS_PROTO_SET);
     install_collection(vm, obj_proto, "WeakMap", XJS_OBJ_WEAKMAP, XJS_PROTO_WEAKMAP);

@@ -491,6 +491,35 @@ int main(void) {
         "return [closed,err,calls,m.size,m.get(3)].join('|');})()",
         "true|4|1|17|7");
 
+    run_check(vm, "Iterator chaining across GC",
+        "(function(){const xs=Iterator.from([1,2,3]).map((v,i)=>{collectNow();return {v,i};})"
+        ".filter(x=>{collectNow();return x.v!==2;}).flatMap(x=>[x.v,x.i]);"
+        "return xs.drop(1).take(3).join();})()",
+        "0,3,2");
+
+    run_check(vm, "Nested iterator closing and error precedence",
+        "(function(){let log='';"
+        "function* src(){try{yield 1;yield 2;}finally{collectNow();log+='s';throw Error('outer');}}"
+        "function* inner(v){try{yield v;yield v+1;}finally{collectNow();log+='i';throw Error('inner');}}"
+        "const it=src().flatMap(inner);const n=it.next().value;let error;"
+        "try{it.return();}catch(e){error=e.message;}"
+        "return [n,log,error,it.next().done].join('|');})()",
+        "1|is|inner|true");
+
+    run_check(vm, "Iterator zip and zipKeyed modes",
+        "(function(){function* values(){collectNow();yield 1;collectNow();yield 2;}"
+        "const rows=Iterator.zipKeyed({a:values(),b:[9],c:undefined},{mode:'longest',padding:{b:5}}).toArray();"
+        "let strict;try{Iterator.zip([values(),[1]],{mode:'strict'}).toArray();}catch(e){strict=e.name;}"
+        "return [Object.getPrototypeOf(rows[0])===null,JSON.stringify(rows),strict].join('|');})()",
+        "true|[{\"a\":1,\"b\":9},{\"a\":2,\"b\":5}]|TypeError");
+
+    run_check(vm, "Iterator windows, chunks and terminal helpers",
+        "(function(){const xs=Iterator.concat([1,2],[3,4,5]).windows(3).toArray();"
+        "const cs=[1,2,3].values().chunks(2).toArray();"
+        "return [xs.map(x=>x.join('')).join(),cs.map(x=>x.join('')).join(),[1,NaN].values().includes(NaN),"
+        "Iterator.from('ab').find(x=>x==='b')].join('|');})()",
+        "123,234,345|12,3|true|b");
+
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"
         "var st = new Set([1, 2, 2, 3]);"
