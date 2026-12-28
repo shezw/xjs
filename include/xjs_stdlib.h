@@ -20,16 +20,28 @@ void xjs_install_stdlib(XjsVm *vm);
 /* Internal hook installed by xjs_stdlib_extra.c (RegExp + ArrayBuffer/TypedArrays/DataView). */
 void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto);
 
+static inline XjsVal xjs_stdlib_ctor(XjsVm *vm, const char *name, uint8_t length, XjsNativeFn fn, void *ud) {
+    return xjs_native_info(vm, xjs_new_native_ctor(vm, fn, ud, name), name, length);
+}
+
 /* Share ECMAScript conversions and descriptor checks with the standalone VM. */
+bool xjs_is_arguments(XjsVm *vm, XjsVal value);
 bool xjs_is_constructor(XjsVm *vm, XjsVal value);
+XjsVal xjs_typed_from_items(XjsVm *vm, uint8_t kind, XjsVal src);
 XjsVal xjs_array_from_builtin(void);
 enum { XJS_ITER_VALUES, XJS_ITER_KEYS, XJS_ITER_ENTRIES, XJS_ITER_STRING };
 XjsVal xjs_iterator_builtin(uint8_t mode);
+XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool typed_only);
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
+XjsVal xjs_string_trim(XjsVm *vm, XjsVal text, bool start, bool end);
+XjsVal xjs_string_concat(XjsVm *vm, XjsVal recv, int argc, const XjsVal *argv);
+XjsVal xjs_string_well_formed(XjsVm *vm, XjsVal text, bool replace);
 XjsVal xjs_coerce_string(XjsVm *vm, XjsVal value);
 double xjs_coerce_number(XjsVm *vm, XjsVal value);
 bool xjs_to_boolean(XjsVm *vm, XjsVal value);
 XjsVal xjs_symbol_builtin(void);
+XjsVal xjs_reflect_get(XjsVm *vm, XjsVal target, XjsVal key, XjsVal receiver);
+bool xjs_reflect_set(XjsVm *vm, XjsVal target, XjsVal key, XjsVal value, XjsVal receiver);
 XjsVal xjs_define_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal desc, bool reflect);
 
 /* RegExp helpers used by String.prototype.{match, matchAll, replace, replaceAll, search, split}. */

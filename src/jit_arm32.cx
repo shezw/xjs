@@ -450,7 +450,7 @@ pub struct JitArm32State {
     }
 
     fn check_callable(const FnProto* fp, const u32* code) -> bool {
-        if (fp->flags & (~FN_FLAG_STRICT)) != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
+        if (fp->flags & (~(FN_FLAG_STRICT | FN_METADATA))) != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
         bool wrote = false;
         u32 written_uv = 0xFFFFFFFFu;
         for (u32 i = 0; i < fp->code_len; i++) {

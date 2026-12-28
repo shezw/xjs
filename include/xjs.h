@@ -152,6 +152,9 @@ void     *xjs_get_native_ptr(XjsVm *vm, XjsVal obj, uint16_t expected_class_id);
 
 /* Create a JS-callable function value wrapping a C callback. */
 XjsVal    xjs_new_native_function(XjsVm *vm, XjsNativeFn fn, void *user_data);
+/* Set the initial non-enumerable name and length before publishing a native
+ * function or constructor. Returns the same value for inline registration. */
+XjsVal    xjs_native_info(XjsVm *vm, XjsVal fn, const char *name, uint8_t length);
 
 /* ─── Promises & Host-Driven Microtask Queue (Phase 3A) ─────────────────── */
 /* Host creates a pending Promise (e.g. Aster fetch/timer), resolves or rejects
@@ -191,6 +194,7 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_OBJ_GEN      11u
 #define XJS_OBJ_EXOTIC   12u
 #define XJS_OBJ_BOXED_STRING 15u
+#define XJS_OBJ_BOXED_PRIMITIVE 16u
 
 /* Builtin prototype slot IDs for xjs_set_builtin_proto */
 #define XJS_PROTO_OBJECT   0
@@ -206,6 +210,10 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_PROTO_SET      10
 /* Per-kind prototypes, in the same order as xjs_typed_kind (0..12). */
 #define XJS_PROTO_TYPED_KIND(kind) (11 + (kind))
+#define XJS_PROTO_ASYNC_FUNCTION 24
+#define XJS_PROTO_GENERATOR_FUNCTION 25
+#define XJS_PROTO_ASYNC_GENERATOR_FUNCTION 26
+#define XJS_PROTO_BOOLEAN 27
 
 /* External GC root pinning (for C ref-counted handles such as QuickJS JS_DupValue/JS_FreeValue) */
 void      xjs_pin(XjsVm *vm, XjsVal val);
@@ -237,6 +245,7 @@ uint16_t  xjs_obj_get_class_id(XjsVm *vm, XjsVal obj);
 
 /* Constructors, Classes & Builtin Prototypes */
 XjsVal    xjs_new_native_ctor(XjsVm *vm, XjsNativeFn fn, void *user_data, const char *name);
+/* Passing undefined before publication omits the public prototype property. */
 void      xjs_class_set_proto(XjsVm *vm, XjsVal cls_val, XjsVal proto_obj);
 XjsVal    xjs_class_get_proto(XjsVm *vm, XjsVal cls_val);
 void      xjs_set_builtin_proto(XjsVm *vm, int which, XjsVal proto_obj);

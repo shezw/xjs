@@ -23,7 +23,7 @@ pub let u8 OP_SUB           = 6;   // R[A] = R[B] - R[C]
 pub let u8 OP_MUL           = 7;   // R[A] = R[B] * R[C]
 pub let u8 OP_DIV           = 8;   // R[A] = R[B] / R[C]
 pub let u8 OP_MOD           = 9;   // R[A] = R[B] % R[C]
-pub let u8 OP_ADDI          = 10;  // Numeric increment or subtraction, ToNumber(R[B]) + (i8)C
+pub let u8 OP_ADDI          = 10;  // ++/--. B holds the old ToNumeric value when A != B.
 pub let u8 OP_NEG           = 11;  // R[A] = -R[B]
 pub let u8 OP_NOT           = 12;  // R[A] = !truthy(R[B])
 
@@ -300,6 +300,12 @@ pub let u16 FN_FLAG_ARROW     = 8;
 pub let u16 FN_FLAG_HAS_ARGS  = 16;
 pub let u16 FN_FLAG_STRICT    = 32;
 pub let u16 FN_FLAG_MODULE    = 64; // The entry returns module evaluation, not a script value.
+
+// Only the low seven bits affect frame layout and dispatch. Retain the
+// arity consumed by rest packing, and encode an earlier first default as
+// index + 1. Zero is the original XJB encoding (length == arity).
+pub let u16 FN_FLAG_METHOD    = 128;
+pub let u16 FN_METADATA       = 0xFF80;
 
 pub struct FnProto {
     u32  name_atom = 0;

@@ -58,6 +58,7 @@ pub let u8 OBJ_KIND_EXOTIC   = 12;
 pub let u8 OBJ_KIND_RE_ITER  = 13;
 pub let u8 OBJ_KIND_INDEX_ITER = 14;
 pub let u8 OBJ_KIND_BOXED_STRING = 15;
+pub let u8 OBJ_KIND_BOXED_PRIMITIVE = 16;
 
 pub let u8 PROP_WRITABLE     = 1;
 pub let u8 PROP_ENUMERABLE   = 2;
@@ -108,8 +109,17 @@ pub struct HostNativeEntry {
     void*?           user_data = null;
     u32              prop_obj = 0xFFFFFFFFu;
     u8               is_ctor = 0;
-    u8               pad0 = 0;
-    u16              pad1 = 0;
+    u8               length = 0;
+    u16              name_atom = 65535;
+}
+
+// Native IDs below HOST_NATIVE_BASE are sparse, shared VM opcodes. Keep
+// mutable properties per isolate, only for builtins it actually exposes.
+pub struct BuiltinEntry {
+    u32 prop_obj = 0xFFFFFFFFu;
+    u32 name_atom = 0xFFFFFFFFu;
+    u16 id = 0;
+    u8 length = 0;
 }
 
 pub struct JsPropDesc {
@@ -185,6 +195,7 @@ pub struct JsArray {
     u8       indexed_props = 0; // rare own descriptors in prop_obj
     u8       fixed_length = 0;
     u32      next_free = 0xFFFFFFFFu;
+    u8       arguments_object = 0;
 
     const fn has(u32 idx) -> bool {
         return idx < self.len && self.data[idx] != JS_HOLE_V;
@@ -255,7 +266,7 @@ pub struct JsClass {
     u8       is_builtin_error = 0;
     u8       gc_mark = 0;
     u8       gc_alive = 0;
-    u8       pad = 0;
+    u8       no_prototype = 0;
 }
 
 pub struct PromiseReaction {
@@ -585,6 +596,9 @@ pub struct IsolateHeap {
     HostClassEntry*?  host_classes = null;
     u16               host_class_count = 0;
     u16               host_class_cap = 0;
+    BuiltinEntry*?    builtins = null;
+    u32               builtins_count = 0;
+    u32               builtins_cap = 0;
     HostNativeEntry*? host_natives = null;
     u32               host_native_count = 0;
     u32               host_native_cap = 0;
@@ -659,6 +673,7 @@ pub struct IsolateHeap {
         self.latoms = null; self.latoms_len = 0; self.latoms_cap = 0;
         self.latom_ht = null; self.latom_ht_cap = 0;
         self.host_classes = null; self.host_class_count = 0; self.host_class_cap = 0;
+        self.builtins = null; self.builtins_count = 0; self.builtins_cap = 0;
         self.host_natives = null; self.host_native_count = 0; self.host_native_cap = 0;
         self.proto_props = null; self.proto_props_cap = 0;
         self.symbols = null; self.symbols_len = 0; self.symbols_cap = 0;
@@ -865,6 +880,10 @@ pub struct IsolateHeap {
             self.mem.free_sized(hc as <void*>, (self.host_class_cap as <usize>) * sizeof<HostClassEntry>());
             self.host_classes = null; self.host_class_cap = 0;
         }
+        if let builtins = self.builtins {
+            self.mem.free_sized(builtins as <void*>, (self.builtins_cap as <usize>) * sizeof<BuiltinEntry>());
+            self.builtins = null; self.builtins_cap = 0; self.builtins_count = 0;
+        }
         if let hn = self.host_natives {
             self.mem.free_sized(hn as <void*>, (self.host_native_cap as <usize>) * sizeof<HostNativeEntry>());
             self.host_natives = null; self.host_native_cap = 0;
@@ -915,6 +934,26 @@ pub struct IsolateHeap {
         self.host_classes[self.host_class_count as <u32>] = hostClass;
         self.host_class_count = id;
         return id;
+    }
+
+    fn builtin_entry(u32 id, bool create) -> BuiltinEntry*? {
+        for (u32 i = 0; i < self.builtins_count; i++) {
+            if self.builtins[i].id == id { return &self.builtins[i]; }
+        }
+        if !create { return null; }
+        if self.builtins_count == self.builtins_cap {
+            u32 cap = self.builtins_cap == 0 ? 16 : self.builtins_cap * 2;
+            if let p = self.mem.realloc_sized(self.builtins as <void*>, (self.builtins_cap as <usize>) * sizeof<BuiltinEntry>(), (cap as <usize>) * sizeof<BuiltinEntry>()) {
+                self.builtins = p as <BuiltinEntry*>;
+                self.builtins_cap = cap;
+            } else { return null; }
+        }
+        BuiltinEntry item;
+        item.id = id as <u16>;
+        u32 idx = self.builtins_count;
+        self.builtins[idx] = item;
+        self.builtins_count += 1;
+        return &self.builtins[idx];
     }
 
     fn register_host_native(HostNativeFn fn_ptr, void*? user_data) -> u32 {
@@ -1337,10 +1376,12 @@ pub struct IsolateHeap {
         if slot < 0 || self.mem.oom || self.hide_inline(oid, atom, slot) { return; }
         if let d = self.obj_upsert_desc(oid, atom) {
             d->flags = PROP_WRITABLE | PROP_CONFIGURABLE;
+            d->getter = JS_UNDEFINED;
+            d->setter = JS_UNDEFINED;
         }
     }
 
-    fn obj_define_accessor(u32 obj_id, u32 atom_id, bool is_setter, JsVal fn_val) {
+    fn obj_define_accessor(u32 obj_id, u32 atom_id, bool is_setter, JsVal fn_val, bool enumerable = true) {
         if obj_id >= self.objs_len { return; }
         // Ensure shape slot exists so key appears in property enumeration
         JsObject* o = &self.objs[obj_id];
@@ -1353,7 +1394,12 @@ pub struct IsolateHeap {
             }
         }
         if let d = self.obj_upsert_desc(obj_id, atom_id) {
-            d->flags = (d->flags | PROP_ACCESSOR) & (~PROP_DELETED);
+            if (d->flags & PROP_ACCESSOR) == 0 {
+                d->getter = JS_UNDEFINED;
+                d->setter = JS_UNDEFINED;
+            }
+            d->flags = PROP_ACCESSOR | PROP_CONFIGURABLE;
+            if enumerable { d->flags |= PROP_ENUMERABLE; }
             if is_setter { d->setter = fn_val; }
             else         { d->getter = fn_val; }
             if let ax = self.objs[obj_id].aux { ax->has_accessor = 1; }
@@ -1465,6 +1511,11 @@ pub struct IsolateHeap {
                     }
                     return self.host_natives[hidx].prop_obj;
                 }
+            } else if nid < HOST_NATIVE_BASE {
+                if let info = self.builtin_entry(nid, create) {
+                    if info->prop_obj == NO_PROTO && create { info->prop_obj = self.new_object_with_proto(fn_proto); }
+                    return info->prop_obj;
+                }
             }
             return NO_PROTO;
         }
@@ -1537,7 +1588,7 @@ pub struct IsolateHeap {
         }
         JsArray* a = &self.arrs[id];
         a->len = 0; a->cap = 0; a->data = null; a->prop_obj = NO_PROTO;
-        a->indexed_props = 0; a->fixed_length = 0; a->joining = 0;
+        a->indexed_props = 0; a->fixed_length = 0; a->joining = 0; a->arguments_object = 0;
         a->gc_state = SLOT_LIVE; a->next_free = FREE_NONE;
         if init_cap > 0 {
             if let dp = self.mem.alloc((init_cap as <usize>) * sizeof<JsVal>()) {
@@ -2793,6 +2844,9 @@ pub struct IsolateHeap {
         // Trace Symbols descriptions, host native prop objects, and external C host GC pins!
         for (u32 s = 0; s < self.symbols_len; s++) {
             self.gc_mark_val(self.symbols[s].desc);
+        }
+        for (u32 i = 0; i < self.builtins_count; i++) {
+            if self.builtins[i].prop_obj != NO_PROTO { self.gc_mark_val(val_obj(self.builtins[i].prop_obj)); }
         }
         for (u32 hn = 0; xjs_runtime_only() == 0 && hn < self.host_native_count; hn++) {
             if self.host_natives[hn].prop_obj != NO_PROTO {

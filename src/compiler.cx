@@ -272,6 +272,7 @@ struct FuncScope {
     bool          is_derived_ctor = false;
     bool          static_method = false;
     bool          class_initializer = false;
+    bool          in_params = false;
     u32           module_slot = 0; // 1-based for module bodies, zero in nested functions
     u32           ctor_init_reg = 0xFFFFFFFFu;
 
@@ -303,9 +304,13 @@ struct FuncScope {
     u32           loop_depth = 0;
     u8            handler_depth = 0;
     bool          in_body = false;
+    u32           anonymous_start = 0;
+    u32           anonymous_end = 0;
+    u32           anonymous_proto = 0;
 
     fn reset(u32 pidx, u32 satom, u32 sup_atom, u8 ar) {
         self.proto_idx = pidx;
+        self.anonymous_end = 0;
         self.self_atom = satom;
         self.self_referenced = false;
         self.super_atom = sup_atom;
@@ -318,6 +323,7 @@ struct FuncScope {
         self.is_derived_ctor = false;
         self.static_method = false;
         self.class_initializer = false;
+        self.in_params = false;
         self.module_slot = 0;
         self.ctor_init_reg = 0xFFFFFFFFu;
         self.code_len = 0;
@@ -1139,12 +1145,12 @@ pub struct Compiler {
         p->code_len = self.mod->code_len - code_off;
         p->upval_base = uv_base;
         p->upval_count = f->upval_count;
-        p->flags = (f->is_async ? FN_FLAG_ASYNC : 0)
+        p->flags = ((f->is_async ? FN_FLAG_ASYNC : 0)
                  | (f->has_rest ? FN_FLAG_HAS_REST : 0)
                  | (f->is_generator ? FN_FLAG_GENERATOR : 0)
                  | (f->is_arrow ? FN_FLAG_ARROW : 0)
                  | (f->has_args ? FN_FLAG_HAS_ARGS : 0)
-                 | (f->strict ? FN_FLAG_STRICT : 0);
+                 | (f->strict ? FN_FLAG_STRICT : 0)) as <u16>;
 
         u32 pidx = f->proto_idx;
         u16 uvc = f->upval_count;
@@ -1909,6 +1915,15 @@ pub struct Compiler {
 
     // Defaults can read earlier parameters, but later parameters are still
     // uninitialized even when the caller supplied an argument for them.
+    fn set_function_length(u32 proto, const ParamSpec* params, u8 count) {
+        for (u8 i = 0; i < count; i++) {
+            if params[i].has_default {
+                self.mod->protos[proto].flags |= ((i as <u16> + 1) << 8) as <u16>;
+                break;
+            }
+        }
+    }
+
     fn declare_params(const ParamSpec* params, u8 count) -> bool {
         bool separate = false;
         for (u8 i = 0; i < count; i++) {
@@ -1934,6 +1949,7 @@ pub struct Compiler {
     }
 
     fn emit_param_defaults(const ParamSpec* params, u8 total_params) {
+        self.fs()->in_params = true;
         u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
         for (u8 i = 0; i < total_params; i++) {
             if params[i].has_default {
@@ -1941,7 +1957,8 @@ pub struct Compiler {
                 u32 jskip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, preg, 0));
                 self.pos = params[i].def_pos; self.line = params[i].def_line;
                 self.next_token();
-                self.compile_assign_into(preg);
+                if params[i].is_pattern { self.compile_assign_into(preg); }
+                else { self.compile_named_assign(preg, params[i].atom); }
                 self.patch_jmp(jskip, self.cur_code_len());
             }
             if params[i].is_pattern {
@@ -1954,6 +1971,7 @@ pub struct Compiler {
             }
         }
         self.pos = save_pos; self.line = save_line; self.cur.copy_from(save_tok); self.prev_can_end_expr = save_ce;
+        self.fs()->in_params = false;
     }
 
     fn get_class_capture(u8 dst, u8 reg) {
@@ -1975,10 +1993,10 @@ pub struct Compiler {
     }
 
     fn compile_fn_body_ext(u32 name_atom, u32 sup_atom, const ParamSpec* params, u8 total_params, u8 arity, bool has_rest, bool is_arrow_expr, bool is_async, bool is_gen, bool is_arrow, u8 dst_reg, u32 ctor_init_reg, bool is_derived_ctor, bool bind_self, bool static_method = false, bool static_block = false) -> (u32, u16) {
-        u16 pflags = (is_async ? FN_FLAG_ASYNC : 0)
+        u16 pflags = ((is_async ? FN_FLAG_ASYNC : 0)
                    | (has_rest ? FN_FLAG_HAS_REST : 0)
                    | (is_gen ? FN_FLAG_GENERATOR : 0)
-                   | (is_arrow ? FN_FLAG_ARROW : 0);
+                   | (is_arrow ? FN_FLAG_ARROW : 0)) as <u16>;
         u32 pidx = self.mod->add_proto(name_atom, arity, pflags);
         if !self.push_fn_scope(pidx, bind_self ? name_atom : 0xFFFFFFFFu, sup_atom, arity) {
             return (pidx, 0 as <u16>);
@@ -1996,7 +2014,7 @@ pub struct Compiler {
         bool split_params = self.declare_params(params, total_params);
         bool self_shadowed = self.find_local_at_depth(name_atom, 0) >= 0;
         u8 self_r = 255;
-        if bind_self && !self_shadowed && name_atom != 0xFFFFFFFFu && name_atom != self.mod->intern_cstr("<anon>") {
+        if bind_self && !self_shadowed && name_atom != 0xFFFFFFFFu && name_atom != self.mod->intern_cstr("") {
             self_r = self.add_local(name_atom, true);
         }
         if ctor_init_reg != 0xFFFFFFFFu && !is_derived_ctor {
@@ -2022,12 +2040,17 @@ pub struct Compiler {
             }
         }
         let (done_pidx, uvc) = self.finish_and_pop_fn_scope();
+        self.set_function_length(done_pidx, params, total_params);
         if dst_reg != 255 {
+            u32 start = self.cur_code_len();
             if uvc == 0 {
                 u16 k = self.mod->add_const(val_func(done_pidx));
                 _ = self.emit(enc_abx(OP_LOADK, dst_reg, k));
             } else {
                 _ = self.emit(enc_abx(OP_CLOSURE, dst_reg, done_pidx as <u16>));
+            }
+            if (bind_self || is_arrow) && self.mod->atom_len(name_atom) == 0 {
+                self.mark_anonymous(start, done_pidx);
             }
         }
         return (done_pidx, uvc);
@@ -2060,7 +2083,7 @@ pub struct Compiler {
                 ParamSpec record;
                 record.atom = pa;
                 params[0] = record;
-                u32 anon = self.mod->intern_cstr("<arrow>");
+                u32 anon = self.mod->intern_cstr("");
                 _ = self.compile_fn_body_ext(anon, self.fs()->super_atom, &params[0], 1, 1, false, self.cur.kind != TK_LBRACE, is_async, false, true, dst, 0xFFFFFFFFu, false, false);
                 return true;
             }
@@ -2075,7 +2098,7 @@ pub struct Compiler {
                 self.next_token();
                 if self.cur.kind == TK_ARROW {
                     self.next_token();
-                    u32 anon = self.mod->intern_cstr("<arrow>");
+                    u32 anon = self.mod->intern_cstr("");
                     _ = self.compile_fn_body_ext(anon, self.fs()->super_atom, &params[0], total, arity, has_rest, self.cur.kind != TK_LBRACE, is_async, false, true, dst, 0xFFFFFFFFu, false, false);
                     return true;
                 }
@@ -2232,8 +2255,13 @@ pub struct Compiler {
                 self.fail("invalid accessor arity");
             }
         }
-        return self.compile_fn_body_ext(name, sup, &params[0], total, arity, rest, false,
+        if item->key_pos == 0 && (item->kind == MEMBER_GET || item->kind == MEMBER_SET) {
+            name = self.accessor_name(name, item->kind == MEMBER_SET);
+        }
+        let (proto, captures) = self.compile_fn_body_ext(name, sup, &params[0], total, arity, rest, false,
             item->is_async, item->is_gen, false, 255, init_reg, item->kind == MEMBER_CTOR && sup != 0xFFFFFFFFu, false, item->is_static, item->kind == MEMBER_BLOCK);
+        if item->kind != MEMBER_CTOR && !self.has_error { self.mod->protos[proto].flags |= FN_FLAG_METHOD; }
+        return (proto, captures);
     }
 
     fn emit_member_fn(u8 dst, u32 proto, u16 captures, bool fresh = false) {
@@ -2279,7 +2307,8 @@ pub struct Compiler {
             if item->kind != MEMBER_FIELD { continue; }
             if item->has_init {
                 self.seek_member(item->pos, item->line);
-                self.compile_assign_into(val);
+                if item->key_pos == 0 { self.compile_named_assign(val, item->atom); }
+                else { self.compile_assign_into(val); }
                 if self.cur.kind != TK_SEMI && self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF &&
                     (i + 1 == count || self.cur.line <= item->line) {
                     self.fail("invalid class field initializer");
@@ -2326,8 +2355,10 @@ pub struct Compiler {
     }
 
     fn compile_class_common(bool is_expr, u8 dst_reg) {
+        u32 start = self.cur_code_len();
+        u32 ctor_proto = 0;
         self.next_token();
-        u32 cname = self.mod->intern_cstr("<class>");
+        u32 cname = self.mod->intern_cstr("");
         bool named = self.cur.kind == TK_IDENT;
         if named {
             cname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
@@ -2401,9 +2432,11 @@ pub struct Compiler {
                 init = init_reg as <u32>;
             }
             let (proto, caps) = self.compile_member_fn(&items[ctor], cname, sup, init);
+            ctor_proto = proto;
             self.emit_member_fn(ctor_reg, proto, caps);
         } else {
             u32 proto = self.mod->add_proto(cname, 0, 0);
+            ctor_proto = proto;
             if !self.push_fn_scope(proto, 0xFFFFFFFFu, sup, 0) { return; }
             if super_reg != 255 {
                 // The implicit constructor has no locals to preserve. Its
@@ -2459,7 +2492,10 @@ pub struct Compiler {
         self.pop_scope_locals();
         f->scope_depth -= 1;
         self.free_regs_to(mark);
-        if is_expr { _ = self.emit(enc_abc(OP_MOV, dst_reg, cls, 0)); }
+        if is_expr {
+            _ = self.emit(enc_abc(OP_MOV, dst_reg, cls, 0));
+            if !named { self.mark_anonymous(start, ctor_proto); }
+        }
         else {
             if global { _ = self.emit(enc_abx(OP_INIT_GLOBAL, cls, self.mod->intern_global(cname))); }
             else { self.emit_store_raw(cname, cls); }
@@ -2784,8 +2820,43 @@ pub struct Compiler {
         self.patch_jmp(end, self.cur_code_len());
     }
 
+    // Inference applies to the whole initializer, including parentheses.
+    // Record its span in the enclosing scope so nested or conditional
+    // expressions cannot accidentally acquire the outer binding's name.
+    fn mark_anonymous(u32 start, u32 proto) {
+        FuncScope* f = self.fs();
+        f->anonymous_start = start;
+        f->anonymous_end = f->code_len;
+        f->anonymous_proto = proto;
+    }
+
+    fn compile_named_assign(u8 dst, u32 name) {
+        u32 start = self.cur_code_len();
+        self.compile_assign_into(dst);
+        FuncScope* f = self.fs();
+        if !self.has_error && start < f->code_len && f->anonymous_start == start && f->anonymous_end == f->code_len {
+            self.mod->protos[f->anonymous_proto].name_atom = name;
+        }
+    }
+
+    fn accessor_name(u32 name, bool setter) -> u32 {
+        u32 len = self.mod->atom_len(name);
+        void*? tmp = malloc((len as <usize>) + 4);
+        if let p = tmp {
+            u8* buf = p as <u8*>;
+            if setter { memcpy(buf, "set ".ptr, 4); } else { memcpy(buf, "get ".ptr, 4); }
+            memcpy(&buf[4], self.mod->atom_ptr(name), len as <usize>);
+            u32 atom = self.mod->intern_atom(buf, len + 4);
+            free(p);
+            return atom;
+        }
+        self.fail("out of memory");
+        return name;
+    }
+
     fn compile_assign_into(u8 dst) {
         if self.cur.kind == TK_YIELD {
+            if self.fs()->in_params { self.fail("yield in formal parameters"); return; }
             if !self.fs()->is_generator || !self.fs()->in_body { self.fail("yield outside generator body"); return; }
             i32 line = self.cur.line;
             self.next_token();
@@ -2823,14 +2894,14 @@ pub struct Compiler {
                 self.next_token();
                 i32 lidx = self.find_local(name_atom);
                 if op == TK_ASSIGN {
-                    self.compile_assign_into(dst);
+                    self.compile_named_assign(dst, name_atom);
                     self.emit_store_ident(name_atom, dst);
                     return;
                 } else if op == TK_AND_EQ || op == TK_OR_EQ || op == TK_NULLISH_EQ {
                     self.emit_load_var(name_atom, dst);
                     u8 jop = op == TK_AND_EQ ? OP_JMP_FALSE : (op == TK_OR_EQ ? OP_JMP_TRUE : OP_JMP_NOT_NULLISH);
                     u32 jskip = self.emit(enc_asbx(jop, dst, 0));
-                    self.compile_assign_into(dst);
+                    self.compile_named_assign(dst, name_atom);
                     self.emit_store_ident(name_atom, dst);
                     self.patch_jmp(jskip, self.cur_code_len());
                     return;
@@ -3114,8 +3185,10 @@ pub struct Compiler {
         i32 lidx = self.find_local(atom);
         if lidx >= 0 && self.binding_flags(atom) == BIND_LET {
             u8 reg = self.fs()->locals[lidx as <u32>].reg;
+            // Postfix keeps the converted old value in a temporary. The
+            // original binding must stay visible during ToNumeric callbacks.
             if !prefix && dst != reg { _ = self.emit(enc_abc(OP_MOV, dst, reg, 0)); }
-            _ = self.emit(enc_abc(OP_ADDI, reg, reg, delta as <u8>));
+            _ = self.emit(enc_abc(OP_ADDI, reg, prefix ? reg : dst, delta as <u8>));
             if prefix && dst != reg { _ = self.emit(enc_abc(OP_MOV, dst, reg, 0)); }
         } else {
             u8 mark = self.fs()->reg_top;
@@ -3150,6 +3223,7 @@ pub struct Compiler {
     }
 
     fn note_await() {
+        if self.fs()->in_params { self.fail("await in formal parameters"); return; }
         if self.fs()->module_slot != 0 {
             ModuleScope* info = &self.modules[self.fs()->module_slot - 1];
             if self.cur.start >= info->body_pos { info->top_await = true; }
@@ -4444,7 +4518,7 @@ pub struct Compiler {
                         self.next_token();
                         bool is_gen = false;
                         if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
-                        u32 fname = self.mod->intern_cstr("<anon>");
+                        u32 fname = self.mod->intern_cstr("");
                         if self.cur.kind == TK_IDENT {
                             fname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
                             self.next_token();
@@ -4473,7 +4547,7 @@ pub struct Compiler {
                 self.next_token();
                 bool is_gen = false;
                 if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
-                u32 fname = self.mod->intern_cstr("<anon>");
+                u32 fname = self.mod->intern_cstr("");
                 if self.cur.kind == TK_IDENT {
                     fname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
                     self.next_token();
@@ -4567,7 +4641,9 @@ pub struct Compiler {
                         _ = self.parse_param_list(&params[0], &total, &arity, &has_rest);
                         self.expect(TK_RPAREN, "expected ')' after method params");
                         u32 mname = is_comp ? self.mod->intern_cstr("<method>") : katom;
-                        _ = self.compile_fn_body_ext(mname, self.fs()->super_atom, &params[0], total, arity, has_rest, false, m_async, m_gen, false, vreg, 0xFFFFFFFFu, false, false);
+                        if !is_comp && acc_kind != 0 { mname = self.accessor_name(mname, acc_kind == 2); }
+                        let (proto, captures) = self.compile_fn_body_ext(mname, self.fs()->super_atom, &params[0], total, arity, has_rest, false, m_async, m_gen, false, vreg, 0xFFFFFFFFu, false, false);
+                        if !self.has_error { self.mod->protos[proto].flags |= FN_FLAG_METHOD; }
                         if is_comp {
                             if acc_kind == 1      { _ = self.emit(enc_abc(OP_DEF_COMP_GET, dst, kreg, vreg)); }
                             else if acc_kind == 2 { _ = self.emit(enc_abc(OP_DEF_COMP_SET, dst, kreg, vreg)); }
@@ -4597,7 +4673,8 @@ pub struct Compiler {
                         }
                     } else if self.cur.kind == TK_COLON {
                         self.next_token();
-                        self.compile_assign_into(vreg);
+                        if is_comp { self.compile_assign_into(vreg); }
+                        else { self.compile_named_assign(vreg, katom); }
                         if is_comp {
                             _ = self.emit(enc_abc(OP_SET_ELEM, dst, kreg, vreg));
                         } else {
@@ -4956,7 +5033,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_ASSIGN {
                     self.next_token();
                     u32 jskip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, lreg, 0));
-                    self.compile_assign_into(lreg);
+                    self.compile_named_assign(lreg, vatom);
                     self.patch_jmp(jskip, self.cur_code_len());
                 }
                 self.init_pattern(vatom, lreg);
@@ -5031,7 +5108,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_ASSIGN {
                     self.next_token();
                     u32 jskip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, lreg, 0));
-                    self.compile_assign_into(lreg);
+                    self.compile_named_assign(lreg, vatom);
                     self.patch_jmp(jskip, self.cur_code_len());
                 }
                 self.init_pattern(vatom, lreg);
@@ -5220,7 +5297,7 @@ pub struct Compiler {
                     if init || is_let_for {
                         u8 mark = self.fs()->reg_top; u8 tr = self.alloc_reg();
                         u32 start = self.cur_code_len();
-                        if init { self.next_token(); self.compile_assign_into(tr); }
+                        if init { self.next_token(); self.compile_named_assign(tr, va); }
                         else { _ = self.emit(enc_abc(OP_LOAD_PRIM, tr, 0, 0)); }
                         self.init_local(va, existing, tr, start);
                         self.free_regs_to(mark);
@@ -5508,7 +5585,7 @@ pub struct Compiler {
                             u8 mark = self.fs()->reg_top;
                             u8 tr = self.alloc_reg();
                             u32 start = self.cur_code_len();
-                            if has_init { self.next_token(); self.compile_assign_into(tr); }
+                            if has_init { self.next_token(); self.compile_named_assign(tr, atom); }
                             else { _ = self.emit(enc_abc(OP_LOAD_PRIM, tr, 0, 0)); }
                             if global {
                                 u16 gidx = self.mod->intern_global(atom);
@@ -5826,7 +5903,7 @@ pub struct Compiler {
                 if self.cur.kind != TK_LBRACE { self.fail("expected '{'"); return; }
                 self.hoisted[hidx].body_pos = self.cur.start;
                 self.hoisted[hidx].body_line = self.cur.line;
-                u16 pflags = (is_async_hoist ? FN_FLAG_ASYNC : 0) | (has_rest ? FN_FLAG_HAS_REST : 0) | (is_gen ? FN_FLAG_GENERATOR : 0);
+                u16 pflags = ((is_async_hoist ? FN_FLAG_ASYNC : 0) | (has_rest ? FN_FLAG_HAS_REST : 0) | (is_gen ? FN_FLAG_GENERATOR : 0)) as <u16>;
                 self.hoisted[hidx].proto_idx = self.mod->add_proto(fname, arity, pflags);
                 self.hoisted_count += 1;
 
@@ -5949,6 +6026,7 @@ pub struct Compiler {
             self.compile_function_block();
             if self.has_error { return false; }
             _ = self.finish_and_pop_fn_scope();
+            self.set_function_length(hf->proto_idx, &hf->params[0], hf->total_params);
         }
 
         if !self.push_fn_scope(entry_proto, entry_atom, 0xFFFFFFFFu, 0) { return false; }

@@ -527,7 +527,7 @@ pub struct JitState {
     // instead replay a failed child call, so every nested target must be
     // free of observable writes, including writes through captured variables.
     fn check_entry(const FnProto* fp, const u32* code, bool nested) -> bool {
-        if (fp->flags & (~(FN_FLAG_STRICT | FN_FLAG_ARROW))) != 0 { return false; }
+        if (fp->flags & (~(FN_FLAG_STRICT | FN_FLAG_ARROW | FN_METADATA))) != 0 { return false; }
         if fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
         for (u32 i = 0; i < fp->code_len; i++) {
             u32 ins = code[fp->code_off + i];

@@ -68,6 +68,72 @@ int main(void) {
     assert(vm != NULL);
     xjs_install_stdlib(vm);
 
+    run_check(vm, "Function and constructor descriptors",
+        "(() => {"
+        "const f = (a, b = 1, ...tail) => tail.length;"
+        "const d = Object.getOwnPropertyDescriptor(f, 'length');"
+        "let s = [f.name, f.length, f(0,1,2,3), d.configurable, d.enumerable, d.writable,"
+        "Object.hasOwn(f,'prototype'), Array.prototype.constructor===Array,"
+        "String.fromCodePoint.name, Math.max.length, Reflect.apply.length, Date.length];"
+        "f.length = 9; s.push(f.length, delete f.length, Object.hasOwn(f,'length'), f.length);"
+        "Object.defineProperty(f,'name',{value:'renamed'}); s.push(f.name);"
+        "return s.join('|'); })()",
+        "f|1|2|true|false|false|false|true|fromCodePoint|2|3|7|1|true|false|0|renamed");
+
+    run_check(vm, "Distinct dynamic function prototypes",
+        "(() => {"
+        "const gp=Object.getPrototypeOf(function*(){}), ap=Object.getPrototypeOf(async()=>0);"
+        "let seen=0, arg={toString(){seen++;return 'yield 7';}};"
+        "const g=new gp.constructor(arg);"
+        "return [gp!==ap,gp.constructor.name,ap.constructor.name,Object.hasOwn(gp,'length'),"
+        "g.name,g().next().value,seen].join('|');})()",
+        "true|GeneratorFunction|AsyncFunction|false|anonymous|7|1");
+
+    run_check(vm, "Arguments and boxed arithmetic",
+        "(function(){let n=0;"
+        "try{Object(1n)+1;}catch(e){if(e instanceof TypeError)n++;}"
+        "try{Object(1n)>>1;}catch(e){if(e instanceof TypeError)n++;}"
+        "return [Array.isArray(arguments),arguments.constructor===Object,"
+        "Object.getPrototypeOf(arguments)===Object.prototype,n,Object(42)==42].join('|');})(1)",
+        "false|true|true|2|true");
+
+    run_check(vm, "Boxed primitives and JSON",
+        "(() => {const s=Symbol('ok');let failed=false;"
+        "try{JSON.stringify(Object(3n));}catch(e){failed=e instanceof TypeError;}"
+        "return [failed,Object(s).valueOf()===s,Object(s).description,"
+        "Object(65535n).toString(16),JSON.stringify([Object(3),Object(false),Object('x')]),"
+        "Object.hasOwn(Proxy,'prototype')].join('|');})()",
+        "true|true|ok|ffff|[3,false,\"x\"]|false");
+
+    run_check(vm, "Iterable construction and receiver order",
+        "(() => {"
+        "let log=''; function C(){log+='C';}"
+        "const data={get [Symbol.iterator](){log+='G';return function(){log+='I';return [6,7].values();};}};"
+        "const a=Array.from.call(C,data,x=>x+1);"
+        "let ta=new Int32Array({0:3,1:5,length:2}), dst={};"
+        "let ok=Reflect.set(ta,0,7,dst)&&Reflect.set(ta,3,{valueOf(){throw 1;}},'x');"
+        "return [a instanceof C,a[0],a[1],a.length,log,new BigInt64Array([3n,5n]).toLocaleString(),"
+        "ta.join('/'),dst[0],ok,Reflect.get({get x(){return this[0];}},'x',dst)].join('|');})()",
+        "true|7|8|2|GCI|3,5|3/5|7|true|7");
+
+    run_check(vm, "Converted operands and boxed receivers",
+        "(() => {class N extends Number{} const n=new N(7);"
+        "let x=n, obj={v:'3'}, old=x++;const tag=Object.prototype.toString;"
+        "return [x,old===7,obj.v++===3,obj.v,n instanceof N,n instanceof Number,"
+        "tag.call(n),tag.call(Object(false)),n.toFixed(2),String.fromCharCode(Object(65)),"
+        "parseInt('11',Object(2)),parseInt('08'),Object.is(parseFloat('-0'),-0),"
+        "Function('return typeof anonymous')()].join('|');})()",
+        "8|true|true|4|true|true|[object Number]|[object Boolean]|7.00|A|3|8|true|undefined");
+
+    run_check(vm, "String conversions preserve code units and abrupt completion",
+        "(() => {const bad='x\\uD800y\\uDC00';let n=0;"
+        "try{'a'.concat({toString(){throw 1;}},{toString(){n++;}});}catch(e){}"
+        "return [n,'\\uFEFF\\u3000x\\u00A0'.trim(),'a'.concat(Object('b')),"
+        "bad.isWellFormed(),bad.toWellFormed()==='x\\uFFFDy\\uFFFD',"
+        "'\\uD83D'.concat('\\uDE00').isWellFormed(),"
+        "JSON.stringify({a:1},null,new Number(1.5))==='{\\n \"a\": 1\\n}'].join('|');})()",
+        "0|x|ab|false|true|true|true");
+
     run_check(vm, "Empty strings and String objects",
         "var boxedEmpty=new String('');"
         "[!!'',Boolean(''),!!boxedEmpty,boxedEmpty instanceof String,"

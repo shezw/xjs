@@ -27,6 +27,21 @@ CASES = {
         const empty='abc'.slice(1,1);
         console.log(hits,!!'',!empty,empty||'fallback',Boolean(empty),Boolean('0'));
     """, "250 false true fallback false true"),
+    "class-method-descriptors": ("""
+        class A {v=1; m(){} static n(){} static get z(){return 4;} get p(){return 1;}}
+        const proto=A.prototype;
+        console.log(Object.keys(proto).length,Object.keys(A).length,Object.keys(new A()).length,
+                    proto.constructor===A,delete A.n,'n' in A,typeof proto.m.prototype);
+        console.log(Object.getOwnPropertyDescriptor(proto,'m').enumerable,
+                    Object.getOwnPropertyDescriptor(A,'z').get.name);
+    """, "0 0 1 true true false undefined\nfalse get z"),
+    "function-length-name": ("""
+        const f=function(a,b=2,...tail){return tail.length;}, g=()=>0, C=class {x=()=>0;};
+        const d=Object.getOwnPropertyDescriptor(f,'length');
+        console.log(f.name,g.name,C.name,new C().x.name,(true?()=>1:()=>2).name==='',
+                    f.length,f(1,2,3,4),d.writable,d.configurable,d.enumerable);
+        console.log(delete f.length,Object.hasOwn(f,'length'),delete f.name,Object.hasOwn(f,'name'));
+    """, "f g C x true 1 2 false true false\ntrue false true false"),
     "block-var-hoist": ("""
         let n=0;
         while(n++<3) {
@@ -617,6 +632,14 @@ CASES = {
     "json-subnormal": ("""
         console.log(JSON.stringify(JSON.parse('[5e-324,3e-323,1e-320,1.002e-310,1.0000000000000002]')));
     """, '[5e-324,3e-323,1e-320,1.002e-310,1.0000000000000002]'),
+    "operator-coercion-order": ("""
+        let trace="";
+        const a={[Symbol.toPrimitive](hint){trace+=hint+"a";return 3n;}};
+        const b={[Symbol.toPrimitive](hint){trace+=hint+"b";return 2n;}};
+        console.log(a+b,a*b,a==3,trace);
+        try{console.log(a&1);}catch(e){console.log(e.name);}
+        try{console.log(Symbol("x")+"");}catch(e){console.log(e.name);}
+    """, "5n 6n true defaultadefaultbnumberanumberbdefaulta\nTypeError\nTypeError"),
     "bigint-coercion": ("""
         for(const f of [()=>[1,2].at(1n),()=>'hi'.at(1n),()=>'hi'.slice(0,1n),
                         ()=>Math.abs(1n),()=>Math.round(1n),()=>Math.floor(1n)]) {

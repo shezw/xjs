@@ -11,6 +11,7 @@ import utf16;
 import bytecode;
 import mem;
 import heap;
+import json;
 import compiler;
 import vm;
 import jit_arm64;
@@ -417,6 +418,32 @@ pub fn xjs_new_native_function(XjsVm*? vm_opt, XjsNativeFn fn_ptr, void*? user_d
     return val_native_func(nid);
 }
 
+pub fn xjs_native_info(XjsVm*? vm_opt, XjsVal value, const char*? name, u8 length) -> XjsVal {
+    if vm_opt == null || !val_is_func(value) { return value; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    JsVal fn_v = value;
+    if val_is_class(value) { fn_v = vm->iso.heap.classes[val_as_u32(value) & (~FUNC_CLASS_BIT)].ctor_fn; }
+    if !val_is_func(fn_v) || (val_as_u32(fn_v) & FUNC_NATIVE_BIT) == 0 { return value; }
+    u32 nid = val_as_u32(fn_v) & (~FUNC_NATIVE_BIT);
+    u32 atom = name != null ? vm->mod.intern_atom(name as <const u8*>, strlen(name as <const char*>) as <u32>) : vm->mod.intern_cstr("");
+    if nid < HOST_NATIVE_BASE {
+        if let info = vm->iso.heap.builtin_entry(nid, true) {
+            info->name_atom = atom;
+            info->length = length;
+        }
+        if nid == NATIVE_SYMBOL || nid == NATIVE_BIGINT { vm->iso.install_primitive_proto(fn_v); }
+    } else if nid - HOST_NATIVE_BASE < vm->iso.heap.host_native_count {
+        HostNativeEntry* native = &vm->iso.heap.host_natives[nid - HOST_NATIVE_BASE];
+        native->length = length;
+        if atom < 65535 { native->name_atom = atom as <u16>; }
+        else if !val_is_class(value) {
+            u32 po = vm->iso.property_object(value, true);
+            vm->iso.builtin_slot(po, vm->mod.intern_cstr("name"), val_shared_str(atom), PROP_CONFIGURABLE);
+        }
+    }
+    return value;
+}
+
 // ─── Promises & Host-Driven Microtask Queue (Phase 3A) ────────────────────────
 
 pub fn xjs_new_promise(XjsVm*? vm_opt) -> XjsVal {
@@ -521,9 +548,20 @@ pub fn xjs_new_object_proto(XjsVm*? vm_opt, XjsVal proto) -> XjsVal {
     return val_obj(oid);
 }
 
+pub fn xjs_is_arguments(XjsVm*? vm_opt, XjsVal obj) -> bool {
+    if vm_opt == null || !val_is_arr(obj) { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.heap.arrs[val_as_u32(obj)].arguments_object != 0;
+}
+
 pub fn xjs_get_proto(XjsVm*? vm_opt, XjsVal obj) -> XjsVal {
     if vm_opt == null { return JS_NULL; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if val_is_num(obj) && vm->iso.number_proto_obj != NO_PROTO { return val_obj(vm->iso.number_proto_obj); }
+    if val_is_str(obj) && vm->iso.string_proto_obj != NO_PROTO { return val_obj(vm->iso.string_proto_obj); }
+    if (obj == JS_TRUE || obj == JS_FALSE) && vm->iso.boolean_proto_obj != NO_PROTO { return val_obj(vm->iso.boolean_proto_obj); }
+    if val_is_bigint(obj) && vm->iso.bigint_proto_obj != NO_PROTO { return val_obj(vm->iso.bigint_proto_obj); }
+    if val_is_symbol(obj) && vm->iso.symbol_proto_obj != NO_PROTO { return val_obj(vm->iso.symbol_proto_obj); }
     if val_is_obj(obj) {
         u32 oid = val_as_u32(obj);
         if oid < vm->iso.heap.objs_len {
@@ -531,6 +569,7 @@ pub fn xjs_get_proto(XjsVm*? vm_opt, XjsVal obj) -> XjsVal {
             return p != NO_PROTO ? val_obj(p) : (vm->iso.object_proto_obj != NO_PROTO && oid != vm->iso.object_proto_obj ? val_obj(vm->iso.object_proto_obj) : JS_NULL);
         }
     } else if val_is_arr(obj) && vm->iso.array_proto_obj != NO_PROTO {
+        if vm->iso.heap.arrs[val_as_u32(obj)].arguments_object != 0 { return val_obj(vm->iso.object_proto_obj); }
         return val_obj(vm->iso.array_proto_obj);
     } else if val_is_class(obj) {
         u32 cid = val_as_u32(obj) & (~FUNC_CLASS_BIT);
@@ -555,7 +594,8 @@ pub fn xjs_get_proto(XjsVm*? vm_opt, XjsVal obj) -> XjsVal {
                 return val_obj(vm->iso.heap.objs[po].proto_obj);
             }
         }
-        return vm->iso.function_proto_obj != NO_PROTO ? val_obj(vm->iso.function_proto_obj) : JS_NULL;
+        u32 parent = vm->iso.function_parent(obj);
+        return parent != NO_PROTO ? val_obj(parent) : JS_NULL;
     } else if val_is_typed(obj) {
         u32 proto = vm->iso.typed_prototype(vm->iso.heap.typeds[val_as_u32(obj)].kind);
         return proto != NO_PROTO ? val_obj(proto) : JS_NULL;
@@ -587,7 +627,7 @@ pub fn xjs_set_proto(XjsVm*? vm_opt, XjsVal obj, XjsVal proto) -> bool {
                     return true;
                 }
             } else if val_is_func(proto) {
-                u32 ppo = vm->iso.heap.func_prop_obj(proto, true, vm->iso.function_proto_obj);
+                u32 ppo = vm->iso.property_object(proto, true);
                 if ppo != NO_PROTO { vm->iso.heap.objs[so].proto_obj = ppo; return true; }
             }
             vm->iso.heap.objs[so].proto_obj = pid;
@@ -595,7 +635,7 @@ pub fn xjs_set_proto(XjsVm*? vm_opt, XjsVal obj, XjsVal proto) -> bool {
         }
     }
     if val_is_func(obj) {
-        u32 po = vm->iso.heap.func_prop_obj(obj, true, vm->iso.function_proto_obj);
+        u32 po = vm->iso.property_object(obj, true);
         if po != NO_PROTO && po < vm->iso.heap.objs_len {
             if let ax = vm->iso.heap.ensure_obj_aux(po) { ax->aux_val2 = proto; }
             if val_is_class(proto) {
@@ -605,7 +645,7 @@ pub fn xjs_set_proto(XjsVm*? vm_opt, XjsVal obj, XjsVal proto) -> bool {
                     return true;
                 }
             } else if val_is_func(proto) {
-                u32 ppo = vm->iso.heap.func_prop_obj(proto, true, vm->iso.function_proto_obj);
+                u32 ppo = vm->iso.property_object(proto, true);
                 if ppo != NO_PROTO { vm->iso.heap.objs[po].proto_obj = ppo; return true; }
             }
             vm->iso.heap.objs[po].proto_obj = pid;
@@ -664,6 +704,77 @@ pub fn xjs_obj_set_val(XjsVm*? vm_opt, XjsVal obj, XjsVal key, XjsVal val) -> bo
     return !vm->iso.heap.mem.oom;
 }
 
+pub fn xjs_reflect_get(XjsVm*? vm_opt, XjsVal target, XjsVal key, XjsVal receiver) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if !vm->iso.object_like(target) { vm->iso.throw_type_error("Expected an object"); return JS_UNDEFINED; }
+    u32 atom = vm->iso.property_key(key);
+    if vm->iso.has_exception || vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    return vm->iso.get_prop_with_recv(target, receiver, atom, capi_scratch_base(vm));
+}
+
+pub fn xjs_reflect_set(XjsVm*? vm_opt, XjsVal target, XjsVal key, XjsVal value, XjsVal receiver) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    if !iso->object_like(target) { iso->throw_type_error("Expected an object"); return false; }
+    u32 atom = iso->property_key(key);
+    if iso->has_exception || iso->heap.mem.oom { return false; }
+    JsVal cur = target;
+    JsPropDesc desc;
+    JsVal previous = JS_UNDEFINED;
+    for (u32 depth = 0; cur != JS_NULL && depth < 128; depth++) {
+        if val_is_typed(cur) && iso->heap.typeds[val_as_u32(cur)].kind < TYPED_DATAVIEW {
+            u32 index = iso->index_atom(atom);
+            if index != UTF_END || iso->invalid_typed_index(atom) {
+                if cur == receiver { return iso->typed_write(val_as_u32(cur), index, value); }
+                if index >= iso->heap.typeds[val_as_u32(cur)].len { return true; }
+                break;
+            }
+        }
+        if val_is_obj(cur) && iso->heap.objs[val_as_u32(cur)].special_kind == OBJ_KIND_PROXY {
+            iso->set_prop_with_recv(cur, receiver, atom, value, capi_scratch_base(vm));
+            return !iso->has_exception;
+        }
+        u32 oid = iso->property_object(cur, false);
+        if iso->read_own_descriptor(cur, oid, atom, &desc, &previous) {
+            if (desc.flags & PROP_ACCESSOR) != 0 {
+                if desc.setter == JS_UNDEFINED { return false; }
+                _ = iso->call_value_at(desc.setter, receiver, &value, 1, capi_scratch_base(vm));
+                return !iso->has_exception;
+            }
+            if (desc.flags & PROP_WRITABLE) == 0 { return false; }
+            break;
+        }
+        cur = xjs_get_proto(vm_opt, cur);
+    }
+    if !iso->object_like(receiver) { return false; }
+    if val_is_typed(receiver) {
+        u32 index = iso->index_atom(atom);
+        return index != UTF_END && index < iso->heap.typeds[val_as_u32(receiver)].len &&
+               iso->typed_write(val_as_u32(receiver), index, value);
+    }
+    u32 oid = iso->property_object(receiver, true);
+    if oid >= iso->heap.objs_len || iso->heap.mem.oom { return false; }
+    bool exists = iso->read_own_descriptor(receiver, oid, atom, &desc, &previous);
+    if exists && (desc.flags & (PROP_WRITABLE | PROP_ACCESSOR)) != PROP_WRITABLE { return false; }
+    if !exists && (iso->heap.objs[oid].frozen != 0 ||
+        (iso->heap.objs[oid].aux != null && iso->heap.objs[oid].aux->extensible == 0)) { return false; }
+    if val_is_arr(receiver) {
+        u32 aid = val_as_u32(receiver);
+        if atom == vm->mod.intern_cstr("length") { return iso->set_array_length(aid, value); }
+        u32 index = iso->index_atom(atom);
+        if index != UTF_END {
+            if iso->heap.arrs[aid].fixed_length != 0 && index >= iso->heap.arrs[aid].len { return false; }
+            iso->heap.arr_set(aid, index, value);
+            return !iso->heap.mem.oom;
+        }
+    }
+    if iso->heap.store_data_slot(oid, atom, value) < 0 { return false; }
+    iso->sync_global_property(oid, atom, value);
+    return true;
+}
+
 pub fn xjs_obj_has_own(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> bool {
     if vm_opt == null { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
@@ -673,13 +784,13 @@ pub fn xjs_obj_has_own(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> bool {
 pub fn xjs_obj_has(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> bool {
     if vm_opt == null { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    if val_is_arr(obj) { return vm->iso.has_own(obj, key); }
+    if val_is_arr(obj) || val_is_typed(obj) { return vm->iso.has_own(obj, key); }
     u32 ka = vm->iso.property_key(key);
     if vm->iso.has_exception || vm->iso.heap.mem.oom { return false; }
     if val_is_obj(obj) { return vm->iso.heap.obj_has_prop(val_as_u32(obj), ka); }
-    if val_is_class(obj) {
-        u32 cid = val_as_u32(obj) & (~FUNC_CLASS_BIT);
-        return vm->iso.heap.obj_has_prop(vm->iso.heap.classes[cid].static_obj, ka);
+    if val_is_func(obj) {
+        u32 po = vm->iso.function_props(obj, ka);
+        return vm->iso.heap.obj_has_prop(po == NO_PROTO ? vm->iso.function_proto_obj : po, ka);
     }
     return false;
 }
@@ -705,10 +816,7 @@ pub fn xjs_obj_delete(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> bool {
         if ok { capi_sync_global_if_needed(vm, obj, ka, JS_UNDEFINED); }
         return ok;
     }
-    if val_is_class(obj) {
-        u32 cid = val_as_u32(obj) & (~FUNC_CLASS_BIT);
-        return vm->iso.heap.obj_delete_prop(vm->iso.heap.classes[cid].static_obj, ka);
-    }
+    if val_is_func(obj) { return vm->iso.heap.obj_delete_prop(vm->iso.function_props(obj, ka), ka); }
     return true;
 }
 
@@ -718,7 +826,7 @@ pub fn xjs_obj_define_prop(XjsVm*? vm_opt, XjsVal obj, XjsVal key, u8 flags, Xjs
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
     else if val_is_class(obj) { oid = vm->iso.heap.classes[val_as_u32(obj) & (~FUNC_CLASS_BIT)].static_obj; }
-    else if val_is_func(obj) { oid = vm->iso.heap.func_prop_obj(obj, true, vm->iso.function_proto_obj); }
+    else if val_is_func(obj) { oid = vm->iso.property_object(obj, true); }
     if oid == NO_PROTO || oid >= vm->iso.heap.objs_len { return false; }
     u32 ka = vm->iso.val_to_key_atom(key);
     // Ensure shape slot exists
@@ -771,33 +879,14 @@ pub fn xjs_obj_get_desc(XjsVm*? vm_opt, XjsVal obj, XjsVal key, u8*? out_flags, 
     if vm->iso.has_exception || vm->iso.heap.mem.oom { return false; }
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
-    else if val_is_class(obj) {
-        u32 cid = val_as_u32(obj) & (~FUNC_CLASS_BIT);
-        oid = vm->iso.heap.classes[cid].static_obj;
-        const u8*? kp = null; u32 kl = 0;
-        vm->iso.heap.resolve_atom(vm->iso.mod as <const SharedModule*>, ka, &kp, &kl);
-        if kl == 9 && kp != null && memcmp(kp as <const void*>, "prototype".ptr as <const void*>, 9) == 0 {
-            if vm->iso.heap.shape_lookup(vm->iso.heap.objs[oid].shape_id, ka) < 0 {
-                if let of = out_flags { *of = 0; }
-                if let ov = out_val { *ov = val_obj(vm->iso.heap.classes[cid].proto_obj); }
-                if let og = out_get { *og = JS_UNDEFINED; }
-                if let os = out_set { *os = JS_UNDEFINED; }
-                return true;
-            }
-        }
-    } else if val_is_func(obj) {
-        const u8*? kp = null; u32 kl = 0;
-        vm->iso.heap.resolve_atom(vm->iso.mod as <const SharedModule*>, ka, &kp, &kl);
-        if kl == 9 && kp != null && memcmp(kp as <const void*>, "prototype".ptr as <const void*>, 9) == 0 {
-            _ = vm->iso.ensure_func_prototype(obj);
-        }
-        oid = vm->iso.heap.func_prop_obj(obj, false, vm->iso.function_proto_obj);
+    else if val_is_func(obj) {
+        oid = vm->iso.function_props(obj, ka);
     } else if val_is_arr(obj) {
         u32 aid = val_as_u32(obj);
         if aid >= vm->iso.heap.arrs_len { return false; }
         oid = vm->iso.heap.arrs[aid].prop_obj;
     }
-    if !val_is_arr(obj) && oid >= vm->iso.heap.objs_len { return false; }
+    if !val_is_arr(obj) && !val_is_typed(obj) && oid >= vm->iso.heap.objs_len { return false; }
     JsPropDesc attr; JsVal value = JS_UNDEFINED;
     if !vm->iso.read_own_descriptor(obj, oid, ka, &attr, &value) { return false; }
     if let of = out_flags { *of = attr.flags; }
@@ -840,11 +929,9 @@ pub fn xjs_obj_own_keys(XjsVm*? vm_opt, XjsVal obj, u8 include_non_enum, u8 incl
     }
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
-    else if val_is_class(obj) {
-        u32 cid = val_as_u32(obj) & (~FUNC_CLASS_BIT);
-        if cid < vm->iso.heap.classes_len { oid = vm->iso.heap.classes[cid].static_obj; }
-    } else if val_is_func(obj) {
-        oid = vm->iso.heap.func_prop_obj(obj, false, vm->iso.function_proto_obj);
+    else if val_is_func(obj) {
+        oid = include_non_enum != 0 && include_symbols != 2 ? vm->iso.function_props(obj, FREE_NONE) :
+            vm->iso.heap.func_prop_obj(obj, false, vm->iso.function_proto_obj);
     }
     if oid == NO_PROTO || oid >= vm->iso.heap.objs_len { return val_arr(out_id); }
 
@@ -928,6 +1015,9 @@ pub fn xjs_new_native_ctor(XjsVm*? vm_opt, XjsNativeFn fn_ptr, void*? user_data,
     vm->iso.heap.host_natives[nid - HOST_NATIVE_BASE].is_ctor = 1;
     u32 natom = name_opt != null ? vm->mod.intern_atom(name_opt as <const u8*>, strlen(name_opt as <const char*>) as <u32>) : vm->mod.intern_cstr("");
     u32 cid = vm->iso.heap.new_class(val_native_func(nid), NO_CLASS, natom, 0);
+    if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    u32 proto = vm->iso.heap.classes[cid].proto_obj;
+    vm->iso.heap.define_hidden(proto, vm->mod.intern_cstr("constructor"), val_class(cid));
     return val_class(cid);
 }
 
@@ -936,32 +1026,21 @@ pub fn xjs_new_native_ctor(XjsVm*? vm_opt, XjsNativeFn fn_ptr, void*? user_data,
 pub fn xjs_is_constructor(XjsVm*? vm_opt, XjsVal value) -> bool {
     if vm_opt == null { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    for (u32 depth = 0; depth < 64 && val_is_obj(value); depth++) {
-        JsObject* obj = &vm->iso.heap.objs[val_as_u32(value)];
-        if obj->aux == null || (obj->special_kind != OBJ_KIND_BOUND_FN && obj->special_kind != OBJ_KIND_PROXY) { return false; }
-        value = obj->aux->aux_val0;
-    }
-    if val_is_class(value) { return true; }
-    if !val_is_func(value) { return false; }
-    u32 raw = val_as_u32(value);
-    if (raw & FUNC_NATIVE_BIT) != 0 {
-        u32 idx = raw & (~FUNC_NATIVE_BIT);
-        return idx >= HOST_NATIVE_BASE && idx - HOST_NATIVE_BASE < vm->iso.heap.host_native_count &&
-               vm->iso.heap.host_natives[idx - HOST_NATIVE_BASE].is_ctor != 0;
-    }
-    if (raw & FUNC_RESOLVER_BIT) != 0 { return false; }
-    if (raw & FUNC_CLOSURE_BIT) != 0 {
-        raw = vm->iso.heap.closures[raw & (~FUNC_CLOSURE_BIT)].proto_idx;
-    }
-    return raw < vm->mod.protos_len &&
-           (vm->mod.protos[raw].flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR | FN_FLAG_ARROW)) == 0;
+    return vm->iso.is_constructor(value);
 }
 
 pub fn xjs_class_set_proto(XjsVm*? vm_opt, XjsVal cls_val, XjsVal proto_obj) {
-    if vm_opt == null || !val_is_class(cls_val) || !val_is_obj(proto_obj) { return; }
+    if vm_opt == null || !val_is_class(cls_val) { return; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     u32 cid = val_as_u32(cls_val) & (~FUNC_CLASS_BIT);
-    if cid < vm->iso.heap.classes_len { vm->iso.heap.classes[cid].proto_obj = val_as_u32(proto_obj); }
+    if cid >= vm->iso.heap.classes_len { return; }
+    if proto_obj == JS_UNDEFINED { vm->iso.heap.classes[cid].no_prototype = 1; return; }
+    if !val_is_obj(proto_obj) { return; }
+    vm->iso.heap.classes[cid].no_prototype = 0;
+    vm->iso.heap.classes[cid].proto_obj = val_as_u32(proto_obj);
+    u32 oid = vm->iso.heap.classes[cid].static_obj;
+    i32 slot = vm->iso.heap.shape_lookup(vm->iso.heap.objs[oid].shape_id, vm->mod.intern_cstr("prototype"));
+    if slot >= 0 { vm->iso.heap.obj_write_slot(&vm->iso.heap.objs[oid], slot as <u16>, proto_obj); }
 }
 
 pub fn xjs_class_get_proto(XjsVm*? vm_opt, XjsVal cls_val) -> XjsVal {
@@ -988,8 +1067,19 @@ pub fn xjs_set_builtin_proto(XjsVm*? vm_opt, i32 which, XjsVal proto_obj) {
         case 8:  vm->iso.promise_proto_obj = oid;
         case 9:  vm->iso.map_proto_obj = oid;
         case 10: vm->iso.set_proto_obj = oid;
+        case 27: vm->iso.boolean_proto_obj = oid;
         default: {
             if which >= 11 && which < 24 { vm->iso.typed_kind_protos[which - 11] = oid; }
+            else if which >= 24 && which <= 26 {
+                vm->iso.function_kinds[which - 24] = oid;
+                if which >= 25 {
+                    u32 it = vm->iso.iterator_proto((which - 25) as <u32>);
+                    vm->iso.builtin_slot(oid, vm->mod.intern_cstr("prototype"), val_obj(it), PROP_CONFIGURABLE);
+                    vm->iso.builtin_slot(it, vm->mod.intern_cstr("constructor"), proto_obj, PROP_CONFIGURABLE);
+                    u32 tag = which == 25 ? vm->mod.intern_cstr("Generator") : vm->mod.intern_cstr("AsyncGenerator");
+                    vm->iso.builtin_slot(it, ATOM_SYM_BIT | SYM_TO_STRING_TAG, val_shared_str(tag), PROP_CONFIGURABLE);
+                }
+            }
         }
     }
 }
@@ -1068,6 +1158,12 @@ pub fn xjs_arr_set_len(XjsVm*? vm_opt, XjsVal arr, u32 new_len) -> bool {
     if new_len <= a->len { a->len = new_len; return true; }
     vm->iso.heap.arr_set(aid, new_len - 1, JS_HOLE_V);
     return !vm->iso.heap.mem.oom;
+}
+
+pub fn xjs_typed_from_items(XjsVm*? vm_opt, u8 kind, XjsVal src) -> XjsVal {
+    if vm_opt == null || kind >= TYPED_DATAVIEW { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.typed_from_items(kind, src);
 }
 
 pub fn xjs_new_typed_array(XjsVm*? vm_opt, u8 kind, u32 len) -> XjsVal {
@@ -1217,10 +1313,70 @@ pub fn xjs_coerce_number(XjsVm*? vm_opt, XjsVal value) -> f64 {
     return vm->iso.coerce_number(value);
 }
 
-pub fn xjs_array_join(XjsVm*? vm_opt, XjsVal arr, XjsVal separator) -> XjsVal {
-    if vm_opt == null || !val_is_arr(arr) { return JS_UNDEFINED; }
+pub fn xjs_string_trim(XjsVm*? vm_opt, XjsVal text, bool start, bool end) -> XjsVal {
+    if vm_opt == null || !val_is_str(text) { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    return vm->iso.call_builtin_method(arr, BM_JOIN, &separator, 1, vm->iso.reg_sp + 8);
+    const u8*? p = null; u32 n = 0;
+    vm->iso.get_str_slice(text, &p, &n);
+    u32 a = 0; u32 b = n;
+    trim_numeric_string(p as <const u8*>, &a, &b);
+    if !start {
+        if a == n { b = 0; }
+        a = 0;
+    }
+    if !end { b = n; }
+    if a == 0 && b == n { return text; }
+    return val_local_str(vm->iso.heap.new_local_str(&p[a], b - a));
+}
+
+pub fn xjs_string_well_formed(XjsVm*? vm_opt, XjsVal text, bool replace) -> XjsVal {
+    if vm_opt == null || !val_is_str(text) { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    const u8*? p = null; u32 n = 0; u32 i = 0;
+    vm->iso.get_str_slice(text, &p, &n);
+    // Paired surrogates are already stored as a single scalar. A lone
+    // surrogate and U+FFFD both occupy three bytes in the local encoding.
+    JsVal out = text;
+    while i < n {
+        u32 cp = utf8_next(p as <const u8*>, n, &i);
+        if cp < 0xD800u || cp > 0xDFFFu { continue; }
+        if !replace { return JS_FALSE; }
+        if out == text {
+            out = val_local_str(vm->iso.heap.new_local_str(p as <const u8*>, n));
+            if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+        }
+        u32 at = i - 3;
+        utf8_append(vm->iso.heap.strs[val_as_u32(out)].data as <u8*>, &at, 0xFFFDu);
+    }
+    return replace ? out : JS_TRUE;
+}
+
+pub fn xjs_string_concat(XjsVm*? vm_opt, XjsVal recv, i32 argc, const XjsVal*? args) -> XjsVal {
+    if vm_opt == null || (argc > 0 && args == null) { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    JsonWriter text;
+    text.init(&vm->iso.heap.mem, 64);
+    defer text.release();
+    for (i32 i = -1; i < argc; i++) {
+        JsVal s = vm->iso.coerce_string(i < 0 ? recv : args[i]);
+        if vm->iso.has_exception || vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+        const u8*? p = null; u32 n = 0;
+        vm->iso.get_str_slice(s, &p, &n);
+        text.push_bytes(p as <const u8*>, n);
+        if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    }
+    text.len = utf8_pair_surrogates(text.buf as <u8*>, text.len);
+    return text.finish(&vm->iso.heap);
+}
+
+pub fn xjs_join_list(XjsVm*? vm_opt, XjsVal recv, XjsVal separator, bool locale, bool typed_only) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.join_list(recv, separator, locale, typed_only);
+}
+
+pub fn xjs_array_join(XjsVm*? vm_opt, XjsVal arr, XjsVal separator) -> XjsVal {
+    return xjs_join_list(vm_opt, arr, separator, false, false);
 }
 
 pub fn xjs_to_string(XjsVm*? vm_opt, XjsVal v) -> XjsVal {
