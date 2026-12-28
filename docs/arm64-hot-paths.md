@@ -448,3 +448,83 @@ build/host-std 'console.log(1 + 2)'
 wc -c build/host build/host-std
 size -m build/host build/host-std | grep __text
 ```
+
+## Engine binary comparison
+
+The [README](../README.md#engine-comparison) compares release files for ARM64
+on macOS. The V8 and JSC files are used only for size measurements.
+The performance tests use the local QuickJS executable and Node.js.
+For XJS, build the RegExp CLI in [Enabling RegExp](../README.md#enabling-regexp).
+Use the same `bench/quickjs/qjs` that runs the benchmarks. The measured
+QuickJS build includes the experimental Intl and Temporal code. Its
+`--experimental` switch was off during the timings.
+
+The [V8 developer shell](https://v8.dev/docs/d8) comes from the
+[14.6.202 ARM64 release archive](https://storage.googleapis.com/chromium-v8/official/canary/v8-mac-arm64-rel-14.6.202.zip).
+It links V8 into `d8`. Its two additional runtime files are `icudtl.dat`
+(10,822,192 B) and `snapshot_blob.bin` (341,296 B). For
+[WebKit revision 331689](https://commits.webkit.org/331689@main), take
+the matching shell and framework from the [Tahoe release archive](https://s3-us-west-2.amazonaws.com/minified-archives.webkit.org/mac-tahoe-x86_64-arm64-release/331689@main.zip).
+The archive is universal. Extract only ARM64 for comparison.
+
+```bash
+s=build/engine-sizes
+mkdir -p "$s"
+curl -fL 'https://storage.googleapis.com/chromium-v8/official/canary/v8-mac-arm64-rel-14.6.202.zip' -o "$s/v8.zip"
+curl -fL 'https://s3-us-west-2.amazonaws.com/minified-archives.webkit.org/mac-tahoe-x86_64-arm64-release/331689@main.zip' -o "$s/webkit.zip"
+unzip -o "$s/v8.zip" d8 icudtl.dat snapshot_blob.bin -d "$s"
+unzip -p "$s/webkit.zip" Release/jsc > "$s/jsc.fat"
+unzip -p "$s/webkit.zip" Release/JavaScriptCore.framework/Versions/A/JavaScriptCore > "$s/JSC.fat"
+lipo "$s/jsc.fat" -thin arm64 -output "$s/jsc"
+lipo "$s/JSC.fat" -thin arm64 -output "$s/JavaScriptCore"
+bins=(build/with-regexp/xjs bench/quickjs/qjs "$s/d8" "$s/jsc" "$s/JavaScriptCore")
+wc -c "${bins[@]}" "$s/icudtl.dat" "$s/snapshot_blob.bin"
+size -m "${bins[@]}" | grep 'Section __text'
+```
+
+The Mach-O column counts file bytes including headers, symbols and data.
+The JSC total adds the shell (747,648 B) and framework (53,552,192 B).
+Its code column adds their `__text` sections (331,952 B and 26,471,040 B).
+The V8 total adds the two data files to the 45,970,560 B shell.
+These totals exclude system frameworks, including the system ICU used by JSC.
+They measure the listed builds only. Archives, dynamic libraries, source
+parsers and optional standard libraries can change the deployment cost.
+
+### QuickJS embedded host
+
+For the smaller embedded comparison, use the same Apple Clang flags and
+8 MiB runtime limit as in [Linked C host size](#linked-c-host-size).
+This host links QuickJS 2026-06-04 from source without the shell, REPL,
+experimental Intl or Temporal. It evaluates one argument, drains jobs
+and tears down the VM.
+
+```bash
+s=build
+cat >"$s/qjs-host.c" <<'EOF'
+#include "quickjs.h"
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt) return 2;
+    JS_SetMemoryLimit(rt, 8 * 1024 * 1024);
+    JSContext *ctx = JS_NewContext(rt), *job;
+    if (!ctx) { JS_FreeRuntime(rt); return 2; }
+    JSValue v = JS_Eval(ctx, argv[1], strlen(argv[1]), "<input>", JS_EVAL_TYPE_GLOBAL);
+    int rc = JS_IsException(v) ? -1 : 0;
+    JS_FreeValue(ctx, v);
+    if (rc == 0) while ((rc = JS_ExecutePendingJob(rt, &job)) > 0) {}
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return rc < 0;
+}
+EOF
+clang "${flags[@]}" -Ibench/quickjs -D_GNU_SOURCE \
+    -DCONFIG_VERSION=\"$(cat bench/quickjs/VERSION)\" "$s/qjs-host.c" \
+    bench/quickjs/{quickjs,libregexp,libunicode,cutils,dtoa}.c -lm -lpthread -o "$s/qjs-host"
+"$s/qjs-host" 'if (Math.sqrt(9) !== 3) throw 0'
+"$s/qjs-host" 'Promise.resolve(1).then(x=>x+1)'
+wc -c "$s/qjs-host"
+size -m "$s/qjs-host"|grep __text
+```

@@ -86,20 +86,42 @@ engines.
 
 ## Binary size
 
-Measured on **Apple M4 · macOS 27.2.1 · Apple Clang 21.0.0 · ARM64**. File sizes
-include Mach-O headers and data. `__text` counts native instructions. One KiB is 1,024 bytes.
+Measured on **Apple M4 · macOS 27.2.1 · ARM64**. XJS was built at
+`02561b0` with Apple Clang 21.0.0. Sizes use 1,024 bytes per KiB and
+1,024 KiB per MiB. The `__text` column is the native code section within
+the Mach-O files.
+
+### Engine comparison
+
+| Engine | Version | Files counted | Mach-O | `__text` | With bundled data |
+|---|---|---|---:|---:|---:|
+| XJS | `02561b0` | `xjs` CLI with RegExp, `-O3` | 882.5 KiB | 686.2 KiB | 882.5 KiB |
+| QuickJS | 2026-06-04 | `qjs` CLI | 2.37 MiB | 1.17 MiB | 2.37 MiB |
+| V8 | 14.6.202 | `d8` shell with V8 linked in | 43.84 MiB | 24.04 MiB | 54.49 MiB |
+| JavaScriptCore | WebKit `331689@main` | `jsc` + JavaScriptCore framework binary | 51.78 MiB | 25.56 MiB | 51.78 MiB |
+
+The V8 bundle adds 10.65 MiB for ICU data and the startup snapshot.
+The JSC row counts the ARM64 slice of the shell (730.1 KiB) and
+its matching framework (51.07 MiB). All rows exclude system libraries
+and generated JIT code. Build options and feature sets differ. The timing
+table uses Node.js as the V8 host. [Builds, downloads and measurement
+commands](docs/arm64-hot-paths.md#engine-binary-comparison) are available
+for all four engines.
+
+### XJS builds and embedded hosts
 
 | Artifact | Contents | Build | File | `__text` |
 |---|---|---|---:|---:|
-| `xjs-rt` | Bytecode interpreter, no parser or JIT | `-Oz` | 147.7 KiB | 119.0 KiB |
-| `xjs_sz` | Source compiler, VM and ARM64 JIT | `-Oz` | 278.4 KiB | 229.3 KiB |
-| `xjs` | Compact CLI | `-O3` | 604.1 KiB | 474.6 KiB |
-| `xjs-rt` + RegExp | Bytecode interpreter with libregexp | `-Oz` | 230.8 KiB | 152.9 KiB |
-| `xjs_sz` + RegExp | CLI with libregexp | `-Oz` | 361.3 KiB | 258.3 KiB |
-| `xjs` + RegExp | CLI used for the timings below | `-O3` | 711.0 KiB | 537.7 KiB |
-| Minimal C host | Create VM, evaluate source, drain tasks, destroy VM | `-Oz` | 294.2 KiB | 217.9 KiB |
-| C host with standard library | Same host plus built-ins and RegExp dependencies | `-Oz` | 433.0 KiB | 290.1 KiB |
-| `libxjs.a` | Engine and C API before linking host or optional library | `-O3` | 874.4 KiB | 525.7 KiB |
+| `xjs-rt` | Bytecode interpreter, no parser or JIT | `-Oz` | 196.4 KiB | 153.7 KiB |
+| `xjs_sz` | Source compiler, VM and ARM64 JIT | `-Oz` | 359.6 KiB | 294.6 KiB |
+| `xjs` | Compact CLI | `-O3` | 759.5 KiB | 621.6 KiB |
+| `xjs-rt` + RegExp | Bytecode interpreter with libregexp | `-Oz` | 279.5 KiB | 188.4 KiB |
+| `xjs_sz` + RegExp | CLI with libregexp | `-Oz` | 426.4 KiB | 324.6 KiB |
+| `xjs` + RegExp | CLI used for the timings below | `-O3` | 882.5 KiB | 686.2 KiB |
+| XJS C host | Create VM, evaluate source, drain tasks, destroy VM | `-Oz` | 370.3 KiB | 282.6 KiB |
+| XJS C host with standard library | Same host plus built-ins and RegExp dependencies | `-Oz` | 593.4 KiB | 405.7 KiB |
+| QuickJS C host | Evaluate source and drain jobs, without optional Intl and Temporal | `-Oz` | 499.5 KiB | 354.9 KiB |
+| `libxjs.a` | Engine and C API before linking host or optional library | `-O3` | 1.10 MiB | 696.1 KiB |
 
 The `-Oz` builds use `-Wl,-dead_strip -Wl,-x`. Only the standalone `xjs-rt`
 build sets `-DXJS_RUNTIME_ONLY` to omit JIT dispatch and host callbacks.
@@ -115,34 +137,36 @@ For the cost of the changes within XJS, see the
 and the [interpreter dispatch comparison](docs/arm64-hot-paths.md#dispatch-after-nested-compilation).
 The table below compares engines on the same M4.
 
-[15 scripts](bench/cases/) · QuickJS 2026-06-04 · Node.js 26.3.0 (V8 14.6).
-All 15 printed results agreed across XJS with and without JIT, QuickJS, and Node
-with and without JIT. Each time is the **best of three fresh runs in milliseconds**.
-The last column divides QuickJS time by XJS JIT time before rounding. Above 1× favors XJS.
+[15 scripts](bench/cases/) · QuickJS 2026-06-04 · Node.js 26.3.0 (V8 14.6.202.34-node.20).
+All 15 outputs matched across both XJS modes, QuickJS and both Node modes.
+Times are the **best of three fresh runs in milliseconds**. The two ratios
+divide QuickJS time by the respective JIT time before rounding. A ratio
+above 1× means that JIT finished faster than QuickJS.
 
-| Workload | XJS interpreter | XJS ARM64 JIT | QuickJS | V8 JIT | QJS / XJS |
-|---|---:|---:|---:|---:|---:|
-| [Integer loop](bench/cases/01_tight_loop.js) | 54.51 | 15.59 | 81.45 | 8.88 | 5.22× |
-| [Recursive Fibonacci (32)](bench/cases/02_fib32.js) | 124.62 | 15.58 | 94.56 | 15.78 | 6.07× |
-| [Object property updates](bench/cases/03_obj_ic_prop.js) | 44.88 | 9.16 | 31.31 | 6.83 | 3.42× |
-| [Sieve (200,000)](bench/cases/04_sieve200k.js) | 7.99 | 3.14 | 9.68 | 8.71 | 3.08× |
-| [Floating-point physics](bench/cases/05_physics_f64.js) | 182.64 | 64.97 | 140.04 | 20.67 | 2.16× |
-| [VDOM build and diff](bench/cases/06_aster_vdom.js) | 16.37 | 18.00 | 26.54 | 11.90 | 1.47× |
-| [JSON round trips](bench/cases/07_aster_json.js) | 14.35 | 16.12 | 37.48 | 15.78 | 2.33× |
-| [2D transforms](bench/cases/08_aster_numeric.js) | 13.45 | 4.21 | 12.05 | 4.96 | 2.86× |
-| [Closures and callbacks](bench/cases/09_closures_hof.js) | 10.83 | 7.17 | 8.38 | 7.39 | 1.17× |
-| [Class-based DOM tree](bench/cases/10_class_dom_tree.js) | 9.56 | 9.12 | 10.29 | 5.16 | 1.13× |
-| [Exceptions](bench/cases/11_try_catch_error.js) | 3.05 | 3.00 | 12.42 | 30.45 | 4.15× |
-| [Typed array DSP](bench/cases/12_typed_array_dsp.js) | 5.20 | 1.36 | 6.06 | 7.58 | 4.45× |
-| [Array and string methods](bench/cases/13_array_str_hof.js) | 1.16 | 1.21 | 2.06 | 5.18 | 1.70× |
-| [Async and Promises](bench/cases/14_async_promise.js) | 0.56 | 0.65 | 2.75 | 5.59 | 4.22× |
-| [Modern syntax, Map and Set](bench/cases/15_modern_es_collections.js) | 0.78 | 0.81 | 0.71 | 4.61 | 0.88× |
+| Workload | XJS interpreter | XJS ARM64 JIT | QuickJS | V8 JIT | QJS / XJS JIT | QJS / V8 JIT |
+|---|---:|---:|---:|---:|---:|---:|
+| [Integer loop](bench/cases/01_tight_loop.js) | 64.14 | 16.38 | 80.29 | 9.01 | 4.90× | 8.92× |
+| [Recursive Fibonacci (32)](bench/cases/02_fib32.js) | 131.93 | 15.03 | 93.78 | 16.66 | 6.24× | 5.63× |
+| [Object property updates](bench/cases/03_obj_ic_prop.js) | 44.00 | 9.78 | 30.76 | 6.60 | 3.15× | 4.66× |
+| [Sieve (200,000)](bench/cases/04_sieve200k.js) | 8.66 | 3.48 | 9.00 | 7.64 | 2.59× | 1.18× |
+| [Floating-point physics](bench/cases/05_physics_f64.js) | 187.54 | 53.98 | 150.12 | 21.52 | 2.78× | 6.98× |
+| [VDOM build and diff](bench/cases/06_aster_vdom.js) | 17.66 | 18.57 | 23.08 | 10.77 | 1.24× | 2.14× |
+| [JSON round trips](bench/cases/07_aster_json.js) | 17.11 | 16.64 | 37.62 | 15.53 | 2.26× | 2.42× |
+| [2D transforms](bench/cases/08_aster_numeric.js) | 18.79 | 4.09 | 11.50 | 4.56 | 2.81× | 2.52× |
+| [Closures and callbacks](bench/cases/09_closures_hof.js) | 10.85 | 7.47 | 7.73 | 5.62 | 1.04× | 1.37× |
+| [Class-based DOM tree](bench/cases/10_class_dom_tree.js) | 9.49 | 8.48 | 9.74 | 5.75 | 1.15× | 1.69× |
+| [Exceptions](bench/cases/11_try_catch_error.js) | 3.45 | 3.53 | 12.16 | 27.07 | 3.45× | 0.45× |
+| [Typed array DSP](bench/cases/12_typed_array_dsp.js) | 5.50 | 1.33 | 5.90 | 5.91 | 4.43× | 1.00× |
+| [Array and string methods](bench/cases/13_array_str_hof.js) | 1.25 | 1.27 | 1.72 | 4.50 | 1.36× | 0.38× |
+| [Async and Promises](bench/cases/14_async_promise.js) | 0.58 | 0.57 | 2.45 | 5.90 | 4.27× | 0.41× |
+| [Modern syntax, Map and Set](bench/cases/15_modern_es_collections.js) | 0.80 | 0.85 | 0.70 | 7.02 | 0.83× | 0.10× |
 
 [`bench/compare.sh`](bench/compare.sh) times the script body inside each engine.
 XJS includes JIT compilation and the microtask drain. The timers exclude process
 startup and initial source parsing. Async completion and console output depend
 on the host, so treat sub-millisecond differences with caution. These results
-compare whole engines on this machine. They do not isolate CX versus C.
+compare whole engines on this machine. Set `XJS_BENCH_JSON=build/timings.json`
+to save the unrounded readings and verified outputs.
 
 [More measurements](docs/arm64-hot-paths.md) cover warm calls from C, allocation,
 deep property access and GC pauses.
@@ -340,9 +364,9 @@ done
 XJS_BUILD_DIR="$d" bash bench/compare.sh
 ```
 
-Use `"$d/xjs" --no-jit bench-file "$script"` in the interpreter loop to
-reproduce the interpreter column with the same build. The regular expression
-program and working buffers count toward the VM allocator limit. Literal
+The comparison script runs the same XJS binary with JIT enabled and with
+`--no-jit`. The regular expression program and working buffers count toward
+the VM allocator limit. Literal
 validation during parsing uses compiler scratch space outside that limit.
 
 ## Internals
