@@ -1048,6 +1048,26 @@ static void test_value_lifetimes(void) {
     assert(!ta.live_bytes && !ta.live_blocks);
 }
 
+typedef struct {
+    XjsVm *vm;
+    int calls;
+} CompileInterrupt;
+
+static int compile_during_loop(void *opaque) {
+    CompileInterrupt *state = opaque;
+    if (++state->calls == 1) {
+        /* Force a code-buffer relocation while a backward jump is active. */
+        char source[8192];
+        for (size_t i = 0; i < sizeof(source); i += 2) {
+            source[i] = '1';
+            source[i + 1] = ';';
+        }
+        XjsVal compiled;
+        assert(xjs_compile_script(state->vm, source, sizeof(source), &compiled) == XJS_OK);
+    }
+    return 0;
+}
+
 static void test_hot_reentry(void) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
@@ -1133,6 +1153,12 @@ static void test_persistent_declarations(bool interpreter) {
         "return total;}growTable();";
     assert(xjs_eval(vm, nested, strlen(nested), &result) == XJS_OK);
     assert(xjs_as_i32(result) == 5450);
+
+    CompileInterrupt state = {vm, 0};
+    xjs_set_interrupt_handler(vm, compile_during_loop, &state);
+    const char *loop = "var guarded={hits:0};for(let i=0;i<9000;i++)guarded.hits++;guarded.hits;";
+    assert(xjs_eval(vm, loop, strlen(loop), &result) == XJS_OK);
+    assert(state.calls >= 2 && xjs_as_i32(result) == 9000);
     xjs_vm_destroy(vm);
     assert(!ta.live_bytes && !ta.live_blocks);
 }

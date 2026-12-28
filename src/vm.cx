@@ -5398,10 +5398,13 @@ pub struct VmIsolate {
 
     fn exec_loop_inner(u32 init_proto, u32 init_closure, JsVal init_this, u32 init_base, u32 stop_depth, u32 stop_try_depth, u32 init_pc, u32 cur_async_frame) -> JsVal {
         const SharedModule* m = self.mod as <const SharedModule*>;
-        // Native callbacks may re-enter xjs_eval and grow the module and IC
-        // tables. Keep indices across instructions, never a pointer into a
-        // resizable table. The register stack has a fixed allocation.
+        // Cache the instruction pointer and the numeric IC offset between
+        // fast opcodes. Any path that can run JS or a native callback must
+        // reach the refresh below or reload code before continuing. Never
+        // keep pointers into the prototype or IC arrays across a callback.
         u32 cur_proto = init_proto;
+        const u32* code = m->code as <const u32*>;
+        u32 cache_start = m->protos[cur_proto].ic_base;
         u32 cur_closure = init_closure;
         JsVal cur_this = init_this;
         u32 pc = init_pc;
@@ -5414,8 +5417,7 @@ pub struct VmIsolate {
         }
 
         while true {
-            u32 cache_start = m->protos[cur_proto].ic_base;
-            u32 ins = m->code[pc];
+            u32 ins = code[pc];
             pc += 1;
             u8 op = (ins & 0xFFu) as <u8>;
             u8 a  = ((ins >> 8) & 0xFFu) as <u8>;
@@ -5598,14 +5600,18 @@ pub struct VmIsolate {
                         if self.heap.mem.oom { self.has_error = true; return JS_UNDEFINED; }
                         if let ifn = self.interrupt_fn {
                             self.interrupt_tick += 1;
-                            if (self.interrupt_tick & 4095u) == 0 && ifn(self.interrupt_opaque) != 0 {
-                                self.has_error = true;
-                                self.throw_type_error("interrupted");
-                                return JS_UNDEFINED;
+                            if (self.interrupt_tick & 4095u) == 0 {
+                                if ifn(self.interrupt_opaque) != 0 {
+                                    self.has_error = true;
+                                    self.throw_type_error("interrupted");
+                                    return JS_UNDEFINED;
+                                }
+                                code = m->code as <const u32*>;
                             }
                         }
                         if self.heap.alloc_since_gc >= self.heap.gc_threshold {
                             self.run_gc(base + (m->protos[cur_proto].max_regs as <u32>), cur_closure, cur_this);
+                            code = m->code as <const u32*>;
                         }
                         if let jfn = self.active_jit() {
                             if pc != self.skipped_loop && cur_async_frame == FREE_NONE && !self.track_ic && self.interrupt_fn == null && (op == OP_JMP || !self.has_open_upval_ge(base + (a as <u32>))) {
@@ -5620,6 +5626,7 @@ pub struct VmIsolate {
                                     CallFrame* cf = &self.frames[self.frame_depth];
                                     cur_this = self.finish_call(cf, jret, cur_this);
                                     cur_proto = cf->proto_idx; cur_closure = cf->closure_id;
+                                    cache_start = m->protos[cur_proto].ic_base;
                                     pc = cf->pc; base = cf->base; R = &regs[base];
                                 } else if jrc == JIT_SKIP_SITE {
                                     self.skipped_loop = pc;
@@ -5807,6 +5814,7 @@ pub struct VmIsolate {
                     CallFrame* cf = &self.frames[self.frame_depth];
                     cur_this = self.finish_call(cf, ret_v, cur_this);
                     cur_proto = cf->proto_idx;
+                    cache_start = m->protos[cur_proto].ic_base;
                     cur_closure = cf->closure_id;
                     pc = cf->pc;
                     base = cf->base;
@@ -7026,6 +7034,10 @@ pub struct VmIsolate {
                 self.has_exception = false;
                 self.exception_val = JS_UNDEFINED;
             }
+            // Slow instructions may grow the module through nested eval or
+            // Function, enter a different frame, or unwind to a handler.
+            code = m->code as <const u32*>;
+            cache_start = m->protos[cur_proto].ic_base;
         }
         return JS_UNDEFINED;
     }
