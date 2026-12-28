@@ -40,6 +40,13 @@ static XjsVal host_print(XjsVm *vm, void *data, XjsVal self, int argc, const Xjs
     return xjs_undefined();
 }
 
+static XjsVal host_detach(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    (void)data;
+    (void)self;
+    xjs_detach_array_buffer(vm, argc ? argv[0] : xjs_undefined());
+    return xjs_undefined();
+}
+
 static XjsVal host_gc(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
     (void)data;
     (void)self;
@@ -122,6 +129,7 @@ static int run(XjsVm *vm, int argc, char **argv, bool module, bool strict, bool 
         !xjs_obj_set(vm, env, "global", xjs_global_object(vm)) ||
         /* The library's indirect eval calls xjs_eval in the global environment. */
         !xjs_obj_set(vm, env, "evalScript", xjs_get_global(vm, "eval")) ||
+        !xjs_obj_set(vm, env, "detachArrayBuffer", xjs_new_native_function(vm, host_detach, NULL)) ||
         !xjs_obj_set(vm, env, "gc", xjs_new_native_function(vm, host_gc, NULL)) ||
         !binding(vm, "print", xjs_new_native_function(vm, host_print, NULL)))
         return HARNESS;

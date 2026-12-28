@@ -73,6 +73,20 @@ pub let u8 TYPED_BIGUINT64 = 10;
 pub let u8 TYPED_DATAVIEW = 11;
 pub let u8 TYPED_ARRAYBUF = 12;
 pub let u8 TYPED_FLOAT16 = 13;
+pub let u8 TYPED_SHARED = 14;
+
+// Buffer properties are mirrored on views, so bounds and write checks
+// never need to chase a backing store on the indexed access path.
+pub let u32 BUF_DETACHED = 1;
+pub let u32 BUF_RESIZABLE = 2;
+pub let u32 BUF_IMMUTABLE = 4;
+pub let u32 VIEW_OOB = 8;
+pub let u32 VIEW_TRACKING = 16;
+pub let u32 VIEW_INVALID = 9; // BUF_DETACHED | VIEW_OOB
+
+pub fn typed_buffer_kind(u8 kind) -> bool {
+    return kind == TYPED_ARRAYBUF || kind == TYPED_SHARED;
+}
 
 pub fn typed_elements(u8 kind) -> bool {
     return kind < TYPED_DATAVIEW || kind == TYPED_FLOAT16;

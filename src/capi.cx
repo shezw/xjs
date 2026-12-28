@@ -2,6 +2,7 @@
 // Compiles to a standalone object/library exposing `xjs_*` symbols matching `include/xjs.h`.
 
 extern "C" include "stdio.h";
+extern "C" include "xjs_build.h";
 extern "C" include "stdlib.h";
 extern "C" include "string.h";
 extern "C" include "xjs.h";
@@ -17,12 +18,23 @@ import compiler;
 import vm;
 import jit_arm64;
 
+struct BufferWaiter {
+    BufferWaiter*? next = null;
+    JsVal          buffer = JS_UNDEFINED;
+    JsVal          promise = JS_UNDEFINED;
+    u32            pos = 0;
+    f64            deadline = -1.0;
+}
+
 pub struct XjsVmImpl {
     pub SharedModule mod;
     pub VmIsolate    iso;
     pub XjsMem       host_mem;
     void*?           date_cache = null;
     usize            date_cache_size = 0;
+    BufferWaiter*?   wait_head = null;
+    BufferWaiter*?   wait_tail = null;
+    f64              earliest_wait = -1.0;
     pub char[256]    last_err;
 }
 
@@ -49,6 +61,9 @@ pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
     *(&vm->host_mem) = m;
     vm->date_cache = null;
     vm->date_cache_size = 0;
+    vm->wait_head = null;
+    vm->wait_tail = null;
+    vm->earliest_wait = -1.0;
     vm->mod.init();
     _ = vm->mod.intern_cstr("constructor");
     _ = vm->mod.intern_cstr("toString");
@@ -72,6 +87,11 @@ pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
 pub fn xjs_vm_destroy(XjsVm*? vm_opt) {
     if vm_opt != null {
         XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+        while vm->wait_head != null {
+            BufferWaiter* w = vm->wait_head as <BufferWaiter*>;
+            vm->wait_head = w->next;
+            vm->iso.heap.mem.free_sized(w as <void*>, sizeof<BufferWaiter>());
+        }
         vm->iso.heap.mem.free_sized(vm->date_cache, vm->date_cache_size);
         vm->iso.destroy();
         vm->mod.destroy();
@@ -545,16 +565,86 @@ pub fn xjs_promise_result(const XjsVm*? vm_opt, XjsVal promise) -> XjsVal {
     return vm->iso.heap.promises[pid].result;
 }
 
+// This host runs one JS agent per VM. Wait records are FIFO by buffer
+// identity and byte position, including aliases with different widths.
+pub fn xjs_next_wait_ms(const XjsVm*? vm_opt) -> f64 {
+    if vm_opt == null { return -1.0; }
+    const XjsVmImpl* vm = (vm_opt as <const void*>) as <const XjsVmImpl*>;
+    if vm->earliest_wait < 0.0 { return -1.0; }
+    f64 left = vm->earliest_wait - xjs_wait_clock_ms();
+    return left < 0.0 ? 0.0 : left;
+}
+
+pub fn xjs_wait_async(XjsVm* vm_ptr, XjsVal buffer, u32 pos, f64 delay) -> XjsVal {
+    XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+    JsVal promise = xjs_new_promise(vm_ptr);
+    if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    void*? raw = vm->iso.heap.mem.alloc(sizeof<BufferWaiter>());
+    if raw == null { return JS_UNDEFINED; }
+    BufferWaiter* w = raw as <BufferWaiter*>;
+    w->next = null;
+    w->buffer = buffer;
+    w->pos = pos;
+    w->promise = promise;
+    w->deadline = -1.0;
+    if delay >= 0.0 {
+        w->deadline = xjs_wait_clock_ms() + delay;
+        if vm->earliest_wait < 0.0 || w->deadline < vm->earliest_wait { vm->earliest_wait = w->deadline; }
+    }
+    vm->iso.heap.pin_val(buffer);
+    vm->iso.heap.pin_val(promise);
+    if let last = vm->wait_tail { last->next = w; }
+    else { vm->wait_head = w; }
+    vm->wait_tail = w;
+    return promise;
+}
+
+pub fn xjs_notify_waiters(XjsVm* vm_ptr, XjsVal buffer, u32 pos, u32 count) -> u32 {
+    XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+    if vm->wait_head == null { return 0; }
+    f64 now = vm->earliest_wait < 0.0 ? 0.0 : xjs_wait_clock_ms();
+    vm->earliest_wait = -1.0;
+    u32 woke = 0;
+    BufferWaiter*? kept = null;
+    BufferWaiter*? current = vm->wait_head;
+    while current != null {
+        BufferWaiter* w = current as <BufferWaiter*>;
+        current = w->next;
+        bool expired = w->deadline >= 0.0 && w->deadline <= now;
+        if expired || (woke < count && w->buffer == buffer && w->pos == pos) {
+            if let prior = kept { prior->next = current; }
+            else { vm->wait_head = current; }
+            if !expired { woke += 1; }
+            JsVal status = val_shared_str(vm->mod.intern_cstr(expired ? "timed-out" : "ok"));
+            vm->iso.promise_resolve_val(val_as_u32(w->promise), status);
+            vm->iso.heap.unpin_val(w->promise);
+            vm->iso.heap.unpin_val(w->buffer);
+            vm->iso.heap.mem.free_sized(w as <void*>, sizeof<BufferWaiter>());
+        } else {
+            if w->deadline >= 0.0 && (vm->earliest_wait < 0.0 || w->deadline < vm->earliest_wait) {
+                vm->earliest_wait = w->deadline;
+            }
+            kept = w;
+        }
+    }
+    vm->wait_tail = kept;
+    return woke;
+}
+
 pub fn xjs_has_pending_jobs(const XjsVm*? vm_opt) -> bool {
     if vm_opt == null { return false; }
     const XjsVmImpl* vm = (vm_opt as <const void*>) as <const XjsVmImpl*>;
-    return vm->iso.heap.has_pending_jobs();
+    return vm->iso.heap.has_pending_jobs() || xjs_next_wait_ms(vm_opt) == 0.0;
 }
 
 pub fn xjs_step_microtask(XjsVm*? vm_opt) -> i32 {
     if vm_opt == null { return -1; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     if vm->iso.heap.mem.oom { return -1; }
+    if xjs_next_wait_ms(vm_opt) == 0.0 {
+        _ = xjs_notify_waiters(vm_opt as <XjsVm*>, JS_UNDEFINED, 0, 0);
+        return vm->iso.heap.mem.oom ? -1 : 1;
+    }
     return vm->iso.step_microtask();
 }
 
@@ -569,6 +659,7 @@ pub fn xjs_drain_microtasks(XjsVm*? vm_opt) -> XjsStatus {
     if vm_opt == null { return XJS_ERR_INVALID; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     if vm->iso.heap.mem.oom { return XJS_ERR_OOM; }
+    if xjs_next_wait_ms(vm_opt) == 0.0 { _ = xjs_notify_waiters(vm_opt as <XjsVm*>, JS_UNDEFINED, 0, 0); }
     bool ok = vm->iso.drain_microtasks();
     if vm->iso.heap.mem.oom { return XJS_ERR_OOM; }
     if vm->iso.has_exception { return XJS_ERR_EXCEPTION; }
@@ -1151,6 +1242,7 @@ pub fn xjs_set_builtin_proto(XjsVm*? vm_opt, i32 which, XjsVal proto_obj) {
         case 28: vm->iso.weakmap_proto_obj = oid;
         case 29: vm->iso.weakset_proto_obj = oid;
         case 30: vm->iso.typed_kind_protos[TYPED_FLOAT16] = oid;
+        case 31: vm->iso.typed_kind_protos[TYPED_SHARED] = oid;
         default: {
             if which >= 11 && which < 24 { vm->iso.typed_kind_protos[which - 11] = oid; }
             else if which >= 24 && which <= 26 {
@@ -1344,8 +1436,77 @@ pub fn xjs_typed_from(XjsVm*? vm_opt, XjsVal ctor, XjsVal src, XjsVal mapper, Xj
     return vm->iso.typed_from_items(0, src, ctor, mapper, recv);
 }
 
+pub fn xjs_typed_state(XjsVm*? vm_opt, XjsVal v, u32*? maximum) -> u32 {
+    if let initial = maximum { *initial = 0; }
+    if vm_opt == null || !val_is_typed(v) { return VIEW_INVALID; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    u32 id = val_as_u32(v);
+    if id >= vm->iso.heap.typeds_len { return VIEW_INVALID; }
+    JsTypedArray* t = &vm->iso.heap.typeds[id];
+    if let p = maximum {
+        *p = t->buf_id != FREE_NONE ? vm->iso.heap.typeds[t->buf_id].extent : t->extent;
+    }
+    return t->flags;
+}
+
+pub fn xjs_buffer_create(XjsVm* vm_ptr, u8 kind, u32 length, u32 maximum, u32 flags) -> XjsVal {
+    XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+    u32 id = vm->iso.heap.new_typed_array(kind, length);
+    if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    vm->iso.heap.typeds[id].flags = flags;
+    vm->iso.heap.typeds[id].extent = maximum;
+    return val_typed(id);
+}
+
+pub fn xjs_view_tracking(XjsVm* vm_ptr, XjsVal view) -> XjsVal {
+    if val_is_typed(view) {
+        XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+        vm->iso.heap.typeds[val_as_u32(view)].flags |= VIEW_TRACKING;
+    }
+    return view;
+}
+
+pub fn xjs_buffer_resize(XjsVm* vm_ptr, XjsVal buffer, u32 len) -> bool {
+    XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+    u32 id = val_as_u32(buffer);
+    if vm->iso.heap.typeds[id].owns_data == 0 { vm->iso.throw_type_error("Cannot resize an alias"); return false; }
+    return vm->iso.heap.resize_buffer(id, len);
+}
+
+pub fn xjs_detach_array_buffer(XjsVm*? vm_opt, XjsVal v) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    u32 id = val_as_u32(v);
+    if !val_is_typed(v) || id >= vm->iso.heap.typeds_len || vm->iso.heap.typeds[id].kind != TYPED_ARRAYBUF ||
+       vm->iso.heap.typeds[id].owns_data == 0 || (vm->iso.heap.typeds[id].flags & BUF_IMMUTABLE) != 0 {
+        vm->iso.throw_type_error("Cannot detach this buffer"); return false;
+    }
+    vm->iso.heap.detach_buffer(id);
+    return true;
+}
+
+// Transfer moves the allocation. No second full-size copy has to fit
+// into the host's budget. Failed reallocations leave the source intact.
+pub fn xjs_buffer_transfer(XjsVm* vm_ptr, XjsVal v, u32 length, u32 maximum, u32 flags) -> XjsVal {
+    XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+    u32 src = val_as_u32(v);
+    if vm->iso.heap.typeds[src].owns_data == 0 {
+        vm->iso.throw_type_error("Cannot transfer an alias"); return JS_UNDEFINED;
+    }
+    u32 dst = vm->iso.heap.new_typed_array(TYPED_ARRAYBUF, 0);
+    if vm->iso.heap.mem.oom || !vm->iso.heap.resize_buffer(src, length, false) { return JS_UNDEFINED; }
+    JsTypedArray* out = &vm->iso.heap.typeds[dst];
+    out->flags = flags;
+    out->extent = maximum;
+    out->len = length; out->byte_len = length;
+    out->data = vm->iso.heap.typeds[src].data;
+    vm->iso.heap.typeds[src].data = null;
+    vm->iso.heap.detach_buffer(src);
+    return val_typed(dst);
+}
+
 pub fn xjs_new_typed_array(XjsVm*? vm_opt, u8 kind, u32 len) -> XjsVal {
-    if vm_opt == null { return JS_UNDEFINED; }
+    if vm_opt == null || kind > TYPED_SHARED { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     u32 tid = vm->iso.heap.new_typed_array(kind, len);
     if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
@@ -1353,7 +1514,7 @@ pub fn xjs_new_typed_array(XjsVm*? vm_opt, u8 kind, u32 len) -> XjsVal {
 }
 
 pub fn xjs_new_typed_view(XjsVm*? vm_opt, u8 kind, XjsVal backing, u32 byte_off, u32 elem_len) -> XjsVal {
-    if vm_opt == null || !val_is_typed(backing) { return JS_UNDEFINED; }
+    if vm_opt == null || !val_is_typed(backing) || kind > TYPED_SHARED { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     u32 tid = vm->iso.heap.new_typed_view(kind, val_as_u32(backing), byte_off, elem_len);
     if tid == FREE_NONE {
@@ -1374,6 +1535,7 @@ pub fn xjs_typed_info(XjsVm*? vm_opt, XjsVal v, u8*? out_kind, u32*? out_len, u3
     if let p = out_kind { *p = t->kind; }
     if let p = out_len { *p = t->len; }
     if let p = out_byte_len { *p = t->byte_len; }
+    // Expose the original offset to subarray even when temporarily out of bounds.
     if let p = out_byte_off { *p = t->byte_offset; }
     if let p = out_backing {
         u32 buffer = vm->iso.heap.typed_buffer(tid);

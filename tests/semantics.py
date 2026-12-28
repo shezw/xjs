@@ -274,6 +274,18 @@ CASES = {
         console.log("a
         b");
     """, None),
+    "shape-index-runs": ("""
+        const a={length:10000}, b={length:10000}, c={length:10000};
+        for(let i=0;i<a.length;i++)a[i]=i;
+        for(let i=0;i<5000;i++)b[i]=2*i;
+        b.extra=7;
+        for(let i=5000;i<b.length;i++)b[i]=2*i;
+        for(let i=c.length-1;i>=9800;i--)c[i]=i;
+        delete a[4444];
+        console.log(4444 in a,4444 in b,a[4445],b[5000],c[9800],9799 in c);
+        a[4444]=-1;
+        console.log(a[0],a[4444],a[9999],b.extra,b[9999],10000 in b,Object.keys(a).length);
+    """, "false true 4445 10000 9800 false\n0 -1 9999 7 19998 false 10001"),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));

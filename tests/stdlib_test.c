@@ -489,6 +489,51 @@ int main(void) {
         "return [a.toHex(),log].join('|');})()",
         "abff|SyntaxErrorSyntaxError");
 
+    run_check(vm, "Resizable buffers with fixed and tracking views",
+        "(function(){const b=new ArrayBuffer(12,{maxByteLength:24});"
+        "const a=new Uint16Array(b,4),f=new DataView(b,4,6),v=a.subarray(1);"
+        "f.setUint8(0,12);f.setUint8(4,22);b.resize(7);"
+        "let err;try{f.getUint8(0);}catch(e){err=e.name;}"
+        "const before=[a.length,v.byteOffset,v.length,f.byteOffset,f.byteLength,err];"
+        "b.resize(16);return before.concat([a.length,v.length,f.byteOffset,f.byteLength,f.getUint8(0),f.getUint8(4)]).join('|');})()",
+        "1|6|0|0|0|TypeError|6|5|4|6|12|0");
+
+    run_check(vm, "Transfer rechecks and restores bounds after conversions",
+        "(function(){const b=new ArrayBuffer(10,{maxByteLength:24}),v=new Uint8Array(b,4);"
+        "b.resize(0);const w=v.subarray({valueOf(){b.resize(8);return 1;}});"
+        "w[0]=99;const c=b.transfer(16),d=c.transferToFixedLength();"
+        "return [b.detached,b.resizable,v.length,w.length,c.detached,d.byteLength,d.resizable,new Uint8Array(d)[4]].join('|');})()",
+        "true|true|0|0|true|16|false|99");
+
+    run_check(vm, "Immutable buffer metadata, coercions and JIT stores",
+        "(function(){const a=new Uint8Array([1,2,3,4]), f=new Uint8Array(a.buffer.sliceToImmutable());"
+        "function put(v,i){v[i]=42;}"
+        "for(let i=0;i<5000;i++) put(a,i&3);"
+        "put(f,1);let log='';try{(function(){'use strict';f[2]=1;})();}catch(e){log+=e.name;}"
+        "try{new DataView(f.buffer).setUint8({valueOf(){log+='!';return 0;}},4);}catch(e){log+=e.name;}"
+        "return [log,f.join(),Reflect.set(f,'0',5),Object.getOwnPropertyDescriptor(f,'2').writable,f.buffer.immutable].join('|');})()",
+        "TypeErrorTypeError|1,2,3,4|false|false|true");
+
+    run_check(vm, "Growable shared storage keeps aliases and its brand",
+        "(function(){const b=new SharedArrayBuffer(8,{maxByteLength:24}), a=new Int32Array(b),v=new DataView(b,4);"
+        "a[1]=321;b.grow(16);let err;try{b.grow(0);}catch(e){err=e.name;}"
+        "const c=b.slice(4,12);return [b.growable,c instanceof SharedArrayBuffer,c.growable,v.byteLength,a.length,a[2],new Int32Array(c)[0],err].join('|');})()",
+        "true|true|false|12|4|0|321|RangeError");
+
+    run_check(vm, "Atomics operations recheck bounds after coercion",
+        "(function(){const b=new ArrayBuffer(12,{maxByteLength:16}),a=new Int32Array(b),f=new Int32Array(b,4,2);"
+        "a[0]=7;let log='';try{Atomics.add(f,0,{valueOf(){b.resize(6);return 9;}});}catch(e){log+=e.name;}"
+        "try{Atomics.load(a,{valueOf(){b.resize(3);return 0;}});}catch(e){log+=e.name;}"
+        "b.resize(4);return log+'|'+Atomics.load(a,0);})()",
+        "TypeErrorRangeError|7");
+
+    run_check(vm, "Atomics signed wrap, big words and nonblocking agent",
+        "(function(){const a=new Int8Array([126]),b=new BigUint64Array(new SharedArrayBuffer(8));"
+        "const i=new Int32Array(new SharedArrayBuffer(4));i[0]=1;let log='';"
+        "try{Atomics.wait(i,0,0,0);}catch(e){log+=e.name;}"
+        "return [log,Atomics.add(a,0,3),Atomics.compareExchange(a,0,-127,-1),a[0],Atomics.store(b,0,-1n),Atomics.add(b,0,2n),b[0],Atomics.waitAsync(i,0,-1,0).value,Atomics.waitAsync(i,0,1,0).value].join('|');})()",
+        "TypeError|126|-127|-1|-1|18446744073709551615|1|not-equal|timed-out");
+
     run_check(vm, "ArrayBuffer+TypedArray+DataView",
         "var ab = new ArrayBuffer(16);"
         "var dv = new DataView(ab);"

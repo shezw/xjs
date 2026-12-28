@@ -341,6 +341,7 @@ pub struct JitArm32State {
     u32 off_ta_data = 0;
     u32 off_ta_len = 0;
     u32 off_ta_kind = 0;
+    u32 off_ta_flags = 0;
 
     u32 sz_clo = 0;
     u32 off_clo_proto = 0;
@@ -387,6 +388,7 @@ pub struct JitArm32State {
         self.off_ta_data = ((&t.data) as <usize> - tb) as <u32>;
         self.off_ta_len  = ((&t.len) as <usize> - tb) as <u32>;
         self.off_ta_kind = ((&t.kind) as <usize> - tb) as <u32>;
+        self.off_ta_flags = ((&t.flags) as <usize> - tb) as <u32>;
 
         JsClosure cl;
         usize clb = (&cl) as <usize>;
@@ -1268,6 +1270,9 @@ pub struct JitArm32State {
                     a.ldr_imm(3, 1, self.off_ta_len);
                     a.cmp_r(2, 3);
                     u32 jb_ta_oob = a.emit_bcond(A32_HS, 0);
+                    a.ldr_imm(3, 1, self.off_ta_flags);
+                    a.cmp_imm8(3, 0);
+                    u32 jb_special_view = a.emit_bcond(A32_NE, 0);
                     a.ldrb_imm(3, 1, self.off_ta_kind);
                     a.ldr_imm(1, 1, self.off_ta_data);
 
@@ -1329,6 +1334,7 @@ pub struct JitArm32State {
                     a.patch_bcond(jb_hole, A32_EQ, a.len);
                     a.patch_bcond(jb_tag, A32_NE, a.len);
                     a.patch_bcond(jb_ta_oob, A32_HS, a.len);
+                    a.patch_bcond(jb_special_view, A32_NE, a.len);
                     a.patch_bcond(jb_u8_v, A32_NE, a.len);
                     a.patch_bcond(jb_f32_v, A32_NE, a.len);
                     a.patch_bcond(jb_i32_v, A32_NE, a.len);

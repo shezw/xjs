@@ -1823,24 +1823,6 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj, JSValueConst replacer
 
 /* ─── ArrayBuffers & TypedArrays ────────────────────────────────────────── */
 
-static uint8_t qjs_ta_to_xjs_kind(JSTypedArrayEnum t)
-{
-    switch (t) {
-        case JS_TYPED_ARRAY_UINT8:      return 0;
-        case JS_TYPED_ARRAY_INT32:      return 1;
-        case JS_TYPED_ARRAY_FLOAT32:    return 2;
-        case JS_TYPED_ARRAY_FLOAT64:    return 3;
-        case JS_TYPED_ARRAY_UINT32:     return 4;
-        case JS_TYPED_ARRAY_INT8:       return 5;
-        case JS_TYPED_ARRAY_UINT8C:     return 6;
-        case JS_TYPED_ARRAY_INT16:      return 7;
-        case JS_TYPED_ARRAY_UINT16:     return 8;
-        case JS_TYPED_ARRAY_BIG_INT64:  return 9;
-        case JS_TYPED_ARRAY_BIG_UINT64: return 10;
-        default:                        return 0;
-    }
-}
-
 static int xjs_kind_to_qjs_ta(uint8_t k)
 {
     switch (k) {
@@ -1855,37 +1837,40 @@ static int xjs_kind_to_qjs_ta(uint8_t k)
         case 8:  return JS_TYPED_ARRAY_UINT16;
         case 9:  return JS_TYPED_ARRAY_BIG_INT64;
         case 10: return JS_TYPED_ARRAY_BIG_UINT64;
+        case 13: return JS_TYPED_ARRAY_FLOAT16;
         default: return -1;
     }
 }
 
-static size_t xjs_kind_bpe(uint8_t k)
-{
-    if (k == 7 || k == 8) return 2;
-    if (k == 1 || k == 2 || k == 4) return 4;
-    if (k == 3 || k == 9 || k == 10) return 8;
-    return 1;
-}
-
-JSValue JS_NewArrayBufferCopy(JSContext *ctx, const uint8_t *buf, size_t len)
+static JSValue new_buffer_copy(JSContext *ctx, const uint8_t *buf, size_t len, JS_BOOL shared)
 {
     xjs_qjs_set_active(ctx);
-    XjsVal ab = xjs_new_typed_array(ctx->vm, 12 /* TYPED_ARRAYBUF */, (uint32_t)len);
+    if (len > UINT32_MAX) return JS_ThrowRangeError(ctx, "ArrayBuffer too large");
+    XjsVal ab = xjs_new_typed_array(ctx->vm, shared ? 14 : 12, (uint32_t)len);
+    if (xjs_is_undefined(ab)) return JS_EXCEPTION;
     uint8_t *dst = xjs_typed_data(ctx->vm, ab, NULL);
     if (dst && buf && len) memcpy(dst, buf, len);
     return ab;
 }
 
+JSValue JS_NewArrayBufferCopy(JSContext *ctx, const uint8_t *buf, size_t len)
+{
+    return new_buffer_copy(ctx, buf, len, 0);
+}
+
 JSValue JS_NewArrayBuffer(JSContext *ctx, uint8_t *buf, size_t len,
                           JSFreeArrayBufferDataFunc *free_func, void *opaque, JS_BOOL is_shared)
 {
-    (void)is_shared;
-    JSValue ab = JS_NewArrayBufferCopy(ctx, buf, len);
+    JSValue ab = new_buffer_copy(ctx, buf, len, is_shared);
     if (free_func) free_func(ctx->rt, opaque, buf);
     return ab;
 }
 
-void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj) { (void)ctx; (void)obj; }
+void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
+{
+    xjs_qjs_set_active(ctx);
+    if (xjs_typed_kind(ctx->vm, obj) == 12) xjs_detach_array_buffer(ctx->vm, obj);
+}
 
 JS_BOOL JS_IsArrayBuffer(JSValueConst obj)
 {
@@ -1896,8 +1881,9 @@ JS_BOOL JS_IsArrayBuffer(JSValueConst obj)
 uint8_t *JS_GetArrayBuffer(JSContext *ctx, size_t *psize, JSValueConst obj)
 {
     xjs_qjs_set_active(ctx);
-    if (!xjs_is_typed_array(obj) || xjs_typed_kind(ctx->vm, obj) != 12) {
+    if (!xjs_is_buffer_kind(xjs_typed_kind(ctx->vm, obj)) || (xjs_typed_state(ctx->vm, obj, NULL) & XJS_DETACHED)) {
         if (psize) *psize = 0;
+        JS_ThrowTypeError(ctx, "invalid or detached ArrayBuffer");
         return NULL;
     }
     return xjs_typed_data(ctx->vm, obj, psize);
@@ -1909,14 +1895,14 @@ JSValue JS_NewTypedArray(JSContext *ctx, int argc, JSValueConst *argv, JSTypedAr
     static const char *names[12] = {
         "Uint8ClampedArray", "Int8Array", "Uint8Array", "Int16Array", "Uint16Array",
         "Int32Array", "Uint32Array", "BigInt64Array", "BigUint64Array",
-        "Float32Array", "Float32Array", "Float64Array"
+        "Float16Array", "Float32Array", "Float64Array"
     };
     int idx = (int)array_type;
-    if (idx < 0 || idx >= 12) idx = 2;
+    if (idx < 0 || idx >= 12) return JS_ThrowRangeError(ctx, "invalid typed array type");
     XjsVal ctor = xjs_get_global(ctx->vm, names[idx]);
     XjsVal out = JS_UNDEFINED;
     if (xjs_construct(ctx->vm, ctor, argc, (const XjsVal *)argv, &out) != XJS_OK)
-        return xjs_new_typed_array(ctx->vm, qjs_ta_to_xjs_kind(array_type), 0);
+        return JS_EXCEPTION;
     return out;
 }
 
@@ -1924,16 +1910,16 @@ JSValue JS_GetTypedArrayBuffer(JSContext *ctx, JSValueConst obj, size_t *pbyte_o
                                size_t *pbyte_length, size_t *pbytes_per_element)
 {
     xjs_qjs_set_active(ctx);
-    uint8_t kind = 0; uint32_t len = 0, blen = 0, boff = 0; XjsVal backing = JS_UNDEFINED;
-    if (!xjs_typed_info(ctx->vm, obj, &kind, &len, &blen, &boff, &backing) || kind == 12) {
-        return JS_ThrowTypeError(ctx, "not a TypedArray");
-    }
+    int kind = xjs_typed_kind(ctx->vm, obj);
+    if (!xjs_typed_elements(kind) || (xjs_typed_state(ctx->vm, obj, NULL) & XJS_INVALID_VIEW))
+        return JS_ThrowTypeError(ctx, "invalid or detached TypedArray");
+    uint32_t blen = 0, boff = 0;
+    XjsVal backing = JS_UNDEFINED;
+    xjs_typed_info(ctx->vm, obj, NULL, NULL, &blen, &boff, &backing);
+    if (xjs_is_undefined(backing)) return JS_EXCEPTION;
     if (pbyte_offset) *pbyte_offset = boff;
     if (pbyte_length) *pbyte_length = blen;
-    if (pbytes_per_element) *pbytes_per_element = xjs_kind_bpe(kind);
-    if (xjs_typed_kind(ctx->vm, backing) != 12) {
-        return xjs_new_typed_view(ctx->vm, 12 /* TYPED_ARRAYBUF */, backing, 0, blen);
-    }
+    if (pbytes_per_element) *pbytes_per_element = xjs_typed_width((uint8_t)kind);
     return backing;
 }
 

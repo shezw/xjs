@@ -171,11 +171,15 @@ static XjsVal uint8_codec(XjsVm *vm, void *data, XjsVal self, int argc, const Xj
     bool factory = op <= U8_FROM_64, encode = op >= U8_TO_HEX;
     bool hex = op == U8_FROM_HEX || op == U8_SET_HEX || op == U8_TO_HEX;
     if (!factory && xjs_typed_kind(vm, self) != 0) return typed_error(vm, 1, "Uint8Array required");
+    if (!factory && !encode && (xjs_typed_state(vm, self, NULL) & XJS_IMMUTABLE))
+        return typed_error(vm, 1, "Immutable Uint8Array");
     if (!encode && (!argc || !xjs_is_string(argv[0]))) return typed_error(vm, 1, "Expected a string");
     Base64Options options = {0};
     int pos = encode ? 0 : 1;
     if (!hex && argc > pos && !base64_options(vm, argv[pos], encode, &options)) return xjs_undefined();
 
+    if (!factory && (xjs_typed_state(vm, self, NULL) & XJS_INVALID_VIEW))
+        return typed_error(vm, 1, "Invalid Uint8Array view");
     ByteTarget out = {NULL, SIZE_MAX, 0, 0};
     if (!factory) out.dst = xjs_typed_data(vm, self, &out.limit);
     if (encode) return uint8_encode(vm, out.dst, out.limit, hex, options);

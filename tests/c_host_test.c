@@ -257,6 +257,43 @@ static void test_zero_copy_typed_array_and_exceptions(void) {
     }
     xjs_gc_collect(vm);
 
+    /* The C API accepts nested aliases. A move or detach must update even
+     * those created outside the standard library and release the bytes once. */
+    const char *create = "new ArrayBuffer(16,{maxByteLength:64})";
+    XjsVal owner, result;
+    assert(xjs_eval(vm, create, strlen(create), &owner) == XJS_OK);
+    assert(xjs_set_global(vm, "resized", owner));
+    XjsVal base = xjs_new_typed_view(vm, 0, owner, 4, 8);
+    XjsVal sub = xjs_new_typed_view(vm, 0, base, 2, 4);
+    xjs_pin(vm, sub);
+    size_t bytes;
+    uint32_t maximum = 0;
+    assert(xjs_typed_state(vm, sub, &maximum) == XJS_RESIZABLE && maximum == 64);
+    xjs_typed_data(vm, sub, &bytes)[0] = 33;
+    assert(bytes == 4 && xjs_typed_data(vm, owner, NULL)[6] == 33);
+    const char *resize = "resized.resize(64)";
+    assert(xjs_eval(vm, resize, strlen(resize), NULL) == XJS_OK);
+    xjs_gc_collect(vm);
+    const uint8_t *ptr = xjs_typed_data(vm, sub, &bytes);
+    assert(ptr && bytes == 4 && *ptr == 33 && ptr == xjs_typed_data(vm, owner, NULL) + 6);
+    assert(xjs_detach_array_buffer(vm, owner) && xjs_detach_array_buffer(vm, owner));
+    assert(!xjs_typed_data(vm, sub, &bytes) && !bytes);
+    assert((xjs_typed_state(vm, sub, &maximum) & XJS_DETACHED) && !maximum);
+    assert(!xjs_detach_array_buffer(vm, sub) && xjs_has_exception(vm));
+    xjs_clear_exception(vm);
+    xjs_unpin(vm, sub);
+    xjs_gc_collect(vm);
+
+    /* A copy would need more than 8 MiB. A same-size transfer moves the
+     * store, including its initialized bytes, without allocating a duplicate. */
+    const char *move =
+        "(()=>{const b=new ArrayBuffer(5*1024*1024), v=new Uint8Array(b);"
+        "v[42]=27; const c=b.transfer();"
+        "return b.detached && v.byteLength===0 && new Uint8Array(c)[42]===27;})()";
+    assert(xjs_eval(vm, move, strlen(move), &result) == XJS_OK);
+    assert(xjs_strict_eq(vm, result, xjs_bool(true)));
+    xjs_gc_collect(vm);
+
     /* A large default numeric sort stays inside the host allocator budget.
      * Retain the original view to verify that sorting a copy leaves it alone. */
     const char *sort_source =
@@ -292,6 +329,50 @@ static void test_zero_copy_typed_array_and_exceptions(void) {
     xjs_vm_destroy(vm);
     assert(ta.live_bytes == 0 && ta.live_blocks == 0);
     printf("  -> zero-copy TypedArray sum=130560 & bidirectional exceptions OK (0 leaks)\n");
+}
+
+static void test_atomic_waiters(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    assert(xjs_next_wait_ms(vm) == -1);
+    XjsVal result;
+    const char *start =
+        "const store=new SharedArrayBuffer(16,{maxByteLength:32});"
+        "const all=new Int32Array(store), tail=new BigInt64Array(store,8);"
+        "let wakes='';"
+        "Atomics.waitAsync(all,2,0).value.then(v=>wakes+='A'+v);"
+        "Atomics.waitAsync(tail,0,0n).value.then(v=>wakes+='B'+v);"
+        "Atomics.waitAsync(all,0,0).value.then(v=>wakes+='C'+v);"
+        "store.grow(32);";
+    assert(xjs_eval(vm, start, strlen(start), NULL) == XJS_OK);
+    xjs_gc_collect(vm);
+    assert(!xjs_has_pending_jobs(vm) && xjs_next_wait_ms(vm) == -1);
+    const char *one = "Atomics.notify(tail,0,1)";
+    assert(xjs_eval(vm, one, strlen(one), &result) == XJS_OK && xjs_as_i32(result) == 1);
+    assert(xjs_has_pending_jobs(vm) && xjs_drain_microtasks(vm) == XJS_OK);
+    xjs_gc_collect(vm);
+    const char *two = "Atomics.notify(all,2)+Atomics.notify(all,0)";
+    assert(xjs_eval(vm, two, strlen(two), &result) == XJS_OK && xjs_as_i32(result) == 2);
+    assert(xjs_drain_microtasks(vm) == XJS_OK);
+    const char *timer = "Atomics.waitAsync(all,0,0,1).value.then(v=>wakes+=v);";
+    assert(xjs_eval(vm, timer, strlen(timer), NULL) == XJS_OK);
+    assert(xjs_next_wait_ms(vm) >= 0);
+    xjs_gc_collect(vm);
+    /* Poll for at most one millisecond of requested wait time. */
+    while (xjs_next_wait_ms(vm) > 0) { }
+    assert(xjs_has_pending_jobs(vm));
+    assert(xjs_step_microtask(vm) == 1);
+    assert(xjs_drain_microtasks(vm) == XJS_OK && xjs_next_wait_ms(vm) == -1);
+    assert(xjs_eval(vm, "wakes", 5, &result) == XJS_OK);
+    assert(!strcmp(xjs_as_cstr(vm, result, NULL), "AokBokCoktimed-out"));
+    const char *pending = "Atomics.waitAsync(all,0,0)";
+    assert(xjs_eval(vm, pending, strlen(pending), NULL) == XJS_OK);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_blocks && !ta.live_bytes);
+    puts("[c_host_test] FIFO notifications, timeout and waiter GC passed");
 }
 
 static void test_tight_budget_oom_containment(void) {
@@ -1433,6 +1514,43 @@ static int eval_script(const char *source, size_t size) {
     return status;
 }
 
+#ifdef XJS_TEST_QJS_BRIDGE
+#include "../bridge/qjs_compat/quickjs.h"
+static void test_bridge_views(void) {
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    assert(rt && ctx);
+    JSValue n = JS_NewInt32(ctx, 3);
+    JSValue floats = JS_NewTypedArray(ctx, 1, &n, JS_TYPED_ARRAY_FLOAT16);
+    assert(JS_GetTypedArrayType(floats) == JS_TYPED_ARRAY_FLOAT16);
+    size_t offset, bytes, width;
+    JSValue buf = JS_GetTypedArrayBuffer(ctx, floats, &offset, &bytes, &width);
+    assert(JS_IsArrayBuffer(buf) && offset == 0 && bytes == 6 && width == 2);
+    assert(JS_GetArrayBuffer(ctx, &bytes, buf) && bytes == 6);
+    JS_DetachArrayBuffer(ctx, buf);
+    assert(JS_IsException(JS_GetTypedArrayBuffer(ctx, floats, NULL, NULL, NULL)));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    assert(!JS_GetArrayBuffer(ctx, &bytes, buf) && !bytes);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JSValue empty = JS_NewTypedArray(ctx, 0, NULL, JS_TYPED_ARRAY_UINT8);
+    JSValue backing = JS_GetTypedArrayBuffer(ctx, empty, &offset, &bytes, &width);
+    assert(JS_IsArrayBuffer(backing) && bytes == 0 && width == 1);
+    uint8_t data[3] = {1, 2, 3};
+    JSValue shared = JS_NewArrayBuffer(ctx, data, sizeof(data), NULL, NULL, 1);
+    assert(!JS_IsArrayBuffer(shared));
+    JS_DetachArrayBuffer(ctx, shared);
+    assert(JS_GetArrayBuffer(ctx, &bytes, shared)[1] == 2 && bytes == 3);
+    JS_FreeValue(ctx, shared);
+    JS_FreeValue(ctx, backing);
+    JS_FreeValue(ctx, empty);
+    JS_FreeValue(ctx, buf);
+    JS_FreeValue(ctx, floats);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    puts("[c_host_test] QuickJS adapter buffer checks passed");
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--eval")) return eval_script(argv[2], strlen(argv[2]));
     if (argc == 3 && !strcmp(argv[1], "--eval-file")) {
@@ -1453,6 +1571,10 @@ int main(int argc, char **argv) {
     }
     test_dom_cycle_gc_and_callbacks();
     test_zero_copy_typed_array_and_exceptions();
+    test_atomic_waiters();
+#ifdef XJS_TEST_QJS_BRIDGE
+    test_bridge_views();
+#endif
     test_tight_budget_oom_containment();
     test_host_async_event_loop();
     test_map_set_modern_es_gc_zero_leak();

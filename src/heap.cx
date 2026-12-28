@@ -267,6 +267,8 @@ pub struct JsTypedArray {
     u32      props_or_next = 0xFFFFFFFFu; // property object while live, free-list link otherwise
     u32      buf_id = 0xFFFFFFFFu;
     u32      byte_offset = 0;
+    u32      flags = 0;
+    u32      extent = 0;  // buffer maximum, or original element count of a fixed view
 }
 
 // Long sequences built from code units can be shared by immutable
@@ -537,7 +539,9 @@ pub struct JsMap {
 pub struct Shape {
     u32  parent_id = 0;
     u32  atom_id = 0;
-    u16  slot_idx = 0;
+    // Each transition adds exactly one slot (prop_count - 1). Reuse the
+    // redundant slot field for the length of the consecutive suffix minus one.
+    u16  run_back = 0;
     u16  prop_count = 0;
 }
 
@@ -1812,6 +1816,9 @@ pub struct IsolateHeap {
             if let dp = self.mem.alloc((init_cap as <usize>) * sizeof<JsVal>()) {
                 a->data = dp as <JsVal*>;
                 a->cap = init_cap;
+                // Charge one extra allocation per 512 bytes of array storage
+                // so large temporary arrays prompt GC at a VM safe point.
+                self.alloc_since_gc += init_cap >> 6;
             }
         }
         return id;
@@ -1842,6 +1849,7 @@ pub struct IsolateHeap {
             ncap = ncap > max_cap / 2 ? idx + 1 : ncap * 2;
         }
         if let np = self.mem.realloc_sized(a->data as <void*>, (a->cap as <usize>) * sizeof<JsVal>(), (ncap as <usize>) * sizeof<JsVal>()) {
+            self.alloc_since_gc += (ncap - a->cap) >> 6;
             a->data = np as <JsVal*>;
             a->cap = ncap;
             return true;
@@ -1968,6 +1976,8 @@ pub struct IsolateHeap {
         typed.gc_alive = 1;
         typed.props_or_next = FREE_NONE;
         typed.buf_id = FREE_NONE;
+        typed.extent = blen;
+        self.alloc_since_gc += blen >> 9;
         self.typeds[id] = typed;
         return id;
     }
@@ -1976,7 +1986,7 @@ pub struct IsolateHeap {
     // Transfer ownership without moving the bytes held by the embedder.
     fn typed_buffer(u32 id) -> u32 {
         if self.typeds[id].buf_id != FREE_NONE { return self.typeds[id].buf_id; }
-        if self.typeds[id].kind == TYPED_ARRAYBUF { return id; }
+        if typed_buffer_kind(self.typeds[id].kind) { return id; }
         u32 buffer = self.new_typed_array(TYPED_ARRAYBUF, 0);
         if self.mem.oom { return FREE_NONE; }
         // new_typed_array can relocate the pool. Acquire both pointers afterwards.
@@ -1985,6 +1995,8 @@ pub struct IsolateHeap {
         owner->data = view->data;
         owner->len = view->byte_len;
         owner->byte_len = view->byte_len;
+        owner->extent = view->byte_len;
+        view->extent = view->len;
         view->owns_data = 0;
         view->buf_id = buffer;
         return buffer;
@@ -1992,10 +2004,19 @@ pub struct IsolateHeap {
 
     fn new_typed_view(u8 kind, u32 backing_id, u32 byte_offset, u32 elem_len) -> u32 {
         if self.mem.oom || backing_id >= self.typeds_len { return 0; }
+        if (self.typeds[backing_id].flags & VIEW_INVALID) != 0 { return FREE_NONE; }
         u32 bytes = self.typeds[backing_id].byte_len;
         u32 width = self.typed_elem_size(kind);
-        if byte_offset > bytes || elem_len > (bytes - byte_offset) / width || byte_offset % width != 0 {
+        u32 absolute_offset = self.typeds[backing_id].byte_offset + byte_offset;
+        if byte_offset > bytes || elem_len > (bytes - byte_offset) / width || absolute_offset % width != 0 {
             return FREE_NONE;
+        }
+        // The embedding API can also supply a view. Keep one level of
+        // ownership so a relocation can update every alias in one pass.
+        if !typed_buffer_kind(self.typeds[backing_id].kind) || self.typeds[backing_id].buf_id != FREE_NONE {
+            byte_offset = absolute_offset;
+            backing_id = self.typed_buffer(backing_id);
+            if backing_id == FREE_NONE { return FREE_NONE; }
         }
         self.alloc_since_gc += 1;
         u32 id = 0;
@@ -2027,8 +2048,64 @@ pub struct IsolateHeap {
         typed.props_or_next = FREE_NONE;
         typed.buf_id = backing_id;
         typed.byte_offset = byte_offset;
+        typed.extent = elem_len;
+        typed.flags = b->flags & (BUF_RESIZABLE | BUF_IMMUTABLE);
         self.typeds[id] = typed;
         return id;
+    }
+
+    // A fixed view can become valid again when the buffer grows. Keep
+    // the original offset and extent even while its exposed length is zero.
+    fn refresh_views(u32 id) {
+        JsTypedArray* owner = &self.typeds[id];
+        for (u32 i = 0; i < self.typeds_len; i++) {
+            JsTypedArray* view = &self.typeds[i];
+            if view->gc_alive == 0 || view->buf_id != id { continue; }
+            u32 offset = view->byte_offset;
+            u32 width = self.typed_elem_size(view->kind);
+            view->flags = (view->flags & VIEW_TRACKING) | owner->flags;
+            u32 slots = offset > owner->byte_len ? 0 : (owner->byte_len - offset) / width;
+            u32 count = (view->flags & VIEW_TRACKING) != 0 ? slots : view->extent;
+            if (owner->flags & BUF_DETACHED) != 0 || offset > owner->byte_len || count > slots {
+                view->data = null; view->len = 0; view->byte_len = 0;
+                view->flags |= VIEW_OOB;
+            } else {
+                view->data = owner->data != null ? &owner->data[offset] : null;
+                view->len = count;
+                view->byte_len = count * width;
+            }
+        }
+    }
+
+    fn resize_buffer(u32 id, u32 size, bool refresh = true) -> bool {
+        JsTypedArray* owner = &self.typeds[id];
+        u32 old = owner->byte_len;
+        if size == old { return true; }
+        if size == 0 {
+            self.mem.free_sized(owner->data as <void*>, old as <usize>);
+            owner->data = null;
+        } else {
+            void*? data = self.mem.realloc_sized(owner->data as <void*>, old as <usize>, size as <usize>);
+            if data == null { return false; }
+            owner->data = data as <u8*>;
+            if size > old {
+                memset(&owner->data[old], 0, (size - old) as <usize>);
+                self.alloc_since_gc += (size - old) >> 9;
+            }
+        }
+        owner->byte_len = size;
+        owner->len = size;
+        if refresh { self.refresh_views(id); }
+        return true;
+    }
+
+    fn detach_buffer(u32 id) {
+        JsTypedArray* owner = &self.typeds[id];
+        self.mem.free_sized(owner->data as <void*>, owner->byte_len as <usize>);
+        owner->data = null;
+        owner->len = 0; owner->byte_len = 0; owner->extent = 0;
+        owner->flags |= BUF_DETACHED;
+        self.refresh_views(id);
     }
 
     // Large BigInts share the GC and allocator of immutable byte buffers
@@ -2116,7 +2193,7 @@ pub struct IsolateHeap {
 
     fn typed_set(u32 tid, u32 idx, JsVal v) {
         JsTypedArray* t = &self.typeds[tid];
-        if idx >= t->len || t->data == null { return; }
+        if idx >= t->len || t->data == null || (t->flags & BUF_IMMUTABLE) != 0 { return; }
         switch t->kind {
             case TYPED_UINT8:   t->data[idx] = (val_to_i32(v) & 255) as <u8>;
             case TYPED_UINT8C:
@@ -2744,7 +2821,7 @@ pub struct IsolateHeap {
             bool sym = (atom & ATOM_SYM_BIT) != 0;
             if (sym && symbols == 0) || (!sym && symbols == 2) { continue; }
             if !non_enum && self.objs[oid].hidden_slots != 0 {
-                u16 slot = self.shapes[sid].slot_idx;
+                u16 slot = self.shapes[sid].prop_count - 1;
                 if (self.objs[oid].hidden_slots & hidden_slot_bit(slot as <i32>)) != 0 { continue; }
             }
             if self.objs[oid].aux != null {
@@ -2790,7 +2867,7 @@ pub struct IsolateHeap {
         defer keys.release(&self.mem);
         for (u32 k = 0; k < keys.count; k++) {
             Shape* s = &self.shapes[keys.ids[k]];
-            JsVal v = self.obj_read_slot(&self.objs[src_oid], s->slot_idx);
+            JsVal v = self.obj_read_slot(&self.objs[src_oid], s->prop_count - 1);
             self.obj_set_prop_direct(dst_oid, s->atom_id, v);
             if self.mem.oom { return; }
         }
@@ -2802,8 +2879,12 @@ pub struct IsolateHeap {
         u32 cur = shape_id;
         while cur != 0 {
             Shape* s = &self.shapes[cur];
-            if s->atom_id == atom_id { return s->slot_idx as <i32>; }
-            cur = s->parent_id;
+            // Consecutively interned keys (e.g. a large array-like object)
+            // occupy consecutive slots. Skip the whole run on a miss.
+            u32 back = s->run_back as <u32>;
+            u32 distance = s->atom_id - atom_id;
+            if distance <= back { return ((s->prop_count as <u32>) - 1 - distance) as <i32>; }
+            cur = self.shapes[cur - back].parent_id;
         }
         return -1;
     }
@@ -2853,7 +2934,10 @@ pub struct IsolateHeap {
         Shape shape;
         shape.parent_id = from_shape;
         shape.atom_id = atom_id;
-        shape.slot_idx = new_slot;
+        if from_shape != 0 && from_shape + 1 == new_shape_id &&
+           atom_id != 0 && self.shapes[from_shape].atom_id + 1 == atom_id {
+            shape.run_back = self.shapes[from_shape].run_back + 1;
+        }
         shape.prop_count = new_slot + 1;
         self.shapes[new_shape_id] = shape;
         self.shapes_len += 1;

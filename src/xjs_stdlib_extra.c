@@ -132,10 +132,11 @@ static XjsVal typed_getter(XjsVm *vm, void *data, XjsVal self, int argc, const X
     (void)argv;
     int kind = xjs_typed_kind(vm, self);
     uintptr_t op = (uintptr_t)data;
-    if (kind < 0 || (op < 4 ? !xjs_typed_elements(kind) : kind != (op < 8 ? 11 : 12))) {
+    if (kind < 0 || (op < 4 ? !xjs_typed_elements(kind) : kind != (op < 8 ? 11 : op < 12 ? 12 : 14))) {
         xjs_throw(vm, xjs_new_error(vm, 1, "Invalid binary data receiver"));
         return xjs_undefined();
     }
+    if ((op & 3) == 2 && (xjs_typed_state(vm, self, NULL) & XJS_INVALID_VIEW)) return xjs_i32(0);
     uint32_t length, bytes, offset;
     XjsVal backing = xjs_undefined();
     xjs_typed_info(vm, self, NULL, &length, &bytes, &offset,
@@ -150,7 +151,7 @@ static XjsVal typed_getter(XjsVm *vm, void *data, XjsVal self, int argc, const X
 
 static void install_accessors(XjsVm *vm, XjsVal proto, uintptr_t base) {
     static const char *const getters[] = {"length", "byteLength", "byteOffset", "buffer"};
-    for (uintptr_t i = base ? 1 : 0; i < (base == 8 ? 2 : 4); ++i) {
+    for (uintptr_t i = base ? 1 : 0; i < (base >= 8 ? 2 : 4); ++i) {
         char name[32];
         snprintf(name, sizeof(name), "get %s", getters[i]);
         XjsVal get = xjs_native_info(vm, xjs_new_native_function(vm, typed_getter, (void *)(base + i)), name, 0);
@@ -158,7 +159,7 @@ static void install_accessors(XjsVm *vm, XjsVal proto, uintptr_t base) {
                             xjs_undefined(), get, xjs_undefined());
     }
     if (base) xjs_obj_define_prop(vm, proto, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
-        mk_str(vm, base == 4 ? "DataView" : "ArrayBuffer"), xjs_undefined(), xjs_undefined());
+        mk_str(vm, base == 4 ? "DataView" : base == 8 ? "ArrayBuffer" : "SharedArrayBuffer"), xjs_undefined(), xjs_undefined());
 }
 
 static const char *const typed_names[] = {
@@ -201,20 +202,103 @@ static XjsVal typed_result(XjsVm *vm, XjsVal value, XjsVal proto) {
 }
 
 static XjsVal fn_ArrayBuffer_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
+    (void)this_v;
     if (xjs_is_undefined(xjs_get_new_target(vm))) return typed_error(vm, 1, "ArrayBuffer requires new");
-    double size = 0;
+    double size = 0, max = 0;
     if (argc && !view_index(vm, argv[0], &size)) return xjs_undefined();
+    uint32_t flags = 0;
+    if (argc > 1 && (xjs_is_object(argv[1]) || xjs_is_array(argv[1]) || xjs_is_function(argv[1]) ||
+                     xjs_is_typed_array(argv[1]) || xjs_is_promise(argv[1]))) {
+        XjsVal value = xjs_obj_get(vm, argv[1], "maxByteLength");
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (!xjs_is_undefined(value)) {
+            if (!view_index(vm, value, &max)) return xjs_undefined();
+            if (size > max) return typed_error(vm, 2, "Exceeds maximum ArrayBuffer length");
+            flags = XJS_RESIZABLE;
+        }
+    }
     XjsVal proto = typed_prototype(vm);
     if (xjs_has_exception(vm)) return xjs_undefined();
-    if (size > UINT32_MAX) return typed_error(vm, 2, "Invalid ArrayBuffer length");
-    return typed_result(vm, xjs_new_typed_array(vm, 12, (uint32_t)size), proto);
+    if (size > UINT32_MAX || max > UINT32_MAX) return typed_error(vm, 2, "Invalid ArrayBuffer length");
+    XjsVal result = xjs_buffer_create(vm, ud ? 14 : 12, (uint32_t)size, (uint32_t)(flags ? max : size), flags);
+    return typed_result(vm, result, proto);
+}
+
+enum { AB_DETACHED, AB_IMMUTABLE, AB_RESIZABLE, AB_MAX, SAB_GROWABLE, SAB_MAX };
+
+static XjsVal buffer_getter(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)argc; (void)argv;
+    uintptr_t op = (uintptr_t)ud;
+    if (xjs_typed_kind(vm, self) != (op >= SAB_GROWABLE ? 14 : 12))
+        return typed_error(vm, 1, "Invalid buffer receiver");
+    uint32_t maximum;
+    unsigned flags = xjs_typed_state(vm, self, &maximum);
+    switch (op) {
+        case AB_DETACHED: return xjs_bool(flags & XJS_DETACHED);
+        case AB_IMMUTABLE: return xjs_bool(flags & XJS_IMMUTABLE);
+        case AB_RESIZABLE: case SAB_GROWABLE: return xjs_bool(flags & XJS_RESIZABLE);
+        default: return xjs_f64(maximum);
+    }
+}
+
+static XjsVal buffer_resize(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    uint32_t maximum;
+    if (xjs_typed_kind(vm, self) != (ud ? 14 : 12) || !(xjs_typed_state(vm, self, &maximum) & XJS_RESIZABLE))
+        return typed_error(vm, 1, "Resizable buffer required");
+    double length = 0;
+    if (argc && !view_index(vm, argv[0], &length)) return xjs_undefined();
+    if (xjs_typed_state(vm, self, NULL) & XJS_DETACHED) return typed_error(vm, 1, "Detached ArrayBuffer");
+    size_t bytes = 0;
+    xjs_typed_data(vm, self, &bytes);
+    if (length > maximum || (ud && length < bytes)) return typed_error(vm, 2, "Invalid buffer size");
+    xjs_buffer_resize(vm, self, (uint32_t)length);
+    return xjs_undefined();
+}
+
+enum { AB_MOVE, AB_FIXED, AB_FREEZE };
+
+static XjsVal buffer_transfer(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    if (xjs_typed_kind(vm, self) != 12) return typed_error(vm, 1, "ArrayBuffer required");
+    double length;
+    if (!argc || xjs_is_undefined(argv[0])) {
+        size_t bytes = 0;
+        xjs_typed_data(vm, self, &bytes);
+        length = bytes;
+    } else if (!view_index(vm, argv[0], &length)) return xjs_undefined();
+    uint32_t maximum;
+    unsigned flags = xjs_typed_state(vm, self, &maximum);
+    if (flags & (XJS_DETACHED | XJS_IMMUTABLE)) return typed_error(vm, 1, "Buffer cannot be transferred");
+    uintptr_t op = (uintptr_t)ud;
+    if (op != AB_MOVE) flags = op == AB_FREEZE ? XJS_IMMUTABLE : 0;
+    if (length > UINT32_MAX || ((flags & XJS_RESIZABLE) && length > maximum))
+        return typed_error(vm, 2, "Invalid transfer size");
+    if (!(flags & XJS_RESIZABLE)) maximum = (uint32_t)length;
+    return xjs_buffer_transfer(vm, self, (uint32_t)length, maximum, flags);
+}
+
+static void buffer_methods(XjsVm *vm, XjsVal proto, bool shared) {
+    static const char *const keys[] = {"detached", "immutable", "resizable", "maxByteLength",
+                                       "growable", "maxByteLength"};
+    for (uintptr_t i = shared ? SAB_GROWABLE : AB_DETACHED; i <= (shared ? SAB_MAX : AB_MAX); ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "get %s", keys[i]);
+        XjsVal get = xjs_native_info(vm, xjs_new_native_function(vm, buffer_getter, (void *)i), name, 0);
+        xjs_obj_define_prop(vm, proto, mk_str(vm, keys[i]), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                            xjs_undefined(), get, xjs_undefined());
+    }
+    if (shared) def_fn(vm, proto, "grow", 1, buffer_resize, (void *)1);
+    else {
+        def_fn(vm, proto, "resize", 1, buffer_resize, NULL);
+        def_fn(vm, proto, "transfer", 0, buffer_transfer, (void *)AB_MOVE);
+        def_fn(vm, proto, "transferToFixedLength", 0, buffer_transfer, (void *)AB_FIXED);
+        def_fn(vm, proto, "transferToImmutable", 0, buffer_transfer, (void *)AB_FREEZE);
+    }
 }
 
 static XjsVal fn_ArrayBuffer_isView(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
     if (argc < 1 || !xjs_is_typed_array(argv[0])) return xjs_bool(false);
-    return xjs_bool(xjs_typed_kind(vm, argv[0]) != 12);
+    return xjs_bool(!xjs_is_buffer_kind(xjs_typed_kind(vm, argv[0])));
 }
 
 /* Convert the index before converting a setter's value. Do the final
@@ -232,46 +316,53 @@ static bool view_index(XjsVm *vm, XjsVal value, double *result) {
 }
 
 static XjsVal make_data_view(XjsVm *vm, int argc, const XjsVal *argv) {
-    if (!argc || xjs_typed_kind(vm, argv[0]) != 12) {
-        xjs_throw(vm, xjs_new_error(vm, 1, "DataView requires an ArrayBuffer"));
-        return xjs_undefined();
-    }
-    double offset = 0, size;
+    if (!argc || !xjs_is_buffer_kind(xjs_typed_kind(vm, argv[0])))
+        return typed_error(vm, 1, "DataView requires a buffer");
+    double offset = 0;
     if (argc > 1 && !view_index(vm, argv[1], &offset)) return xjs_undefined();
+    unsigned state = xjs_typed_state(vm, argv[0], NULL);
+    if (state & XJS_DETACHED) return typed_error(vm, 1, "Detached ArrayBuffer");
     size_t n = 0;
     xjs_typed_data(vm, argv[0], &n);
-    if (offset <= n) {
-        size = n - offset;
-        if (argc > 2 && !xjs_is_undefined(argv[2]) && !view_index(vm, argv[2], &size))
-            return xjs_undefined();
-        if (size <= n - offset) {
-            XjsVal proto = typed_prototype(vm);
-            if (xjs_has_exception(vm)) return xjs_undefined();
-            return typed_result(vm, xjs_new_typed_view(vm, 11, argv[0], (uint32_t)offset, (uint32_t)size), proto);
-        }
-    }
-    xjs_throw(vm, xjs_new_error(vm, 2, "Invalid DataView bounds"));
-    return xjs_undefined();
+    if (offset > n) return typed_error(vm, 2, "Invalid DataView offset");
+    bool omitted = argc < 3 || xjs_is_undefined(argv[2]);
+    bool tracking = omitted && (state & XJS_RESIZABLE);
+    double size = n - offset;
+    if (!omitted && !view_index(vm, argv[2], &size)) return xjs_undefined();
+    if (size > n - offset) return typed_error(vm, 2, "Invalid DataView length");
+    XjsVal proto = typed_prototype(vm);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (xjs_typed_state(vm, argv[0], NULL) & XJS_DETACHED) return typed_error(vm, 1, "Detached ArrayBuffer");
+    xjs_typed_data(vm, argv[0], &n);
+    if (offset > n) return typed_error(vm, 2, "Invalid DataView offset");
+    if (tracking) size = n - offset;
+    XjsVal view = xjs_new_typed_view(vm, 11, argv[0], (uint32_t)offset, (uint32_t)size);
+    return typed_result(vm, tracking ? xjs_view_tracking(vm, view) : view, proto);
 }
 
 static XjsVal make_typed_array(XjsVm *vm, uint8_t kind, int argc, const XjsVal *argv) {
     if (argc == 0) return xjs_new_typed_array(vm, kind, 0);
     uint32_t width = xjs_typed_width(kind);
     int source_kind = xjs_typed_kind(vm, argv[0]);
-    if (source_kind == 12) {
+    if (xjs_is_buffer_kind(source_kind)) {
         double off = 0, count = 0;
         if (argc > 1 && !view_index(vm, argv[1], &off)) return xjs_undefined();
         if (off > UINT32_MAX || (uint32_t)off % width) return typed_error(vm, 2, "Invalid typed array offset");
         bool explicit_length = argc > 2 && !xjs_is_undefined(argv[2]);
         if (explicit_length && !view_index(vm, argv[2], &count)) return xjs_undefined();
+        unsigned state = xjs_typed_state(vm, argv[0], NULL);
+        if (state & XJS_DETACHED) return typed_error(vm, 1, "Detached ArrayBuffer");
+        bool tracking = !explicit_length && (state & XJS_RESIZABLE);
         size_t bytes = 0;
         xjs_typed_data(vm, argv[0], &bytes);
-        if (off > bytes || (!explicit_length && bytes % width)) return typed_error(vm, 2, "Invalid view bounds");
+        if (off > bytes || (!tracking && !explicit_length && bytes % width)) return typed_error(vm, 2, "Invalid view bounds");
         uint32_t available = ((uint32_t)bytes - (uint32_t)off) / width;
         if (count > available) return typed_error(vm, 2, "Invalid view length");
-        return xjs_new_typed_view(vm, kind, argv[0], (uint32_t)off, explicit_length ? (uint32_t)count : available);
+        XjsVal view = xjs_new_typed_view(vm, kind, argv[0], (uint32_t)off, explicit_length ? (uint32_t)count : available);
+        return tracking ? xjs_view_tracking(vm, view) : view;
     }
     if (xjs_typed_elements(source_kind)) {
+        if (xjs_typed_state(vm, argv[0], NULL) & XJS_INVALID_VIEW) return typed_error(vm, 1, "Invalid source view");
         if (xjs_typed_bigint(kind) != xjs_typed_bigint(source_kind)) return typed_error(vm, 1, "Incompatible typed array contents");
         uint32_t n = 0, bytes = 0;
         uint8_t *src = xjs_typed_info(vm, argv[0], NULL, &n, &bytes, NULL, NULL);
@@ -330,6 +421,8 @@ static XjsVal data_view_access(XjsVm *vm, void *ud, XjsVal self, int argc,
         xjs_throw(vm, xjs_new_error(vm, 1, "DataView receiver required"));
         return xjs_undefined();
     }
+    if (write && (xjs_typed_state(vm, self, NULL) & XJS_IMMUTABLE))
+        return typed_error(vm, 1, "Immutable DataView");
     unsigned op = (unsigned)(uintptr_t)ud;
     unsigned width = op < 2 ? 1 : op < 4 || op == 8 ? 2 : op < 7 ? 4 : 8;
     double index = 0, value = 0;
@@ -347,6 +440,8 @@ static XjsVal data_view_access(XjsVm *vm, void *ud, XjsVal self, int argc,
         if (xjs_has_exception(vm)) return xjs_undefined();
     }
     size_t size = 0;
+    if (xjs_typed_state(vm, self, NULL) & XJS_INVALID_VIEW)
+        return typed_error(vm, 1, "Invalid DataView access");
     uint8_t *data = xjs_typed_data(vm, self, &size);
     if (!data || width > size || index > size - width) {
         xjs_throw(vm, xjs_new_error(vm, 2, "DataView access out of range"));
@@ -409,6 +504,7 @@ static XjsVal fn_TypedProto_join(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
 }
 
 #include "xjs_uint8.inc"
+#include "xjs_atomics.inc"
 
 void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     (void)global_obj;
@@ -429,7 +525,17 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
 
     def_fn(vm, ab_ctor, "isView", 1, fn_ArrayBuffer_isView, NULL);
     xjs_set_builtin_global(vm, "ArrayBuffer", ab_ctor);
-    xjs_set_builtin_global(vm, "SharedArrayBuffer", ab_ctor);
+    buffer_methods(vm, ab_proto, false);
+
+    XjsVal sab_ctor = xjs_stdlib_ctor(vm, "SharedArrayBuffer", 1, fn_ArrayBuffer_ctor, (void *)1);
+    XjsVal sab_proto = xjs_class_get_proto(vm, sab_ctor);
+    xjs_set_proto(vm, sab_proto, obj_proto);
+    xjs_set_builtin_proto(vm, XJS_PROTO_TYPED_KIND(14), sab_proto);
+    install_accessors(vm, sab_proto, 12);
+    xjs_install_species(vm, sab_ctor);
+    xjs_set_builtin_global(vm, "SharedArrayBuffer", sab_ctor);
+    buffer_methods(vm, sab_proto, true);
+    install_atomics(vm, obj_proto);
 
     /* Each concrete array prototype inherits the common methods. */
     XjsVal ta_ctor = xjs_stdlib_ctor(vm, "TypedArray", 0, typed_abstract_ctor, NULL);
@@ -444,7 +550,7 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     XjsVal array_proto = xjs_class_get_proto(vm, xjs_get_global(vm, "Array"));
     xjs_obj_define_prop(vm, ta_proto, mk_str(vm, "toString"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_obj_get(vm, array_proto, "toString"), xjs_undefined(), xjs_undefined());
-    xjs_install_binary_methods(vm, ta_ctor, ta_proto, ab_proto);
+    xjs_install_binary_methods(vm, ta_ctor, ta_proto, ab_proto, sab_proto);
     def_fn(vm, ta_ctor, "from", 1, fn_TypedArray_from, NULL);
     xjs_install_species(vm, ta_ctor);
     xjs_install_indexed_methods(vm, ta_proto, true);

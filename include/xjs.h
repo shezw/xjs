@@ -115,11 +115,20 @@ int32_t     xjs_as_i32(XjsVal v);
 double      xjs_as_f64(XjsVal v);
 const char *xjs_as_cstr(XjsVm *vm, XjsVal v, size_t *out_len);
 
-/* Zero-copy direct pointer to a TypedArray's raw bytes (returns NULL if not TypedArray). */
+/* Borrowed storage. Pin the value across collection. Reacquire the pointer
+   after any operation that can resize, transfer or detach the backing buffer.
+   The embedder must not modify an immutable view's data. */
 uint8_t  *xjs_typed_data(XjsVm *vm, XjsVal v, size_t *out_byte_len);
 /* 0=u8, 1=i32, 2=f32, 3=f64, 4=u32, 5=i8, 6=u8clamped, 7=i16, 8=u16,
-   9=i64, 10=u64, 11=DataView, 12=ArrayBuffer, 13=f16, -1=invalid. */
+   9=i64, 10=u64, 11=DataView, 12=ArrayBuffer, 13=f16, 14=SharedArrayBuffer, -1=invalid. */
 int       xjs_typed_kind(const XjsVm *vm, XjsVal v);
+/* Distinguish an empty view from detached or out-of-bounds storage.
+   The optional maximum is the maximum byte length of the backing buffer. */
+enum {
+    XJS_DETACHED = 1, XJS_RESIZABLE = 2, XJS_IMMUTABLE = 4,
+    XJS_VIEW_OOB = 8, XJS_TRACKING = 16, XJS_INVALID_VIEW = XJS_DETACHED | XJS_VIEW_OOB
+};
+uint32_t xjs_typed_state(XjsVm *vm, XjsVal v, uint32_t *maximum);
 
 /* Arrays */
 XjsVal    xjs_new_array(XjsVm *vm);
@@ -167,6 +176,9 @@ bool      xjs_promise_resolve(XjsVm *vm, XjsVal promise, XjsVal value);
 bool      xjs_promise_reject(XjsVm *vm, XjsVal promise, XjsVal reason);
 int       xjs_promise_state(const XjsVm *vm, XjsVal promise); /* 0=pending, 1=fulfilled, 2=rejected, -1=invalid */
 XjsVal    xjs_promise_result(const XjsVm *vm, XjsVal promise);
+/* Time until a finite Atomics.waitAsync timeout, or -1 if none.
+   Drain or step microtasks when due. Neither operation blocks the host. */
+double    xjs_next_wait_ms(const XjsVm *vm);
 bool      xjs_has_pending_jobs(const XjsVm *vm);
 int       xjs_step_microtask(XjsVm *vm);
 XjsStatus xjs_drain_microtasks(XjsVm *vm);
@@ -270,8 +282,13 @@ XjsVal    xjs_symbol_desc(XjsVm *vm, XjsVal sym);
 /* Arrays, TypedArrays & ArrayBuffers */
 bool      xjs_arr_set(XjsVm *vm, XjsVal arr, uint32_t idx, XjsVal val);
 bool      xjs_arr_set_len(XjsVm *vm, XjsVal arr, uint32_t new_len);
+/* Detaches an ordinary ArrayBuffer and invalidates all views. Returns false
+   with a pending TypeError for shared or immutable buffers and non-buffers. */
+bool      xjs_detach_array_buffer(XjsVm *vm, XjsVal v);
 XjsVal    xjs_new_typed_array(XjsVm *vm, uint8_t kind, uint32_t len);
 XjsVal    xjs_new_typed_view(XjsVm *vm, uint8_t kind, XjsVal backing, uint32_t byte_off, uint32_t elem_len);
+/* Offset retains its original value while a fixed view is out of bounds.
+   Lengths become zero. Query xjs_typed_state before using the storage. */
 uint8_t  *xjs_typed_info(XjsVm *vm, XjsVal v, uint8_t *out_kind, uint32_t *out_len, uint32_t *out_byte_len, uint32_t *out_byte_off, XjsVal *out_backing);
 
 /* Map / Set low-level access (for WeakMap/WeakSet/Map/Set builtins) */

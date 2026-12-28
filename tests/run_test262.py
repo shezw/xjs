@@ -97,20 +97,20 @@ def skip_reason(path, flags, helpers, source, phase, engine):
         return "ECMA-402"
     if flags - FLAGS:
         return "unsupported flag: " + ",".join(sorted(flags - FLAGS))
-    if flags & {"CanBlockIsFalse", "CanBlockIsTrue"}:
+    if "CanBlockIsTrue" in flags or ("CanBlockIsFalse" in flags and engine != "host"):
         return "CanBlock"
     if phase in ("parse", "resolution"):
         return ""
     if engine != "host" and phase == "runtime":
         return "CLI lacks exception constructor identity"
     # Only exclude host operations. Missing JS features are test failures.
-    if "detachArrayBuffer.js" in helpers:
+    if engine != "host" and "detachArrayBuffer.js" in helpers:
         return "$262.detachArrayBuffer"
     if "atomicsHelper.js" in helpers:
         return "$262.agent"
     apis = {s.decode() for s in HOST_API.findall(source)}
     if engine == "host":
-        apis -= {"gc", "global", "evalScript"}
+        apis -= {"gc", "global", "evalScript", "detachArrayBuffer"}
     if apis:
         return "$262." + sorted(apis)[0]
     return ""

@@ -206,6 +206,28 @@ class HostTests(unittest.TestCase):
         self.assertEqual(after["counts"], {"pass": 1, "fail": 1})
         self.assertEqual((after["regressions"], after["new_passes"]), (1, 1))
 
+    def test_nonblocking_agent(self):
+        self.add("blocked.js", "onlyStrict, CanBlockIsTrue", "throw new Error();")
+        self.add("nonblocking.js", "onlyStrict, CanBlockIsFalse",
+                 "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0);",
+                 "negative:\n  phase: runtime\n  type: TypeError")
+        self.check_results({"pass": 1, "skip": 1}, 0)
+
+    def test_detach_buffer(self):
+        (self.suite / "harness" / "detachArrayBuffer.js").write_text(
+            "function detach(a) { $262.detachArrayBuffer(a); }")
+        self.add("detach.js", "", """
+            const bytes = new Uint8Array([1, 2]), buf = bytes.buffer;
+            detach(buf);
+            if (bytes[0] !== undefined || bytes.byteLength || buf.byteLength || !buf.detached)
+                throw new Error("stale view");
+        """, "includes: [detachArrayBuffer.js]")
+        self.add("bad.js", "noStrict", "$262.detachArrayBuffer(new Uint8Array(1))",
+                 "negative:\n  phase: runtime\n  type: TypeError")
+        self.check_results({"pass": 3}, 0)
+        self.assertEqual(runner.skip_reason("case.js", set(), ["detachArrayBuffer.js"],
+                                            b"", "", "cli"), "$262.detachArrayBuffer")
+
     def test_selection(self):
         self.add("a.js", "onlyStrict", extra="features: [one]")
         self.add("b.js", "noStrict", extra="features: [two]")

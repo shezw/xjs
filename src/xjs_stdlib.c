@@ -703,7 +703,7 @@ static int64_t array_like_length(XjsVm *vm, XjsVal obj) {
 static bool indexed_open(XjsVm *vm, Indexed *a, XjsVal self, bool typed) {
     if (typed) {
         a->kind = xjs_typed_kind(vm, self);
-        if (!xjs_typed_elements(a->kind)) {
+        if (!xjs_typed_elements(a->kind) || (xjs_typed_state(vm, self, NULL) & XJS_INVALID_VIEW)) {
             throw_te(vm, "TypedArray receiver required");
             return false;
         }
@@ -763,7 +763,8 @@ static XjsVal indexed_species(XjsVm *vm, const Indexed *a) {
 static XjsVal check_typed_result(XjsVm *vm, XjsVal out, int kind, int64_t n) {
     int actual = xjs_typed_kind(vm, out);
     uint32_t len = 0;
-    if (!xjs_typed_elements(actual) || (kind >= 0 && xjs_typed_bigint(actual) != xjs_typed_bigint(kind)))
+    if (!xjs_typed_elements(actual) || (kind >= 0 && xjs_typed_bigint(actual) != xjs_typed_bigint(kind)) ||
+        (xjs_typed_state(vm, out, NULL) & (XJS_INVALID_VIEW | (n < 0 ? 0 : XJS_IMMUTABLE))))
         return throw_te(vm, "Incompatible TypedArray result");
     xjs_typed_info(vm, out, NULL, &len, NULL, NULL, NULL);
     if (len < n) return throw_te(vm, "TypedArray result too short");
@@ -819,8 +820,16 @@ static XjsVal indexed_find(XjsVm *vm, const Indexed *a, int op, int argc, const 
     if (xjs_has_exception(vm)) return xjs_undefined();
     if (start < 0) start += a->len;
     if (!reverse && start < 0) start = 0;
-    if (reverse && start >= a->len) start = a->len - 1;
-    for (int64_t i = start; i >= 0 && i < a->len; i += reverse ? -1 : 1) {
+    int64_t limit = a->len;
+    if (op != INCLUDES && a->kind >= 0) {
+        /* indexOf checks for the property, but includes reads a missing
+           element as undefined if fromIndex shrank or detached the buffer. */
+        uint32_t current = 0;
+        xjs_typed_info(vm, a->obj, NULL, &current, NULL, NULL, NULL);
+        if (current < limit) limit = current;
+    }
+    if (reverse && start >= limit) start = limit - 1;
+    for (int64_t i = start; i >= 0 && i < limit; i += reverse ? -1 : 1) {
         if (op != INCLUDES) {
             if (!next_present(vm, a, &i, reverse)) {
                 if (xjs_has_exception(vm)) return xjs_undefined();
@@ -1014,10 +1023,13 @@ static void typed_copy(XjsVm *vm, XjsVal out, uint32_t to, XjsVal src, uint32_t 
 static XjsVal fn_TypedProto_set(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)ud;
     int kind = xjs_typed_kind(vm, self);
-    if (!xjs_typed_elements(kind)) return throw_te(vm, "TypedArray receiver required");
+    if (!xjs_typed_elements(kind) || (xjs_typed_state(vm, self, NULL) & XJS_IMMUTABLE))
+        return throw_te(vm, "Writable TypedArray required");
     int64_t off = argc > 1 ? integer(vm, argv[1]) : 0;
     if (xjs_has_exception(vm)) return xjs_undefined();
     if (off < 0) return throw_re(vm, "Negative TypedArray offset");
+    if (xjs_typed_state(vm, self, NULL) & XJS_INVALID_VIEW)
+        return throw_te(vm, "Invalid target view");
     uint32_t length = 0;
     xjs_typed_info(vm, self, NULL, &length, NULL, NULL, NULL);
     XjsVal src = argc ? argv[0] : xjs_undefined();
@@ -1038,58 +1050,91 @@ static XjsVal fn_TypedProto_set(XjsVm *vm, void *ud, XjsVal self, int argc, cons
     return xjs_undefined();
 }
 
-enum { TYPED_SLICE, TYPED_SUBARRAY, BUFFER_SLICE };
+enum { TYPED_SLICE, TYPED_SUBARRAY, BUFFER_SLICE, SHARED_SLICE, IMMUTABLE_SLICE };
 
 static XjsVal fn_binary_slice(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     uintptr_t op = (uintptr_t)ud;
     int kind = xjs_typed_kind(vm, self);
-    if (op == BUFFER_SLICE ? kind != 12 : !xjs_typed_elements(kind))
+    if (op >= BUFFER_SLICE ? kind != (op == SHARED_SLICE ? 14 : 12) : !xjs_typed_elements(kind))
         return throw_te(vm, "Invalid binary array receiver");
+    unsigned state = xjs_typed_state(vm, self, NULL);
+    if (op != TYPED_SUBARRAY && (state & XJS_INVALID_VIEW)) return throw_te(vm, "Invalid source buffer");
     uint32_t length, offset;
     XjsVal buffer = xjs_undefined();
     xjs_typed_info(vm, self, NULL, &length, NULL, &offset, op == TYPED_SUBARRAY ? &buffer : NULL);
     int64_t start = argc ? relative_index(vm, argv[0], length) : 0;
     if (xjs_has_exception(vm)) return xjs_undefined();
-    int64_t end = argc > 1 && !xjs_is_undefined(argv[1]) ? relative_index(vm, argv[1], length) : length;
+    bool omitted = argc < 2 || xjs_is_undefined(argv[1]);
+    int64_t end = omitted ? length : relative_index(vm, argv[1], length);
     if (xjs_has_exception(vm)) return xjs_undefined();
     uint32_t n = end > start ? (uint32_t)(end - start) : 0;
     Indexed a = { self, length, kind };
     XjsVal out;
     if (op == TYPED_SLICE) {
         out = indexed_result(vm, &a, n);
-        if (xjs_has_exception(vm) || xjs_is_undefined(out)) return xjs_undefined();
+        if (xjs_has_exception(vm) || xjs_is_undefined(out) || !n) return out;
+        if (xjs_typed_state(vm, self, NULL) & XJS_INVALID_VIEW) return throw_te(vm, "Invalid source view");
+        xjs_typed_info(vm, self, NULL, &length, NULL, NULL, NULL);
+        if (start >= length) return out;
+        if (n > length - start) n = (uint32_t)(length - start);
         xjs_pin(vm, out);
         typed_copy(vm, out, 0, self, (uint32_t)start, n, false);
         xjs_unpin(vm, out);
         return out;
     }
-    XjsVal ctor = indexed_species(vm, &a);
+    XjsVal ctor = op == IMMUTABLE_SLICE ? xjs_undefined() : indexed_species(vm, &a);
     if (xjs_has_exception(vm)) return xjs_undefined();
     if (op == TYPED_SUBARRAY) {
-        offset += (uint32_t)start * xjs_typed_width((uint8_t)kind);
-        if (xjs_is_undefined(ctor)) return xjs_new_typed_view(vm, (uint8_t)kind, buffer, offset, n);
+        uint32_t width = xjs_typed_width((uint8_t)kind);
+        offset += (uint32_t)start * width;
+        bool track = omitted && (state & XJS_TRACKING);
+        if (xjs_is_undefined(ctor)) {
+            if (xjs_typed_state(vm, buffer, NULL) & XJS_DETACHED) return throw_te(vm, "Detached buffer");
+            if (track) {
+                size_t bytes = 0;
+                xjs_typed_data(vm, buffer, &bytes);
+                if (offset > bytes) return throw_re(vm, "Invalid subarray offset");
+                n = (uint32_t)(bytes - offset) / width;
+            }
+            out = xjs_new_typed_view(vm, (uint8_t)kind, buffer, offset, n);
+            return track ? xjs_view_tracking(vm, out) : out;
+        }
         XjsVal args[] = {buffer, index_key(offset), index_key(n)};
-        if (xjs_construct(vm, ctor, 3, args, &out) != XJS_OK) return xjs_undefined();
-        return check_typed_result(vm, out, kind, 0);
+        if (xjs_construct(vm, ctor, track ? 2 : 3, args, &out) != XJS_OK) return xjs_undefined();
+        return check_typed_result(vm, out, kind, -1);
     }
     XjsVal size = index_key(n);
-    if (xjs_is_undefined(ctor)) out = xjs_new_typed_array(vm, 12, n);
+    if (op == IMMUTABLE_SLICE) {
+        if (xjs_typed_state(vm, self, NULL) & XJS_DETACHED) return throw_te(vm, "Detached source");
+        size_t bytes = 0;
+        xjs_typed_data(vm, self, &bytes);
+        if ((uint64_t)start + n > bytes) return throw_re(vm, "Buffer shrank during slice");
+        out = xjs_buffer_create(vm, 12, n, n, XJS_IMMUTABLE);
+    } else if (xjs_is_undefined(ctor)) out = xjs_new_typed_array(vm, (uint8_t)kind, n);
     else if (xjs_construct(vm, ctor, 1, &size, &out) != XJS_OK) return xjs_undefined();
-    if (xjs_typed_kind(vm, out) != 12 || xjs_strict_eq(vm, self, out))
-        return throw_te(vm, "Invalid ArrayBuffer species result");
+    if (xjs_typed_kind(vm, out) != kind || xjs_strict_eq(vm, self, out) ||
+        (xjs_typed_state(vm, out, NULL) & (XJS_DETACHED | (op == IMMUTABLE_SLICE ? 0 : XJS_IMMUTABLE))))
+        return throw_te(vm, "Invalid buffer species result");
     size_t bytes = 0;
     uint8_t *dst = xjs_typed_data(vm, out, &bytes);
-    if (bytes < n) return throw_te(vm, "ArrayBuffer result too short");
-    if (n) memcpy(dst, xjs_typed_data(vm, self, NULL) + start, n);
+    if (bytes < n) return throw_te(vm, "Buffer result too short");
+    if (xjs_typed_state(vm, self, NULL) & XJS_DETACHED) return throw_te(vm, "Detached source");
+    uint8_t *src = xjs_typed_data(vm, self, &bytes);
+    if (n && (size_t)start < bytes) {
+        size_t available = bytes - (size_t)start;
+        memcpy(dst, src + start, available < n ? available : n);
+    }
     return out;
 }
 
-void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buffer_proto) {
+void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buffer_proto, XjsVal shared_proto) {
     def_fn(vm, ctor, "of", 0, fn_TypedArray_of, NULL);
     def_fn(vm, proto, "set", 1, fn_TypedProto_set, NULL);
     def_fn(vm, proto, "slice", 2, fn_binary_slice, (void *)TYPED_SLICE);
     def_fn(vm, proto, "subarray", 2, fn_binary_slice, (void *)TYPED_SUBARRAY);
     def_fn(vm, buffer_proto, "slice", 2, fn_binary_slice, (void *)BUFFER_SLICE);
+    def_fn(vm, buffer_proto, "sliceToImmutable", 2, fn_binary_slice, (void *)IMMUTABLE_SLICE);
+    def_fn(vm, shared_proto, "slice", 2, fn_binary_slice, (void *)SHARED_SLICE);
 }
 
 static bool put_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal value) {
@@ -1335,6 +1380,8 @@ static XjsVal indexed_transform(XjsVm *vm, const Indexed *a, int op, int argc, c
         int64_t end = n;
         if (!xjs_has_exception(vm) && argc > 2 && !xjs_is_undefined(argv[2]))
             end = relative_index(vm, argv[2], n);
+        if (typed && !xjs_has_exception(vm) && (xjs_typed_state(vm, obj, NULL) & XJS_INVALID_VIEW))
+            throw_te(vm, "Invalid target view");
         if (!xjs_has_exception(vm)) {
             for (int64_t i = start; i < end; ++i) {
                 bool ok = typed ? xjs_obj_set_val(vm, obj, index_key(i), value)
@@ -1356,8 +1403,11 @@ static XjsVal indexed_transform(XjsVm *vm, const Indexed *a, int op, int argc, c
         if (typed) {
             size_t bytes = 0;
             uint8_t *p = xjs_typed_data(vm, obj, &bytes);
-            size_t width = bytes / n;
-            memmove(p + to * width, p + from * width, count * width);
+            if (xjs_typed_state(vm, obj, NULL) & XJS_INVALID_VIEW) return throw_te(vm, "Invalid target view");
+            size_t width = xjs_typed_width((uint8_t)a->kind);
+            int64_t remaining = (int64_t)(bytes / width) - (to > from ? to : from);
+            if (count > remaining) count = remaining;
+            if (count > 0) memmove(p + to * width, p + from * width, count * width);
         } else if (from < to && to < from + count) {
             for (int64_t i = count; i > 0; --i)
                 if (!move_index(vm, obj, from + i - 1, to + i - 1)) break;
@@ -1379,7 +1429,9 @@ static XjsVal indexed_transform(XjsVm *vm, const Indexed *a, int op, int argc, c
         if (argc > 1) replacement = argv[1];
         if (typed) replacement = xjs_typed_value(vm, (uint8_t)a->kind, replacement);
         if (xjs_has_exception(vm)) return xjs_undefined();
-        if (index < 0 || index >= n) return throw_re(vm, "Index out of bounds");
+        uint32_t length = 0;
+        if (typed) xjs_typed_info(vm, obj, NULL, &length, NULL, NULL, NULL);
+        if (index < 0 || index >= (typed ? (int64_t)length : n)) return throw_re(vm, "Index out of bounds");
     }
     if (n > UINT32_MAX) return throw_re(vm, "Invalid array length");
     XjsVal result = typed ? xjs_new_typed_array(vm, (uint8_t)a->kind, (uint32_t)n) : xjs_new_array(vm);
@@ -1402,6 +1454,12 @@ static XjsVal fn_transform(XjsVm *vm, void *data, XjsVal self, int argc, const X
         return throw_te(vm, "Expected a comparator");
     Indexed a;
     if (!indexed_open(vm, &a, self, (op & TYPED_METHOD) != 0)) return xjs_undefined();
+    int method = op & ~TYPED_METHOD;
+    if (a.kind >= 0 && (method == FILL || method == COPY_WITHIN || method == REVERSE || method == SORT) &&
+        (xjs_typed_state(vm, self, NULL) & XJS_IMMUTABLE)) {
+        xjs_unpin(vm, a.obj);
+        return throw_te(vm, "Immutable typed array");
+    }
     XjsVal result = sorting ? indexed_sort(vm, &a, cmp, (op & ~TYPED_METHOD) == TO_SORTED)
                             : indexed_transform(vm, &a, op & ~TYPED_METHOD, argc, argv);
     xjs_unpin(vm, a.obj);

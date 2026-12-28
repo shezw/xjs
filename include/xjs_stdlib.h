@@ -43,6 +43,13 @@ uint16_t xjs_float_to_half(double value);
 double xjs_half_to_float(uint16_t word);
 XjsVal xjs_bigint_from_bits(XjsVm *vm, uint64_t bits, bool signed_value);
 uint64_t xjs_bigint_bits(XjsVm *vm, XjsVal value);
+XjsVal xjs_buffer_create(XjsVm *vm, uint8_t kind, uint32_t length, uint32_t maximum, uint32_t flags);
+XjsVal xjs_wait_async(XjsVm *vm, XjsVal buffer, uint32_t pos, double delay);
+uint32_t xjs_notify_waiters(XjsVm *vm, XjsVal buffer, uint32_t pos, uint32_t count);
+XjsVal xjs_view_tracking(XjsVm *vm, XjsVal view);
+bool xjs_buffer_resize(XjsVm *vm, XjsVal buffer, uint32_t length);
+XjsVal xjs_buffer_transfer(XjsVm *vm, XjsVal v, uint32_t length, uint32_t maximum, uint32_t flags);
+static inline bool xjs_is_buffer_kind(int k) { return k == 12 || k == 14; }
 static inline bool xjs_typed_elements(int k) { return (k >= 0 && k < 11) || k == 13; }
 static inline bool xjs_typed_bigint(int k) { return k == 9 || k == 10; }
 static inline uint32_t xjs_typed_width(uint8_t k) {
@@ -51,7 +58,7 @@ static inline uint32_t xjs_typed_width(uint8_t k) {
     if (k == 3 || k == 9 || k == 10) return 8;
     return 1;
 }
-void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buffer_proto);
+void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buffer_proto, XjsVal shared_proto);
 void xjs_install_indexed_methods(XjsVm *vm, XjsVal proto, bool typed);
 void xjs_install_species(XjsVm *vm, XjsVal ctor);
 XjsVal xjs_array_from_builtin(void);
