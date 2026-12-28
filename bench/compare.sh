@@ -137,7 +137,7 @@ print("\n" + "=" * 104)
 print(" [2] Same-Machine Execution & Exact Output Verification (best of 3 runs, internal VM timer)")
 print("=" * 104)
 hdr = (f"  {'Benchmark':<25} | {'XJS interp':>10} | {'XJS JIT':>9} | {'QJS':>9} | {'V8-Ign':>9} | "
-       f"{'V8 JIT':>9} | {'V8-Ign/XJS':>10} | {'QJS/XJS JIT':>11} | {'XJS/V8 (JIT)':>12} | Check")
+       f"{'V8 JIT':>9} | {'V8-Ign/XJS':>10} | {'QJS/XJS JIT':>11} | {'V8/XJS (JIT)':>12} | Check")
 print(hdr)
 print("  " + "-" * (len(hdr) - 2))
 
@@ -162,7 +162,7 @@ for c in cases:
     status = (f"OK ({x_val})" if ok else
               f"MISMATCH jit={x_val} interp={interp_val} qjs={q_val} jitless={i_val} v8={v_val}")
     print(f"  {name:<25} | {interp_ms:>10.2f} | {x_ms:>9.2f} | {q_ms:>9.2f} | {i_ms:>9.2f} | "
-          f"{v_ms:>9.2f} | {i_ms/x_ms:>9.2f}x | {q_ms/x_ms:>10.2f}x | {x_ms/v_ms:>11.2f}x | {status}")
+          f"{v_ms:>9.2f} | {i_ms/x_ms:>9.2f}x | {q_ms/x_ms:>10.2f}x | {v_ms/x_ms:>11.2f}x | {status}")
 
 if not all_ok:
     sys.exit(1)
