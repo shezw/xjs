@@ -257,6 +257,19 @@ static void test_zero_copy_typed_array_and_exceptions(void) {
     }
     xjs_gc_collect(vm);
 
+    /* A large default numeric sort stays inside the host allocator budget.
+     * Retain the original view to verify that sorting a copy leaves it alone. */
+    const char *sort_source =
+        "(()=>{const a=new Int16Array(262144);"
+        "a.fill(-32768);for(let i=0;i<65536;i++)a[100000+i]=i-32768;"
+        "const b=a.toSorted();return a[100001]===-32767 && b[196608]===-32768 &&"
+        "b[196609]===-32767 && b[262143]===32767;})()";
+    XjsVal sorted = xjs_undefined();
+    assert(xjs_eval(vm, sort_source, strlen(sort_source), &sorted) == XJS_OK);
+    assert(xjs_strict_eq(vm, sorted, xjs_bool(true)));
+    xjs_gc_collect(vm);
+    assert(ta.peak_bytes <= 8 * 1024 * 1024);
+
     /* C host throws an exception -> caught inside JS try/catch! */
     const char *s2 = "let msg = ''; try { sumBytes(123); } catch (e) { msg = e; } msg;";
     XjsVal r2 = xjs_undefined();
@@ -620,6 +633,37 @@ static void test_graph_budget(bool json_first, bool interpreter, int count, bool
     }
     if (interpreter) assert(interrupts > 0);
     assert(ta.peak_bytes == stats.peak_bytes && ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+}
+
+/* Short-lived native roots should only recycle slots. Hold the objects
+ * in one array so the allocation counter sees table operations alone. */
+static void test_pin_churn(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    XjsVal array = xjs_new_array(vm);
+    xjs_pin(vm, array);
+    for (unsigned i = 0; i < 2048; ++i)
+        assert(xjs_arr_push(vm, array, xjs_new_object(vm)));
+    size_t bytes = ta.live_bytes;
+    size_t allocs = ta.total_allocs;
+    for (unsigned i = 0; i < 2048; ++i) {
+        XjsVal v = xjs_arr_get(vm, array, i);
+        xjs_pin(vm, v);
+        xjs_pin(vm, v);
+        xjs_unpin(vm, v);
+        xjs_unpin(vm, v);
+    }
+    assert(ta.live_bytes == bytes && ta.total_allocs == allocs);
+
+    /* Genuine simultaneous roots still grow and survive collection. */
+    for (unsigned i = 0; i < 1024; ++i) xjs_pin(vm, xjs_arr_get(vm, array, i));
+    xjs_gc_collect(vm);
+    for (unsigned i = 0; i < 1024; ++i) xjs_unpin(vm, xjs_arr_get(vm, array, i));
+    xjs_unpin(vm, array);
     xjs_vm_destroy(vm);
     assert(ta.live_bytes == 0 && ta.live_blocks == 0);
 }
@@ -1265,6 +1309,7 @@ int main(int argc, char **argv) {
         test_graph_budget(true, interpreter, 4, false);
         test_graph_budget(false, interpreter, 4, false);
     }
+    test_pin_churn();
     test_pool_trim(false);
     test_pool_trim(true);
     test_argument_window();

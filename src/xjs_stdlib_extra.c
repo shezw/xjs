@@ -20,33 +20,51 @@ static void def_fn(XjsVm *vm, XjsVal obj, const char *name, uint8_t length, XjsN
 
 /* ─── ArrayBuffer, DataView, All 11 TypedArrays ─────────────────────────── */
 
-static uint32_t kind_elem_size(uint8_t k) {
-    if (k == 7 || k == 8) return 2;
-    if (k == 1 || k == 2 || k == 4) return 4;
-    if (k == 3 || k == 9 || k == 10) return 8;
-    return 1;
-}
-
 /* The shared %TypedArray%.prototype accessors must also work when
  * extracted via Object.getOwnPropertyDescriptor and called explicitly. */
 static XjsVal typed_getter(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
     (void)argc;
     (void)argv;
     int kind = xjs_typed_kind(vm, self);
-    if (kind < 0 || kind >= 11) {
-        xjs_throw(vm, xjs_new_error(vm, 1, "TypedArray receiver required"));
+    uintptr_t op = (uintptr_t)data;
+    if (kind < 0 || (op < 4 ? kind >= 11 : kind != (op < 8 ? 11 : 12))) {
+        xjs_throw(vm, xjs_new_error(vm, 1, "Invalid binary data receiver"));
         return xjs_undefined();
     }
     uint32_t length, bytes, offset;
     XjsVal backing = xjs_undefined();
     xjs_typed_info(vm, self, NULL, &length, &bytes, &offset,
-                   (uintptr_t)data == 3 ? &backing : NULL);
-    switch ((uintptr_t)data) {
+                   (op & 3) == 3 ? &backing : NULL);
+    switch (op & 3) {
         case 0: return xjs_f64(length);
         case 1: return xjs_f64(bytes);
         case 2: return xjs_f64(offset);
         default: return backing;
     }
+}
+
+static void install_accessors(XjsVm *vm, XjsVal proto, uintptr_t base) {
+    static const char *const getters[] = {"length", "byteLength", "byteOffset", "buffer"};
+    for (uintptr_t i = base ? 1 : 0; i < (base == 8 ? 2 : 4); ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "get %s", getters[i]);
+        XjsVal get = xjs_native_info(vm, xjs_new_native_function(vm, typed_getter, (void *)(base + i)), name, 0);
+        xjs_obj_define_prop(vm, proto, mk_str(vm, getters[i]), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                            xjs_undefined(), get, xjs_undefined());
+    }
+    if (base) xjs_obj_define_prop(vm, proto, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
+        mk_str(vm, base == 4 ? "DataView" : "ArrayBuffer"), xjs_undefined(), xjs_undefined());
+}
+
+static const char *const typed_names[] = {
+    "Uint8Array", "Int32Array", "Float32Array", "Float64Array", "Uint32Array", "Int8Array",
+    "Uint8ClampedArray", "Int16Array", "Uint16Array", "BigInt64Array", "BigUint64Array", "DataView"
+};
+
+static XjsVal typed_tag(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    (void)data; (void)argc; (void)argv;
+    int kind = xjs_typed_kind(vm, self);
+    return kind < 0 || kind >= 11 ? xjs_undefined() : mk_str(vm, typed_names[kind]);
 }
 
 static XjsVal typed_abstract_ctor(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
@@ -132,7 +150,7 @@ static XjsVal make_data_view(XjsVm *vm, int argc, const XjsVal *argv) {
 
 static XjsVal make_typed_array(XjsVm *vm, uint8_t kind, int argc, const XjsVal *argv) {
     if (argc == 0) return xjs_new_typed_array(vm, kind, 0);
-    uint32_t width = kind_elem_size(kind);
+    uint32_t width = xjs_typed_width(kind);
     int source_kind = xjs_typed_kind(vm, argv[0]);
     if (source_kind == 12) {
         double off = 0, count = 0;
@@ -180,7 +198,7 @@ static XjsVal fn_TypedArray_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
         if (!view_index(vm, argv[0], &size)) return xjs_undefined();
         XjsVal proto = typed_prototype(vm);
         if (xjs_has_exception(vm)) return xjs_undefined();
-        if (size > UINT32_MAX / kind_elem_size(kind)) return typed_error(vm, 2, "Invalid typed array length");
+        if (size > UINT32_MAX / xjs_typed_width(kind)) return typed_error(vm, 2, "Invalid typed array length");
         return typed_result(vm, xjs_new_typed_array(vm, kind, (uint32_t)size), proto);
     }
     XjsVal proto = typed_prototype(vm);
@@ -191,39 +209,13 @@ static XjsVal fn_TypedArray_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
     return result;
 }
 
-static XjsVal fn_TypedProto_subarray(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+static XjsVal fn_TypedArray_from(XjsVm *vm, void *ud, XjsVal ctor, int argc, const XjsVal *argv) {
     (void)ud;
-    uint8_t kind = 0; uint32_t len = 0, blen = 0, boff = 0; XjsVal backing = xjs_undefined();
-    if (!xjs_typed_info(vm, this_v, &kind, &len, &blen, &boff, &backing)) return xjs_undefined();
-    int32_t ilen = (int32_t)len;
-    int32_t s = argc > 0 ? xjs_as_i32(argv[0]) : 0;
-    int32_t e = argc > 1 && !xjs_is_undefined(argv[1]) ? xjs_as_i32(argv[1]) : ilen;
-    if (s < 0) { s += ilen; if (s < 0) s = 0; } if (s > ilen) s = ilen;
-    if (e < 0) { e += ilen; if (e < 0) e = 0; } if (e > ilen) e = ilen;
-    if (e < s) e = s;
-    return xjs_new_typed_view(vm, kind, backing, boff + (uint32_t)s * kind_elem_size(kind), (uint32_t)(e - s));
-}
-
-static XjsVal fn_TypedProto_set(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (argc < 1 || !xjs_is_typed_array(this_v)) return xjs_undefined();
-    uint32_t off = argc > 1 ? (uint32_t)xjs_as_i32(argv[1]) : 0;
-    if (xjs_is_typed_array(argv[0])) {
-        uint8_t dk = 0, sk = 0; uint32_t dlen = 0, slen = 0, dbytes = 0, sbytes = 0;
-        uint8_t *dp = xjs_typed_info(vm, this_v, &dk, &dlen, &dbytes, NULL, NULL);
-        uint8_t *sp = xjs_typed_info(vm, argv[0], &sk, &slen, &sbytes, NULL, NULL);
-        if (dk == sk && dp && sp && off + slen <= dlen) {
-            memmove(dp + off * kind_elem_size(dk), sp, sbytes);
-        } else {
-            for (uint32_t i = 0; i < slen && off + i < dlen; i++)
-                xjs_obj_set_val(vm, this_v, xjs_i32((int32_t)(off + i)), xjs_obj_get_val(vm, argv[0], xjs_i32((int32_t)i)));
-        }
-    } else if (xjs_is_array(argv[0])) {
-        uint32_t n = xjs_arr_len(vm, argv[0]);
-        for (uint32_t i = 0; i < n; i++)
-            xjs_obj_set_val(vm, this_v, xjs_i32((int32_t)(off + i)), xjs_arr_get(vm, argv[0], i));
-    }
-    return xjs_undefined();
+    if (!xjs_is_constructor(vm, ctor)) return typed_error(vm, 1, "TypedArray.from requires a constructor");
+    XjsVal map = argc > 1 ? argv[1] : xjs_undefined();
+    if (!xjs_is_undefined(map) && !xjs_is_callable(vm, map))
+        return typed_error(vm, 1, "TypedArray.from requires a callable mapper");
+    return xjs_typed_from(vm, ctor, argc ? argv[0] : xjs_undefined(), map, argc > 2 ? argv[2] : xjs_undefined());
 }
 
 static XjsVal data_view_access(XjsVm *vm, void *ud, XjsVal self, int argc,
@@ -295,61 +287,6 @@ static XjsVal fn_DataView_set(XjsVm *vm, void *ud, XjsVal self, int argc, const 
     return data_view_access(vm, ud, self, argc, argv, true);
 }
 
-static XjsVal fn_TypedProto_slice(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    uint8_t kind = 0; uint32_t len = 0;
-    uint8_t *sp = xjs_typed_info(vm, this_v, &kind, &len, NULL, NULL, NULL);
-    if (!sp) return xjs_undefined();
-    int32_t ilen = (int32_t)len;
-    int32_t s = argc > 0 ? xjs_as_i32(argv[0]) : 0;
-    int32_t e = argc > 1 && !xjs_is_undefined(argv[1]) ? xjs_as_i32(argv[1]) : ilen;
-    if (s < 0) { s += ilen; if (s < 0) s = 0; } if (s > ilen) s = ilen;
-    if (e < 0) { e += ilen; if (e < 0) e = 0; } if (e > ilen) e = ilen;
-    if (e < s) e = s;
-    uint32_t cnt = (uint32_t)(e - s);
-    XjsVal out = xjs_new_typed_array(vm, kind, cnt);
-    uint8_t *dp = xjs_typed_data(vm, out, NULL);
-    uint32_t esz = kind_elem_size(kind);
-    if (dp && cnt > 0) memcpy(dp, sp + (uint32_t)s * esz, cnt * esz);
-    return out;
-}
-
-static XjsVal fn_TypedProto_forEach(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    int mode = (int)(intptr_t)ud; /* 0=forEach, 1=map, 2=every, 3=some */
-    uint8_t kind = 0; uint32_t len = 0;
-    if (argc < 1 || !xjs_typed_info(vm, this_v, &kind, &len, NULL, NULL, NULL))
-        return mode == 2 ? xjs_bool(true) : (mode == 3 ? xjs_bool(false) : xjs_undefined());
-    XjsVal fn = argv[0], targ = argc > 1 ? argv[1] : xjs_undefined();
-    XjsVal out = (mode == 1) ? xjs_new_typed_array(vm, kind, len) : xjs_undefined();
-    for (uint32_t i = 0; i < len; i++) {
-        XjsVal v = xjs_obj_get_val(vm, this_v, xjs_i32((int32_t)i));
-        XjsVal a[3] = { v, xjs_i32((int32_t)i), this_v }, r = xjs_undefined();
-        xjs_call(vm, fn, targ, 3, a, &r);
-        if (xjs_has_exception(vm)) return xjs_undefined();
-        if (mode == 1) xjs_obj_set_val(vm, out, xjs_i32((int32_t)i), r);
-        else if (mode == 2 && !xjs_to_boolean(vm, r)) return xjs_bool(false);
-        else if (mode == 3 && xjs_to_boolean(vm, r)) return xjs_bool(true);
-    }
-    if (mode == 1) return out;
-    if (mode == 2) return xjs_bool(true);
-    if (mode == 3) return xjs_bool(false);
-    return xjs_undefined();
-}
-
-static XjsVal fn_TypedProto_indexOf(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    int is_inc = (int)(intptr_t)ud;
-    uint32_t len = 0;
-    if (argc < 1 || !xjs_typed_info(vm, this_v, NULL, &len, NULL, NULL, NULL))
-        return is_inc ? xjs_bool(false) : xjs_i32(-1);
-    double target = xjs_as_f64(argv[0]);
-    for (uint32_t i = 0; i < len; i++) {
-        double v = xjs_as_f64(xjs_obj_get_val(vm, this_v, xjs_i32((int32_t)i)));
-        if (v == target || (is_inc && isnan(v) && isnan(target)))
-            return is_inc ? xjs_bool(true) : xjs_i32((int32_t)i);
-    }
-    return is_inc ? xjs_bool(false) : xjs_i32(-1);
-}
-
 static XjsVal fn_TypedProto_join(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     return xjs_join_list(vm, this_v, argc && !ud ? argv[0] : xjs_undefined(), ud != NULL, true);
 }
@@ -366,8 +303,9 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     XjsVal ab_proto = xjs_class_get_proto(vm, ab_ctor);
     xjs_set_proto(vm, ab_proto, obj_proto);
     xjs_set_builtin_proto(vm, XJS_PROTO_TYPED_KIND(12), ab_proto);
+    install_accessors(vm, ab_proto, 8);
+    xjs_install_species(vm, ab_ctor);
 
-    def_fn(vm, ab_proto, "slice", 2, fn_TypedProto_slice, NULL);
     def_fn(vm, ab_ctor, "isView", 1, fn_ArrayBuffer_isView, NULL);
     xjs_set_global(vm, "ArrayBuffer", ab_ctor);
     xjs_set_global(vm, "SharedArrayBuffer", ab_ctor);
@@ -378,24 +316,17 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     xjs_set_proto(vm, ta_proto, obj_proto);
 
     xjs_set_builtin_proto(vm, XJS_PROTO_TYPED, ta_proto);
-    static const char *const getters[] = {"length", "byteLength", "byteOffset", "buffer"};
-    for (uintptr_t i = 0; i < sizeof(getters) / sizeof(*getters); ++i) {
-        char name[32];
-        snprintf(name, sizeof(name), "get %s", getters[i]);
-        XjsVal get = xjs_native_info(vm, xjs_new_native_function(vm, typed_getter, (void *)i), name, 0);
-        xjs_obj_define_prop(vm, ta_proto, mk_str(vm, getters[i]),
-                            XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
-                            xjs_undefined(), get, xjs_undefined());
-    }
-    def_fn(vm, ta_proto, "subarray", 2, fn_TypedProto_subarray, NULL);
-    def_fn(vm, ta_proto, "slice", 2, fn_TypedProto_slice, NULL);
-    def_fn(vm, ta_proto, "set", 1, fn_TypedProto_set, NULL);
-    def_fn(vm, ta_proto, "forEach", 1, fn_TypedProto_forEach, (void *)0);
-    def_fn(vm, ta_proto, "map", 1, fn_TypedProto_forEach, (void *)1);
-    def_fn(vm, ta_proto, "every", 1, fn_TypedProto_forEach, (void *)2);
-    def_fn(vm, ta_proto, "some", 1, fn_TypedProto_forEach, (void *)3);
-    def_fn(vm, ta_proto, "indexOf", 1, fn_TypedProto_indexOf, (void *)0);
-    def_fn(vm, ta_proto, "includes", 1, fn_TypedProto_indexOf, (void *)1);
+    install_accessors(vm, ta_proto, 0);
+    XjsVal tag = xjs_native_info(vm, xjs_new_native_function(vm, typed_tag, NULL), "get [Symbol.toStringTag]", 0);
+    xjs_obj_define_prop(vm, ta_proto, xjs_well_known_symbol(2), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                        xjs_undefined(), tag, xjs_undefined());
+    XjsVal array_proto = xjs_class_get_proto(vm, xjs_get_global(vm, "Array"));
+    xjs_obj_define_prop(vm, ta_proto, mk_str(vm, "toString"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
+                        xjs_obj_get(vm, array_proto, "toString"), xjs_undefined(), xjs_undefined());
+    xjs_install_binary_methods(vm, ta_ctor, ta_proto, ab_proto);
+    def_fn(vm, ta_ctor, "from", 1, fn_TypedArray_from, NULL);
+    xjs_install_species(vm, ta_ctor);
+    xjs_install_indexed_methods(vm, ta_proto, true);
     def_fn(vm, ta_proto, "join", 1, fn_TypedProto_join, NULL);
     def_fn(vm, ta_proto, "toLocaleString", 0, fn_TypedProto_join, (void *)1);
     xjs_obj_define_prop(vm, ta_proto, mk_str(vm, "values"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
@@ -406,27 +337,25 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
                         xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_ENTRIES), "entries", 0), xjs_undefined(), xjs_undefined());
     xjs_obj_define_prop(vm, ta_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_VALUES), "values", 0), xjs_undefined(), xjs_undefined());
-    static const struct { const char *name; uint8_t kind; } ta_list[12] = {
-        {"Uint8Array", 0}, {"Int32Array", 1}, {"Float32Array", 2}, {"Float64Array", 3},
-        {"Uint32Array", 4}, {"Int8Array", 5}, {"Uint8ClampedArray", 6}, {"Int16Array", 7},
-        {"Uint16Array", 8}, {"BigInt64Array", 9}, {"BigUint64Array", 10}, {"DataView", 11}
-    };
-    for (int i = 0; i < 12; i++) {
-        XjsVal c = xjs_stdlib_ctor(vm, ta_list[i].name, ta_list[i].kind == 11 ? 1 : 3, fn_TypedArray_ctor, (void *)(uintptr_t)ta_list[i].kind);
+    for (uint8_t i = 0; i < sizeof typed_names / sizeof *typed_names; i++) {
+        XjsVal c = xjs_stdlib_ctor(vm, typed_names[i], i == 11 ? 1 : 3, fn_TypedArray_ctor, (void *)(uintptr_t)i);
         XjsVal proto = xjs_class_get_proto(vm, c);
-        xjs_set_builtin_proto(vm, XJS_PROTO_TYPED_KIND(ta_list[i].kind), proto);
-        xjs_set_proto(vm, proto, ta_list[i].kind == 11 ? obj_proto : ta_proto);
+        xjs_set_proto(vm, proto, i == 11 ? obj_proto : ta_proto);
+        xjs_set_builtin_proto(vm, XJS_PROTO_TYPED_KIND(i), proto);
 
-        if (ta_list[i].kind != 11) {
+        if (i != 11) {
             xjs_set_proto(vm, c, ta_ctor);
-            XjsVal bytes = xjs_i32((int32_t)kind_elem_size(ta_list[i].kind));
+            XjsVal bytes = xjs_i32((int32_t)xjs_typed_width(i));
             XjsVal key = mk_str(vm, "BYTES_PER_ELEMENT");
             xjs_obj_define_prop(vm, c, key, 0, bytes, xjs_undefined(), xjs_undefined());
             xjs_obj_define_prop(vm, proto, key, 0, bytes, xjs_undefined(), xjs_undefined());
         }
-        xjs_set_global(vm, ta_list[i].name, c);
+        xjs_set_global(vm, typed_names[i], c);
+        xjs_obj_define_prop(vm, global_obj, mk_str(vm, typed_names[i]), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
+                            c, xjs_undefined(), xjs_undefined());
     }
     XjsVal dv_proto = xjs_class_get_proto(vm, xjs_get_global(vm, "DataView"));
+    install_accessors(vm, dv_proto, 4);
     def_fn(vm, dv_proto, "getInt8", 1, fn_DataView_get, (void *)0);
     def_fn(vm, dv_proto, "getUint8", 1, fn_DataView_get, (void *)1);
     def_fn(vm, dv_proto, "getInt16", 1, fn_DataView_get, (void *)2);

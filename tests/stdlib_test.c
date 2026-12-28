@@ -301,6 +301,89 @@ int main(void) {
         "[ArrayBuffer.isView(u8), u8.join(','), sub.join(','), dv.getFloat32(4, true), u8.slice(0,2).join(',')].join('|');",
         "true|17,34,51,68|34,51|3.5|17,34");
 
+    run_check(vm, "Array traversal snapshots length but observes mutations",
+        "(()=>{const seen=[];const base={1:4};"
+        "const a=Object.assign(Object.create(base),{0:1,2:7,length:3});"
+        "const p=new Proxy(a,{has(t,k){seen.push('h'+k);return k in t;},"
+        "get(t,k){seen.push('g'+k);return t[k];}});"
+        "const b=Array.prototype.map.call(p,(v,i)=>{if(!i){delete a[2];a[3]=8;a.length=4;}return v*2;});"
+        "return [seen.join(','),b.length,b.join(),2 in b].join('|');})()",
+        "glength,h0,g0,h1,g1,h2|3|2,8,|false");
+
+    run_check(vm, "Sparse species, spread, flatten and copying methods",
+        "(()=>{class Sub extends Array{static get [Symbol.species](){collectNow();return Array;}}"
+        "const a=new Sub(3);a[1]=4;"
+        "const b=a.concat({[Symbol.isConcatSpreadable]:true,length:2,0:[9]});"
+        "const c=b.flatMap(v=>{collectNow();return [v,v];});"
+        "return [b instanceof Sub,b.length,0 in b,4 in b,c.flat().join(),"
+        "a.with(-1,6).join(),0 in a.toReversed(),a.toSpliced(1,1,8).join(),"
+        "b.reduceRight((s,v)=>{collectNow();return {n:s.n+Number(v)};},{n:0}).n].join('|');})()",
+        "false|5|false|false|4,4,9,9|,4,6|true|,8,|13");
+
+    run_check(vm, "Stable sort across GC and rejected writes",
+        "(()=>{const a=[{k:1,i:3},{k:0,i:4},{k:1,i:5},,undefined];"
+        "a.sort((x,y)=>{collectNow();return x.k-y.k;});"
+        "let failures=0;const p=new Proxy([1,2],{set(){return false;}});"
+        "for(const f of [()=>p.reverse(),()=>p.fill(3),()=>p.unshift(0)])"
+        "try{f();}catch(e){if(e instanceof TypeError)failures++;}"
+        "return [a[0].i,a[1].i,a[2].i,3 in a,4 in a,failures].join('|');})()", "4|3|5|true|false|3");
+
+    run_check(vm, "Indexed fast paths respect inherited setters and fixed length",
+        "(()=>{let seen=0;Object.defineProperty(Array.prototype,'0',{set(x){seen+=x;},configurable:true});"
+        "const target=[];target.push(4);delete Array.prototype[0];"
+        "const result=[];Object.defineProperty(result,'length',{writable:false});"
+        "const a=[1];a.constructor={[Symbol.species]:function(){return result;}};"
+        "let caught=false;try{a.map(x=>x);}catch(e){caught=e instanceof TypeError;}"
+        "return [seen,target.length,Object.hasOwn(target,0),caught,result.length].join('|');})()",
+        "4|1|false|true|0");
+
+    run_check(vm, "TypedArray source observes a modified iterator next",
+        "(()=>{const p=Object.getPrototypeOf([].values());const next=p.next;const items=[1,2,3];"
+        "p.next=function(){return items.length?{value:items.pop()}:{done:true};};"
+        "try{return Uint8Array.from([0]).join();}finally{p.next=next;}})()", "3,2,1");
+
+    run_check(vm, "TypedArray.from collection, construction and mapper order",
+        "(()=>{let log='';function C(n){collectNow();log+='C'+n;return new Int16Array(n);}"
+        "function* values(){log+='a';yield 2;log+='b';yield 3;log+='e';}"
+        "const src={get length(){log+='L';return 2;},get 0(){log+='a';return 2;},get 1(){log+='b';return 3;}};"
+        "function map(x,i){collectNow();log+='m'+i;return this.scale*x+i;}"
+        "const a=Int16Array.from.call(C,values(),map,{scale:4});"
+        "const b=Int16Array.from.call(C,src,map,{scale:5});"
+        "return [log,a.join(),b.join()].join('|');})()", "abeC2m0m1LC2am0bm1|8,13|10,16");
+
+    run_check(vm, "TypedArray overlapping copies, conversions and content checks",
+        "(()=>{const a=Uint8Array.of(1,2,3,4,5,6,7,8);"
+        "const b=new Uint16Array(a.buffer);b.set(a.subarray(1,5));"
+        "const c=BigInt64Array.of(-1n,2n,3n);c.set(c.subarray(0,2),1);"
+        "let log='';try{b.set({get length(){log+='L';return 5;},get 0(){log+='X';}},Infinity);}"
+        "catch(e){log+=e.name;}"
+        "try{b.set(new BigInt64Array(0));}catch(e){log+=e.name;}"
+        "return [b.join(),c.join(),log,new Uint8ClampedArray([0.5,1.5,2.5,3.5,254.5]).join()].join('|');})()",
+        "2,3,4,5|-1,-1,2|LRangeErrorTypeError|0,2,2,4,254");
+
+    run_check(vm, "TypedArray species and shared subarray",
+        "(()=>{class View extends Uint8Array{static get [Symbol.species](){collectNow();return Uint8Array;}}"
+        "const a=new View([1,2,3,4]);const sub=a.subarray(-3,-1);const part=a.slice(-3,-1);"
+        "sub[1]=8;return [sub.buffer===a.buffer,part.buffer===a.buffer,sub.byteOffset,"
+        "part instanceof View,part.join(),a.join()].join('|');})()", "true|false|1|false|2,3|1,2,8,4");
+
+    run_check(vm, "TypedArray numeric order, signed zeros, BigInts and NaN payloads",
+        "(()=>{const a=new Float32Array(64);a.fill(4);a.set([0,-0,-3,Infinity,-Infinity]);"
+        "const bits=new Uint32Array(a.buffer);bits[8]=0xffc00003;bits[10]=0x7fc00008;"
+        "const sorted=a.toSorted();const view=new Uint32Array(sorted.buffer);"
+        "const big=BigInt64Array.of(3n,-4n,-9223372036854775808n,2n).sort();"
+        "return [Object.is(a[0],0),sorted[0],sorted[1],Object.is(sorted[2],-0),Object.is(sorted[3],0),"
+        "sorted[61],view[62]===bits[8],view[63]===bits[10],big.join()].join('|');})()",
+        "true|-Infinity|-3|true|true|Infinity|true|true|-9223372036854775808,-4,2,3");
+
+    run_check(vm, "Array.fromAsync closes sync input on rejected value",
+        "var fromLog='',fromValues='';"
+        "function* rejectItem(){try{yield Promise.reject(31);}finally{fromLog+='c';}}"
+        "Array.fromAsync(rejectItem()).catch(e=>{fromLog+=e;});"
+        "Array.fromAsync({0:Promise.resolve(7),1:4,length:2},async(v,i)=>v+i)"
+        ".then(a=>{fromValues=a.join();});fromLog;", "");
+    run_check(vm, "Array.fromAsync after drain", "[fromLog,fromValues].join('|');", "c31|7,5");
+
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"
         "var st = new Set([1, 2, 2, 3]);"
@@ -430,6 +513,15 @@ int main(void) {
         "var mat = new DOMMatrix().translate(5, 10).scale(2);"
         "[ac.signal.aborted, ac.signal.reason, fired, mat.a, mat.e, mat.f].join('|');",
         "true|bye|1|2|5|10");
+
+    run_check(vm, "TypedArray length override after warmup",
+        "(()=>{function sum(a){let n=0;for(let i=0;i<1000;i++)n+=a.length;return n;}"
+        "const a=new Uint8Array(3);const normal=sum(a);"
+        "Object.defineProperty(a,'length',{get(){return 7;}});"
+        "const own=sum(a);const b=new Uint8Array(3);"
+        "Object.defineProperty(Uint8Array.prototype,'length',{get(){return 9;},configurable:true});"
+        "const inherited=sum(b);delete Uint8Array.prototype.length;"
+        "return [normal,own,inherited,sum(b)].join('|');})()", "3000|7000|9000|3000");
 
     xjs_vm_destroy(vm);
     printf("\nALL STDLIB + ASTER BUILTIN EXECUTION TESTS PASSED!\n");

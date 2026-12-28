@@ -34,6 +34,20 @@ bool xjs_is_callable(XjsVm *vm, XjsVal value);
 XjsVal xjs_builtin_name(XjsVm *vm, XjsVal callable);
 bool xjs_is_constructor(XjsVm *vm, XjsVal value);
 XjsVal xjs_typed_from_items(XjsVm *vm, uint8_t kind, XjsVal src);
+XjsVal xjs_typed_from(XjsVm *vm, XjsVal ctor, XjsVal src, XjsVal mapper, XjsVal recv);
+XjsVal xjs_typed_value(XjsVm *vm, uint8_t kind, XjsVal value);
+int32_t xjs_compare_keys(XjsVm *vm, XjsVal a, XjsVal b);
+uint32_t xjs_next_index(XjsVm *vm, XjsVal obj, uint32_t index, bool reverse);
+bool xjs_create_data(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal value);
+static inline uint32_t xjs_typed_width(uint8_t k) {
+    if (k == 7 || k == 8) return 2;
+    if (k == 1 || k == 2 || k == 4) return 4;
+    if (k == 3 || k == 9 || k == 10) return 8;
+    return 1;
+}
+void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buffer_proto);
+void xjs_install_indexed_methods(XjsVm *vm, XjsVal proto, bool typed);
+void xjs_install_species(XjsVm *vm, XjsVal ctor);
 XjsVal xjs_array_from_builtin(void);
 enum {
     XJS_ITER_VALUES, XJS_ITER_KEYS, XJS_ITER_ENTRIES, XJS_ITER_STRING,

@@ -3224,21 +3224,43 @@ pub struct Compiler {
         return false;
     }
 
-    // A sync delegate has immediate step records. Await the result of
-    // async next/throw/return before reading done and value.
+    // A native async iterator awaits the step record. For an adapted
+    // synchronous iterator, read even a completed record's value and
+    // await it instead. Only errors from that await close the iterator.
     fn compile_iterator_step(u8 iter, u8 elem, bool async_iter, bool delegate) {
         _ = self.emit(enc_abc(OP_ITER_STEP, elem, iter, delegate ? 1 : 0));
-        if async_iter {
-            u32 skip = self.emit(enc_asbx(OP_JMP_FALSE, iter + 2, 0));
-            _ = self.emit(enc_abc(OP_AWAIT, elem, elem, 0));
-            self.patch_jmp(skip, self.cur_code_len());
+        if !async_iter {
+            _ = self.emit(enc_abc(OP_ITER_READ, elem, iter, delegate ? 1 : 0));
+            return;
         }
+        u32 sync = self.emit(enc_asbx(OP_JMP_FALSE, iter + 2, 0));
+        _ = self.emit(enc_abc(OP_AWAIT, elem, elem, 0));
         _ = self.emit(enc_abc(OP_ITER_READ, elem, iter, delegate ? 1 : 0));
-        if async_iter {
-            u32 skip = self.emit(enc_asbx(OP_JMP_TRUE, iter + 2, 0));
-            _ = self.emit(enc_abc(OP_AWAIT, elem, elem, 0));
-            self.patch_jmp(skip, self.cur_code_len());
+        u32 exit = self.emit(enc_asbx(OP_JMP, 0, 0));
+        self.patch_jmp(sync, self.cur_code_len());
+        // The delegated read also observes value when done is true.
+        if !delegate { _ = self.emit(enc_asbx(OP_LOADI, iter + 4, 0)); }
+        _ = self.emit(enc_abc(OP_ITER_READ, elem, iter, 1));
+        u32 guard = self.emit(enc_asbx(OP_TRY_PUSH, elem, 0));
+        _ = self.emit(enc_abc(OP_AWAIT, elem, elem, 0));
+        _ = self.emit(enc_abc(OP_TRY_POP, 0, 0, 0));
+        u32 end = self.emit(enc_asbx(OP_JMP, 0, 0));
+        self.patch_jmp(guard, self.cur_code_len());
+        u32 done = self.emit(enc_asbx(OP_JMP_TRUE, elem + 1, 0));
+        u32 returning = 0;
+        if delegate {
+            // A rejected return() value must not trigger return() again.
+            _ = self.emit(enc_asbx(OP_LOADI, elem + 1, 2));
+            _ = self.emit(enc_abc(OP_EQ, elem + 1, iter + 4, elem + 1));
+            returning = self.emit(enc_asbx(OP_JMP_TRUE, elem + 1, 0));
         }
+        _ = self.emit(enc_asbx(OP_LOADI, elem + 1, 1));
+        _ = self.emit(enc_abc(OP_ITER_CLOSE, iter, elem + 1, 0));
+        if delegate { self.patch_jmp(returning, self.cur_code_len()); }
+        self.patch_jmp(done, self.cur_code_len());
+        _ = self.emit(enc_abc(OP_THROW, elem, 0, 0));
+        self.patch_jmp(end, self.cur_code_len());
+        self.patch_jmp(exit, self.cur_code_len());
     }
 
     fn compile_yield_star(u8 dst) {

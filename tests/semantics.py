@@ -638,6 +638,21 @@ CASES = {
         d.length=2;d.length=6;console.log(4 in d, d[4]===undefined);
     """, 'false true true false 1,2,3 4\n[null,null,null,3] ,1,1,1 true 1\n'
          'false false 0,2 [1,null,3]\n1,3 7 2 ,2,,2\nfalse true 5 4\nfalse true'),
+    "array-fill-slice-ranges": ("""
+        const a=[0,1,2,3,4];
+        let trace='';
+        const p={valueOf(){trace+='p';return 1.9;}};
+        a.fill(7,p,-1);
+        console.log(a.join(),a.slice(-4,p).length,trace);
+        const b=[]; b[4294967294]=9;
+        const tail=b.slice(-3);
+        console.log(tail.length,0 in tail,tail[2]);
+        b.fill(3,-2);console.log(b[4294967293],b[4294967294],b.length);
+        try{a.slice(1n);}catch(e){console.log(e.name);}
+        const t=new Uint8Array(4);
+        let calls=0;t.fill({valueOf(){calls++;return 8;}},1,-1);
+        console.log(t[0],t[1],t[2],t[3],calls);
+    """, "0,7,7,7,4 0 pp\n3 false 9\n3 3 4294967295\nTypeError\n0 8 8 0 1"),
     "sparse-u32": ("""
         const a=[1,,3], end=4294967294;
         a[end]={v:7}; a[70000]=4; a[4294967295]=5;

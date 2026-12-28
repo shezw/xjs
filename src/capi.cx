@@ -599,7 +599,7 @@ pub fn xjs_obj_get_val(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> XjsVal {
         u32 aid = val_as_u32(obj);
         if idx >= 0 { return vm->iso.array_element(aid, idx as <u32>); }
     }
-    if val_is_typed(obj) && val_is_i32(key) {
+    if val_is_typed(obj) && val_is_i32(key) && vm->iso.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
         i32 idx = val_as_i32(key);
         return idx >= 0 ? vm->iso.heap.typed_get(val_as_u32(obj), idx as <u32>) : JS_UNDEFINED;
     }
@@ -616,7 +616,7 @@ pub fn xjs_obj_set_val(XjsVm*? vm_opt, XjsVal obj, XjsVal key, XjsVal val) -> bo
         if idx >= 0 { vm->iso.heap.arr_set(val_as_u32(obj), idx as <u32>, val); return !vm->iso.heap.mem.oom; }
         return false;
     }
-    if val_is_typed(obj) && val_is_i32(key) {
+    if val_is_typed(obj) && val_is_i32(key) && vm->iso.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
         i32 idx = val_as_i32(key);
         if idx >= 0 { return vm->iso.typed_write(val_as_u32(obj), idx as <u32>, val); }
         return false;
@@ -641,6 +641,16 @@ pub fn xjs_reflect_set(XjsVm*? vm_opt, XjsVal target, XjsVal key, XjsVal value, 
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     VmIsolate* iso = &vm->iso;
     if !iso->object_like(target) { iso->throw_type_error("Expected an object"); return false; }
+    if target == receiver && val_is_arr(target) && val_is_i32(key) && val_as_i32(key) >= 0 {
+        u32 aid = val_as_u32(target);
+        JsArray* a = &iso->heap.arrs[aid];
+        u32 i = val_as_u32(key);
+        if a->indexed_props == 0 && (a->fixed_length == 0 || i < a->len) &&
+           (a->has(i) || !iso->indexed_parent(aid)) {
+            iso->heap.arr_set(aid, i, value);
+            return !iso->heap.mem.oom;
+        }
+    }
     u32 atom = iso->property_key(key);
     if iso->has_exception || iso->heap.mem.oom { return false; }
     return vm->iso.reflect_set(target, atom, value, receiver);
@@ -652,9 +662,63 @@ pub fn xjs_obj_has_own(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> bool {
     return vm->iso.has_own(obj, key);
 }
 
+pub fn xjs_typed_value(XjsVm*? vm_opt, u8 kind, XjsVal value) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.typed_value(kind, value);
+}
+
+pub fn xjs_compare_keys(XjsVm*? vm_opt, XjsVal a, XjsVal b) -> i32 {
+    if vm_opt == null { return 0; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if val_is_bigint(a) && val_is_bigint(b) { return vm->iso.big_compare(a, b); }
+    if val_is_str(a) && val_is_str(b) { return vm->iso.str_compare(a, b); }
+    return 0;
+}
+
+// Methods in the optional library share the VM's fast indexed path and
+// descriptor operations. Skipping a missing key is unobservable only on
+// an ordinary sparse array without an indexed or exotic prototype.
+pub fn xjs_next_index(XjsVm*? vm_opt, XjsVal obj, u32 index, bool reverse) -> u32 {
+    if vm_opt == null || !val_is_arr(obj) || index == FREE_NONE { return index; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    u32 aid = val_as_u32(obj);
+    JsArray* a = &vm->iso.heap.arrs[aid];
+    if a->sparse == 0 || vm->iso.indexed_parent(aid) { return index; }
+    if !reverse { return a->next_index(index); }
+    u32 pos = a->lower_bound(index + 1);
+    return pos == 0 ? FREE_NONE : (a->data[2 * pos - 1] as <u32>);
+}
+
+pub fn xjs_create_data(XjsVm*? vm_opt, XjsVal obj, XjsVal key, XjsVal value) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    if val_is_arr(obj) && val_is_i32(key) && val_as_i32(key) >= 0 {
+        u32 aid = val_as_u32(obj);
+        JsArray* a = &iso->heap.arrs[aid];
+        if a->indexed_props == 0 && (a->fixed_length == 0 || val_as_u32(key) < a->len) {
+            iso->heap.arr_set(aid, val_as_u32(key), value);
+            return !iso->heap.mem.oom;
+        }
+    }
+    u32 atom = iso->property_key(key);
+    if iso->has_exception || iso->heap.mem.oom { return false; }
+    JsVal[6] fields;
+    fields[0] = JS_TRUE; fields[1] = JS_TRUE; fields[2] = value; fields[3] = JS_TRUE;
+    fields[4] = JS_UNDEFINED; fields[5] = JS_UNDEFINED;
+    iso->heap.pin_val(value);
+    _ = iso->define_fields(obj, atom, 15, &fields[0], false);
+    iso->heap.unpin_val(value);
+    return !iso->has_exception && !iso->heap.mem.oom;
+}
+
 pub fn xjs_obj_has(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> bool {
     if vm_opt == null { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if val_is_arr(obj) && val_is_i32(key) && val_as_i32(key) >= 0 {
+        return vm->iso.array_has_element(val_as_u32(obj), val_as_u32(key));
+    }
     u32 ka = vm->iso.property_key(key);
     if vm->iso.has_exception || vm->iso.heap.mem.oom { return false; }
     return vm->iso.has_property(obj, ka);
@@ -1119,6 +1183,12 @@ pub fn xjs_typed_from_items(XjsVm*? vm_opt, u8 kind, XjsVal src) -> XjsVal {
     if vm_opt == null || kind >= TYPED_DATAVIEW { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     return vm->iso.typed_from_items(kind, src);
+}
+
+pub fn xjs_typed_from(XjsVm*? vm_opt, XjsVal ctor, XjsVal src, XjsVal mapper, XjsVal recv) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.typed_from_items(0, src, ctor, mapper, recv);
 }
 
 pub fn xjs_new_typed_array(XjsVm*? vm_opt, u8 kind, u32 len) -> XjsVal {

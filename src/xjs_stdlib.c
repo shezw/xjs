@@ -325,23 +325,24 @@ static XjsVal fn_ObjProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc,
     (void)ud; (void)argc; (void)argv;
     if (xjs_is_undefined(this_v)) return mk_str(vm, "[object Undefined]");
     if (xjs_is_null(this_v)) return mk_str(vm, "[object Null]");
-    if (xjs_is_array(this_v)) return mk_str(vm, xjs_is_arguments(vm, this_v) ? "[object Arguments]" : "[object Array]");
+    bool array = xjs_array_is_array(vm, this_v);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    XjsVal tag = xjs_obj_get_val(vm, this_v, xjs_well_known_symbol(2));
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (xjs_is_string(tag)) {
+        XjsVal args[] = {tag, mk_str(vm, "]")};
+        return xjs_string_concat(vm, mk_str(vm, "[object "), 2, args);
+    }
+    if (array) return mk_str(vm, "[object Array]");
+    if (xjs_is_arguments(vm, this_v)) return mk_str(vm, "[object Arguments]");
     if (xjs_is_string(this_v)) return mk_str(vm, "[object String]");
     if (xjs_is_number(this_v)) return mk_str(vm, "[object Number]");
     if (xjs_is_bool(this_v)) return mk_str(vm, "[object Boolean]");
     if (xjs_is_function(this_v)) return mk_str(vm, "[object Function]");
     if (xjs_is_symbol(this_v)) return mk_str(vm, "[object Symbol]");
     if (xjs_is_bigint(this_v)) return mk_str(vm, "[object BigInt]");
-    if (xjs_is_promise(this_v)) return mk_str(vm, "[object Promise]");
+    if (is_callable(vm, this_v)) return mk_str(vm, "[object Function]");
     if (xjs_is_object(this_v)) {
-        XjsVal tag = xjs_obj_get_val(vm, this_v, xjs_well_known_symbol(2));
-        if (xjs_is_string(tag)) {
-            size_t tl = 0;
-            const char *ts = xjs_as_cstr(vm, tag, &tl);
-            char buf[128];
-            int n = snprintf(buf, sizeof(buf), "[object %.*s]", (int)(tl < 100 ? tl : 100), ts);
-            return xjs_string(vm, buf, (size_t)n);
-        }
         uint8_t sk = 0;
         XjsVal primitive;
         if (xjs_obj_get_special(vm, this_v, &sk, &primitive, NULL, NULL, NULL)) {
@@ -625,261 +626,949 @@ static XjsVal fn_Array_isArray(XjsVm *vm, void *ud, XjsVal this_v, int argc, con
     return xjs_bool(argc > 0 && xjs_array_is_array(vm, argv[0]));
 }
 
-static XjsVal fn_Array_of(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal out = xjs_new_array(vm);
-    for (int i = 0; i < argc; i++) xjs_arr_push(vm, out, argv[i]);
-    return out;
+/* Generic Array methods and branded %TypedArray% methods share traversal.
+   Length is snapped once. Presence, values and inherited accessors remain
+   observable for each step, including after a callback mutates the receiver. */
+#define MAX_INDEX_LENGTH INT64_C(9007199254740991)
+typedef struct {
+    XjsVal obj;
+    int64_t len;
+    int kind;  /* -1 for the generic Array algorithms */
+} Indexed;
+
+static XjsVal index_key(int64_t i) {
+    return i >= INT32_MIN && i <= INT32_MAX ? xjs_i32((int32_t)i) : xjs_f64((double)i);
 }
 
-static XjsVal fn_ArrProto_shift(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)argc; (void)argv;
-    if (!xjs_is_array(this_v)) return xjs_undefined();
-    uint32_t n = xjs_arr_len(vm, this_v);
-    if (n == 0) return xjs_undefined();
-    XjsVal first = xjs_arr_get(vm, this_v, 0);
-    for (uint32_t i = 1; i < n; i++) xjs_arr_set(vm, this_v, i - 1, xjs_arr_get(vm, this_v, i));
-    xjs_arr_set_len(vm, this_v, n - 1);
-    return first;
+static int64_t integer(XjsVm *vm, XjsVal value) {
+    double n = xjs_coerce_number(vm, value);
+    if (isnan(n)) return 0;
+    if (n >= MAX_INDEX_LENGTH) return MAX_INDEX_LENGTH;
+    if (n <= -MAX_INDEX_LENGTH) return -MAX_INDEX_LENGTH;
+    return (int64_t)n;
 }
 
-static XjsVal fn_ArrProto_unshift(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (!xjs_is_array(this_v)) return xjs_i32(0);
-    uint32_t n = xjs_arr_len(vm, this_v);
-    uint32_t add = (uint32_t)argc;
-    xjs_arr_set_len(vm, this_v, n + add);
-    for (uint32_t i = n; i > 0; i--) xjs_arr_set(vm, this_v, i - 1 + add, xjs_arr_get(vm, this_v, i - 1));
-    for (int i = 0; i < argc; i++) xjs_arr_set(vm, this_v, (uint32_t)i, argv[i]);
-    return xjs_i32((int32_t)(n + add));
+static int64_t array_like_length(XjsVm *vm, XjsVal obj) {
+    if (xjs_is_array(obj)) return xjs_arr_len(vm, obj);
+    XjsVal length = xjs_obj_get(vm, obj, "length");
+    if (xjs_has_exception(vm)) return 0;
+    int64_t n = integer(vm, length);
+    return n < 0 ? 0 : n;
 }
 
-static XjsVal fn_ArrProto_splice(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    XjsVal removed = xjs_new_array(vm);
-    if (!xjs_is_array(this_v) || argc == 0) return removed;
-    int32_t n = (int32_t)xjs_arr_len(vm, this_v);
-    int32_t start = xjs_as_i32(argv[0]);
-    if (start < 0) { start = n + start; if (start < 0) start = 0; }
-    if (start > n) start = n;
-    int32_t del = argc >= 2 ? xjs_as_i32(argv[1]) : (n - start);
-    if (del < 0) del = 0;
-    if (del > n - start) del = n - start;
-    int32_t ins = argc > 2 ? argc - 2 : 0;
-    for (int32_t i = 0; i < del; i++) xjs_arr_push(vm, removed, xjs_arr_get(vm, this_v, (uint32_t)(start + i)));
-    int32_t tail = n - start - del;
-    int32_t new_n = n - del + ins;
-    if (ins > del) {
-        xjs_arr_set_len(vm, this_v, (uint32_t)new_n);
-        for (int32_t i = tail - 1; i >= 0; i--)
-            xjs_arr_set(vm, this_v, (uint32_t)(start + ins + i), xjs_arr_get(vm, this_v, (uint32_t)(start + del + i)));
-    } else if (ins < del) {
-        for (int32_t i = 0; i < tail; i++)
-            xjs_arr_set(vm, this_v, (uint32_t)(start + ins + i), xjs_arr_get(vm, this_v, (uint32_t)(start + del + i)));
-        xjs_arr_set_len(vm, this_v, (uint32_t)new_n);
-    }
-    for (int32_t i = 0; i < ins; i++) xjs_arr_set(vm, this_v, (uint32_t)(start + i), argv[2 + i]);
-    return removed;
-}
-
-static XjsVal fn_ArrProto_concat(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    XjsVal out = xjs_new_array(vm);
-    if (xjs_is_array(this_v)) {
-        uint32_t n = xjs_arr_len(vm, this_v);
-        for (uint32_t i = 0; i < n; i++) xjs_arr_push(vm, out, xjs_arr_get(vm, this_v, i));
-    } else { xjs_arr_push(vm, out, this_v); }
-    for (int a = 0; a < argc; a++) {
-        if (xjs_is_array(argv[a])) {
-            uint32_t n = xjs_arr_len(vm, argv[a]);
-            for (uint32_t i = 0; i < n; i++) xjs_arr_push(vm, out, xjs_arr_get(vm, argv[a], i));
-        } else { xjs_arr_push(vm, out, argv[a]); }
-    }
-    return out;
-}
-
-static XjsVal fn_ArrProto_reverse(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)argc; (void)argv;
-    if (!xjs_is_array(this_v)) return this_v;
-    uint32_t n = xjs_arr_len(vm, this_v);
-    for (uint32_t i = 0; i < n / 2; i++) {
-        XjsVal tmp = xjs_arr_get(vm, this_v, i);
-        xjs_arr_set(vm, this_v, i, xjs_arr_get(vm, this_v, n - 1 - i));
-        xjs_arr_set(vm, this_v, n - 1 - i, tmp);
-    }
-    return this_v;
-}
-
-static XjsVal fn_ArrProto_sort(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (!xjs_is_array(this_v)) return this_v;
-    uint32_t n = xjs_arr_len(vm, this_v);
-    XjsVal cmp = (argc > 0 && is_callable(vm, argv[0])) ? argv[0] : xjs_undefined();
-    for (uint32_t i = 1; i < n; i++) {
-        XjsVal key = xjs_arr_get(vm, this_v, i);
-        int32_t j = (int32_t)i - 1;
-        while (j >= 0) {
-            XjsVal aj = xjs_arr_get(vm, this_v, (uint32_t)j);
-            double c = 0.0;
-            if (!xjs_is_undefined(cmp)) {
-                XjsVal args[2] = { aj, key }, r = xjs_i32(0);
-                xjs_call(vm, cmp, xjs_undefined(), 2, args, &r);
-                c = xjs_as_f64(r);
-            } else {
-                XjsVal s1 = xjs_to_string(vm, aj), s2 = xjs_to_string(vm, key);
-                size_t l1 = 0, l2 = 0;
-                const char *p1 = xjs_as_cstr(vm, s1, &l1), *p2 = xjs_as_cstr(vm, s2, &l2);
-                c = (double)strcmp(p1 ? p1 : "", p2 ? p2 : "");
-            }
-            if (c > 0.0) { xjs_arr_set(vm, this_v, (uint32_t)(j + 1), aj); j--; }
-            else break;
+static bool indexed_open(XjsVm *vm, Indexed *a, XjsVal self, bool typed) {
+    if (typed) {
+        a->kind = xjs_typed_kind(vm, self);
+        if (a->kind < 0 || a->kind >= 11) {
+            throw_te(vm, "TypedArray receiver required");
+            return false;
         }
-        xjs_arr_set(vm, this_v, (uint32_t)(j + 1), key);
+        uint32_t length = 0;
+        xjs_typed_info(vm, self, NULL, &length, NULL, NULL, NULL);
+        a->len = length;
+    } else {
+        if (xjs_is_null(self) || xjs_is_undefined(self)) {
+            throw_te(vm, "Expected a non-null receiver");
+            return false;
+        }
+        a->kind = -1;
+        if (!is_object_value(self)) self = box_primitive(vm, self, xjs_undefined());
     }
-    return this_v;
+    a->obj = self;
+    xjs_pin(vm, self);
+    if (!typed) a->len = array_like_length(vm, self);
+    if (!xjs_has_exception(vm)) return true;
+    xjs_unpin(vm, self);
+    return false;
 }
 
-static XjsVal fn_ArrProto_find_impl(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    int mode = (int)(intptr_t)ud; /* 0=find, 1=findIndex, 2=some, 3=every */
-    if (!xjs_is_array(this_v) || argc < 1)
-        return mode == 1 ? xjs_i32(-1) : (mode == 2 ? xjs_bool(false) : (mode == 3 ? xjs_bool(true) : xjs_undefined()));
-    XjsVal fn = argv[0], this_arg = argc > 1 ? argv[1] : xjs_undefined();
-    uint32_t n = xjs_arr_len(vm, this_v);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal el = xjs_arr_get(vm, this_v, i);
-        XjsVal a[3] = { el, xjs_i32((int32_t)i), this_v }, r = xjs_bool(false);
-        xjs_call(vm, fn, this_arg, 3, a, &r);
+static XjsVal get_species(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)vm; (void)ud; (void)argc; (void)argv;
+    return self;
+}
+
+void xjs_install_species(XjsVm *vm, XjsVal ctor) {
+    XjsVal getter = xjs_native_info(vm, xjs_new_native_function(vm, get_species, NULL), "get [Symbol.species]", 0);
+    xjs_obj_define_prop(vm, ctor, xjs_well_known_symbol(5), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                        xjs_undefined(), getter, xjs_undefined());
+}
+
+static XjsVal indexed_species(XjsVm *vm, const Indexed *a) {
+    bool typed = a->kind >= 0;
+    XjsVal ctor = xjs_undefined();
+    bool derived = typed || xjs_array_is_array(vm, a->obj);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (derived) {
+        ctor = xjs_obj_get(vm, a->obj, "constructor");
         if (xjs_has_exception(vm)) return xjs_undefined();
-        bool ok = xjs_to_boolean(vm, r);
-        if (mode == 0 && ok) return el;
-        if (mode == 1 && ok) return xjs_i32((int32_t)i);
-        if (mode == 2 && ok) return xjs_bool(true);
-        if (mode == 3 && !ok) return xjs_bool(false);
+        if (is_object_value(ctor)) {
+            xjs_pin(vm, ctor);
+            XjsVal species = xjs_obj_get_val(vm, ctor, xjs_well_known_symbol(5));
+            xjs_unpin(vm, ctor);
+            if (xjs_has_exception(vm)) return xjs_undefined();
+            ctor = xjs_is_null(species) ? xjs_undefined() : species;
+        }
     }
-    if (mode == 1) return xjs_i32(-1);
-    if (mode == 2) return xjs_bool(false);
-    if (mode == 3) return xjs_bool(true);
-    return xjs_undefined();
+    if (!xjs_is_undefined(ctor) && !xjs_is_constructor(vm, ctor))
+        return throw_te(vm, "Invalid array species");
+    return ctor;
 }
 
-static XjsVal fn_ArrProto_lastIndexOf(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (!xjs_is_array(this_v) || argc < 1) return xjs_i32(-1);
-    int32_t n = (int32_t)xjs_arr_len(vm, this_v);
-    if (n == 0) return xjs_i32(-1);
-    int32_t from = argc > 1 ? xjs_as_i32(argv[1]) : n - 1;
-    if (from < 0) from = n + from;
-    if (from >= n) from = n - 1;
-    for (int32_t i = from; i >= 0; i--) {
-        if (xjs_strict_eq(vm, xjs_arr_get(vm, this_v, (uint32_t)i), argv[0])) return xjs_i32(i);
-    }
-    return xjs_i32(-1);
-}
-
-static XjsVal fn_ArrProto_at(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (xjs_is_null(this_v) || xjs_is_undefined(this_v)) return throw_te(vm, "Invalid receiver");
-    XjsVal length = xjs_is_array(this_v) ? xjs_f64(xjs_arr_len(vm, this_v)) : xjs_obj_get(vm, this_v, "length");
-    if (xjs_is_bigint(length) || xjs_is_symbol(length) ||
-        (argc && (xjs_is_bigint(argv[0]) || xjs_is_symbol(argv[0]))))
-        return throw_te(vm, "Invalid index or length");
-    double len = xjs_as_f64(xjs_to_number(vm, length));
-    if (!(len > 0)) return xjs_undefined();
-    len = trunc(fmin(len, 9007199254740991.0));
-    double index = argc ? xjs_as_f64(xjs_to_number(vm, argv[0])) : 0;
-    index = isnan(index) ? 0 : trunc(index);
-    if (index < 0) index += len;
-    if (index < 0 || index >= len) return xjs_undefined();
-    if (xjs_is_array(this_v)) return xjs_obj_get_val(vm, this_v, xjs_i32((int32_t)index));
-    return xjs_obj_get_val(vm, this_v, xjs_f64(index));
-}
-
-static void arr_flat_rec(XjsVm *vm, XjsVal dst, XjsVal src, int depth) {
-    uint32_t n = xjs_arr_len(vm, src);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal el = xjs_arr_get(vm, src, i);
-        if (depth > 0 && xjs_is_array(el)) arr_flat_rec(vm, dst, el, depth - 1);
-        else xjs_arr_push(vm, dst, el);
-    }
-}
-
-static XjsVal fn_ArrProto_flat(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    XjsVal out = xjs_new_array(vm);
-    if (!xjs_is_array(this_v)) return out;
-    int depth = argc > 0 ? xjs_as_i32(argv[0]) : 1;
-    arr_flat_rec(vm, out, this_v, depth);
+/* Only the one-argument construction form has a minimum length.
+   A subarray species may return a shorter view. */
+static XjsVal check_typed_result(XjsVm *vm, XjsVal out, int kind, int64_t n) {
+    int actual = xjs_typed_kind(vm, out);
+    uint32_t len = 0;
+    if (actual < 0 || actual >= 11 || (kind >= 0 && (actual >= 9) != (kind >= 9)))
+        return throw_te(vm, "Incompatible TypedArray result");
+    xjs_typed_info(vm, out, NULL, &len, NULL, NULL, NULL);
+    if (len < n) return throw_te(vm, "TypedArray result too short");
     return out;
 }
 
-static XjsVal fn_ArrProto_flatMap(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    XjsVal out = xjs_new_array(vm);
-    if (!xjs_is_array(this_v) || argc < 1) return out;
-    XjsVal fn = argv[0], this_arg = argc > 1 ? argv[1] : xjs_undefined();
-    uint32_t n = xjs_arr_len(vm, this_v);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal a[3] = { xjs_arr_get(vm, this_v, i), xjs_i32((int32_t)i), this_v }, r = xjs_undefined();
-        xjs_call(vm, fn, this_arg, 3, a, &r);
-        if (xjs_is_array(r)) {
-            uint32_t m = xjs_arr_len(vm, r);
-            for (uint32_t j = 0; j < m; j++) xjs_arr_push(vm, out, xjs_arr_get(vm, r, j));
-        } else { xjs_arr_push(vm, out, r); }
+static XjsVal indexed_result(XjsVm *vm, const Indexed *a, int64_t n) {
+    bool typed = a->kind >= 0;
+    XjsVal ctor = indexed_species(vm, a);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (xjs_is_undefined(ctor)) {
+        if (n > UINT32_MAX) return throw_re(vm, "Invalid array length");
+        if (typed) return xjs_new_typed_array(vm, (uint8_t)a->kind, (uint32_t)n);
+        XjsVal out = xjs_new_array(vm);
+        if (!xjs_arr_set_len(vm, out, (uint32_t)n)) return xjs_undefined();
+        return out;
     }
-    return out;
+    XjsVal arg = index_key(n), out;
+    if (xjs_construct(vm, ctor, 1, &arg, &out) != XJS_OK) return xjs_undefined();
+    return typed ? check_typed_result(vm, out, a->kind, n) : out;
 }
 
-static XjsVal fn_ArrProto_reduceRight(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (!xjs_is_array(this_v) || argc < 1) return xjs_undefined();
-    int32_t n = (int32_t)xjs_arr_len(vm, this_v);
-    int32_t i = n - 1;
-    XjsVal acc = argc >= 2 ? argv[1] : (n > 0 ? xjs_arr_get(vm, this_v, (uint32_t)(i--)) : xjs_undefined());
-    for (; i >= 0; i--) {
-        XjsVal a[4] = { acc, xjs_arr_get(vm, this_v, (uint32_t)i), xjs_i32(i), this_v };
-        xjs_call(vm, argv[0], xjs_undefined(), 4, a, &acc);
+enum {
+    EACH, MAP, FILTER, SOME, EVERY, FIND, FIND_INDEX, FIND_LAST, FIND_LAST_INDEX,
+    REDUCE, REDUCE_RIGHT, INDEX_OF, LAST_INDEX_OF, INCLUDES, AT, TYPED_METHOD = 128
+};
+
+static bool next_present(XjsVm *vm, const Indexed *a, int64_t *i, bool reverse) {
+    if (a->kind >= 0) return true;
+    if (xjs_is_array(a->obj) && *i < UINT32_MAX) {
+        uint32_t j = xjs_next_index(vm, a->obj, (uint32_t)*i, reverse);
+        if (j == UINT32_MAX || j >= a->len) {
+            *i = reverse ? -1 : a->len;
+            return false;
+        }
+        *i = j;
     }
+    return xjs_obj_has(vm, a->obj, index_key(*i));
+}
+
+static XjsVal indexed_find(XjsVm *vm, const Indexed *a, int op, int argc, const XjsVal *argv) {
+    bool reverse = op == LAST_INDEX_OF;
+    XjsVal missing = op == INCLUDES ? xjs_bool(false) : xjs_i32(-1);
+    XjsVal target = argc ? argv[0] : xjs_undefined();
+    if (op == AT) {
+        int64_t i = integer(vm, target);
+        if (i < 0) i += a->len;
+        if (xjs_has_exception(vm) || i < 0 || i >= a->len) return xjs_undefined();
+        return xjs_obj_get_val(vm, a->obj, index_key(i));
+    }
+    if (!a->len) return missing;
+    int64_t start = argc > 1 ? integer(vm, argv[1]) : (reverse ? a->len - 1 : 0);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (start < 0) start += a->len;
+    if (!reverse && start < 0) start = 0;
+    if (reverse && start >= a->len) start = a->len - 1;
+    for (int64_t i = start; i >= 0 && i < a->len; i += reverse ? -1 : 1) {
+        if (op != INCLUDES) {
+            if (!next_present(vm, a, &i, reverse)) {
+                if (xjs_has_exception(vm)) return xjs_undefined();
+                continue;
+            }
+        } else if (xjs_is_array(a->obj)) {
+            uint32_t j = xjs_next_index(vm, a->obj, (uint32_t)i, false);
+            if (j > i && xjs_is_undefined(target)) return xjs_bool(true);
+            if (j >= a->len) return missing;
+            i = j;
+        }
+        XjsVal value = xjs_obj_get_val(vm, a->obj, index_key(i));
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (xjs_strict_eq(vm, value, target) ||
+            (op == INCLUDES && xjs_is_number(target) && xjs_is_number(value) &&
+             isnan(xjs_as_f64(target)) && isnan(xjs_as_f64(value))))
+            return op == INCLUDES ? xjs_bool(true) : index_key(i);
+    }
+    return missing;
+}
+
+static XjsVal indexed_reduce(XjsVm *vm, const Indexed *a, bool reverse, int argc, const XjsVal *argv) {
+    bool initialized = argc >= 2;
+    XjsVal acc = initialized ? argv[1] : xjs_undefined();
+    xjs_pin(vm, acc);
+    for (int64_t i = reverse ? a->len - 1 : 0; i >= 0 && i < a->len; i += reverse ? -1 : 1) {
+        if (!next_present(vm, a, &i, reverse)) {
+            if (xjs_has_exception(vm)) break;
+            continue;
+        }
+        XjsVal key = index_key(i);
+        XjsVal item = xjs_obj_get_val(vm, a->obj, key);
+        if (xjs_has_exception(vm)) break;
+        XjsVal next = item;
+        if (initialized) {
+            XjsVal args[] = {acc, item, key, a->obj};
+            if (xjs_call(vm, argv[0], xjs_undefined(), 4, args, &next) != XJS_OK) break;
+        }
+        xjs_unpin(vm, acc);
+        acc = next;
+        xjs_pin(vm, acc);
+        initialized = true;
+    }
+    xjs_unpin(vm, acc);
+    if (!initialized && !xjs_has_exception(vm)) return throw_te(vm, "Reduce of empty array with no initial value");
     return acc;
 }
 
-static XjsVal fn_ArrProto_push(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (xjs_is_array(this_v)) {
-        for (int i = 0; i < argc; i++) xjs_arr_push(vm, this_v, argv[i]);
-        return xjs_i32((int32_t)xjs_arr_len(vm, this_v));
+static XjsVal indexed_callback(XjsVm *vm, const Indexed *a, int op, int argc, const XjsVal *argv) {
+    if (argc == 0 || !is_callable(vm, argv[0])) return throw_te(vm, "Expected a callback");
+    if (op == REDUCE || op == REDUCE_RIGHT) return indexed_reduce(vm, a, op == REDUCE_RIGHT, argc, argv);
+    XjsVal receiver = argc > 1 ? argv[1] : xjs_undefined();
+    bool reverse = op == FIND_LAST || op == FIND_LAST_INDEX;
+    bool find = op == FIND || op == FIND_INDEX || reverse;
+    bool collect = op == FILTER && a->kind >= 0;
+    XjsVal out = xjs_undefined();
+    int64_t count = 0;
+    if (op == MAP || op == FILTER) {
+        /* TypedArray.filter creates its species after all predicate calls. */
+        out = collect ? xjs_new_array(vm) : indexed_result(vm, a, op == MAP ? a->len : 0);
+        if (xjs_has_exception(vm) || xjs_is_undefined(out)) return xjs_undefined();
+    } else if (op == SOME || op == EVERY) out = xjs_bool(op == EVERY);
+    else if (op == FIND_INDEX || op == FIND_LAST_INDEX) out = xjs_i32(-1);
+    xjs_pin(vm, out);
+    XjsVal result = out;
+    for (int64_t i = reverse ? a->len - 1 : 0; i >= 0 && i < a->len; i += reverse ? -1 : 1) {
+        if (!find && !next_present(vm, a, &i, reverse)) {
+            if (xjs_has_exception(vm)) break;
+            continue;
+        }
+        XjsVal key = index_key(i), value = xjs_obj_get_val(vm, a->obj, key);
+        if (xjs_has_exception(vm)) break;
+        XjsVal args[] = {value, key, a->obj}, answer;
+        if (xjs_call(vm, argv[0], receiver, 3, args, &answer) != XJS_OK) break;
+        if (op == MAP) {
+            bool written = a->kind >= 0 ? xjs_obj_set_val(vm, out, key, answer)
+                                        : xjs_create_data(vm, out, key, answer);
+            if (!written || xjs_has_exception(vm)) break;
+        } else if (op != EACH) {
+            bool hit = xjs_to_boolean(vm, answer);
+            if (op == FILTER) {
+                if (hit && !xjs_create_data(vm, out, index_key(count++), value)) break;
+            } else if (find && hit) {
+                result = op == FIND || op == FIND_LAST ? value : key;
+                break;
+            } else if ((op == SOME && hit) || (op == EVERY && !hit)) {
+                result = xjs_bool(hit);
+                break;
+            }
+        }
     }
-    int32_t n = xjs_as_i32(xjs_obj_get(vm, this_v, "length"));
-    if (n < 0) n = 0;
-    for (int i = 0; i < argc; i++) xjs_obj_set_val(vm, this_v, xjs_i32(n++), argv[i]);
-    xjs_obj_set(vm, this_v, "length", xjs_i32(n));
-    return xjs_i32(n);
+    if (collect && !xjs_has_exception(vm)) {
+        result = indexed_result(vm, a, count);
+        if (!xjs_has_exception(vm) && !xjs_is_undefined(result)) {
+            xjs_pin(vm, result);
+            for (int64_t k = 0; k < count; ++k)
+                if (!xjs_obj_set_val(vm, result, index_key(k), xjs_arr_get(vm, out, (uint32_t)k))) break;
+            xjs_unpin(vm, result);
+        }
+    }
+    xjs_unpin(vm, out);
+    return result;
 }
 
-static XjsVal fn_ArrProto_pop(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)argc; (void)argv;
-    if (!xjs_is_array(this_v)) return xjs_undefined();
-    uint32_t n = xjs_arr_len(vm, this_v);
-    if (n == 0) return xjs_undefined();
-    XjsVal v = xjs_arr_get(vm, this_v, n - 1);
-    xjs_arr_set_len(vm, this_v, n - 1);
-    return v;
+static XjsVal fn_indexed(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    int op = (int)(uintptr_t)data;
+    Indexed a;
+    if (!indexed_open(vm, &a, self, (op & TYPED_METHOD) != 0)) return xjs_undefined();
+    op &= ~TYPED_METHOD;
+    XjsVal result = op >= INDEX_OF ? indexed_find(vm, &a, op, argc, argv)
+                                   : indexed_callback(vm, &a, op, argc, argv);
+    xjs_unpin(vm, a.obj);
+    return xjs_has_exception(vm) ? xjs_undefined() : result;
 }
 
-static XjsVal fn_ArrProto_slice(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+static XjsVal fn_transform(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv);
+
+void xjs_install_indexed_methods(XjsVm *vm, XjsVal proto, bool typed) {
+    static const char *const names[] = {
+        "forEach", "map", "filter", "some", "every", "find", "findIndex", "findLast",
+        "findLastIndex", "reduce", "reduceRight", "indexOf", "lastIndexOf", "includes", "at"
+    };
+    for (uintptr_t op = 0; op < sizeof names / sizeof *names; op++)
+        def_fn(vm, proto, names[op], 1, fn_indexed, (void *)(op | (typed ? TYPED_METHOD : 0)));
+    static const char *const transforms[] = {"fill", "copyWithin", "reverse", "toReversed", "with", "sort", "toSorted"};
+    static const uint8_t lengths[] = {1, 2, 0, 0, 2, 1, 1};
+    for (uintptr_t op = 0; op < sizeof transforms / sizeof *transforms; op++)
+        def_fn(vm, proto, transforms[op], lengths[op], fn_transform, (void *)(op | (typed ? TYPED_METHOD : 0)));
+}
+
+static int64_t relative_index(XjsVm *vm, XjsVal value, int64_t n) {
+    int64_t k = integer(vm, value);
+    if (k < 0) return k < -n ? 0 : n + k;
+    return k > n ? n : k;
+}
+
+static XjsVal fn_TypedArray_of(XjsVm *vm, void *ud, XjsVal ctor, int argc, const XjsVal *argv) {
     (void)ud;
-    XjsVal out = xjs_new_array(vm);
-    int32_t n = xjs_is_array(this_v) ? (int32_t)xjs_arr_len(vm, this_v)
-                                     : xjs_as_i32(xjs_obj_get(vm, this_v, "length"));
-    if (n < 0) n = 0;
-    int32_t s = argc > 0 && !xjs_is_undefined(argv[0]) ? xjs_as_i32(argv[0]) : 0;
-    int32_t e = argc > 1 && !xjs_is_undefined(argv[1]) ? xjs_as_i32(argv[1]) : n;
-    if (s < 0) { s += n; if (s < 0) s = 0; } if (s > n) s = n;
-    if (e < 0) { e += n; if (e < 0) e = 0; } if (e > n) e = n;
-    for (int32_t i = s; i < e; i++) {
-        XjsVal v = xjs_is_array(this_v) ? xjs_arr_get(vm, this_v, (uint32_t)i)
-                                        : xjs_obj_get_val(vm, this_v, xjs_i32(i));
-        xjs_arr_push(vm, out, v);
+    if (!xjs_is_constructor(vm, ctor)) return throw_te(vm, "TypedArray.of requires a constructor");
+    XjsVal size = xjs_i32(argc), out;
+    if (xjs_construct(vm, ctor, 1, &size, &out) != XJS_OK) return xjs_undefined();
+    out = check_typed_result(vm, out, -1, argc);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    xjs_pin(vm, out);
+    for (int i = 0; i < argc; i++)
+        if (!xjs_obj_set_val(vm, out, xjs_i32(i), argv[i])) break;
+    xjs_unpin(vm, out);
+    return out;
+}
+
+/* set snapshots overlapping input even when the element types differ.
+   slice reads in ascending order, including when a species constructor
+   returns a view that aliases the source. Neither case calls JS while
+   holding raw backing-store pointers. */
+static void typed_copy(XjsVm *vm, XjsVal out, uint32_t to, XjsVal src, uint32_t from,
+                       uint32_t n, bool snapshot) {
+    if (n == 0) return;
+    uint8_t dk, sk;
+    uint32_t dn, sn;
+    uint8_t *dst = xjs_typed_info(vm, out, &dk, &dn, NULL, NULL, NULL);
+    uint8_t *data = xjs_typed_info(vm, src, &sk, &sn, NULL, NULL, NULL);
+    if (!dst || !data || to > dn || from > sn || n > dn - to || n > sn - from) {
+        throw_te(vm, "Invalid typed array copy");
+        return;
     }
+    size_t dw = xjs_typed_width(dk), sw = xjs_typed_width(sk);
+    dst += to * dw;
+    data += from * sw;
+    bool overlap = (uintptr_t)dst < (uintptr_t)data + n * sw &&
+                   (uintptr_t)data < (uintptr_t)dst + n * dw;
+    if (dk == sk) {
+        if (snapshot || !overlap) memmove(dst, data, n * sw);
+        else for (size_t i = 0; i < n * sw; ++i) dst[i] = data[i];
+        return;
+    }
+    if (snapshot && overlap) {
+        XjsVal tmp = xjs_new_typed_array(vm, sk, n);
+        if (xjs_is_undefined(tmp)) return;
+        memcpy(xjs_typed_data(vm, tmp, NULL), data, n * sw);
+        src = tmp;
+        from = 0;
+    }
+    xjs_pin(vm, src);
+    for (uint32_t i = 0; i < n; ++i) {
+        XjsVal value = xjs_obj_get_val(vm, src, index_key(from + i));
+        if (xjs_has_exception(vm) || !xjs_obj_set_val(vm, out, index_key(to + i), value)) break;
+    }
+    xjs_unpin(vm, src);
+}
+
+static XjsVal fn_TypedProto_set(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud;
+    int kind = xjs_typed_kind(vm, self);
+    if (kind < 0 || kind >= 11) return throw_te(vm, "TypedArray receiver required");
+    int64_t off = argc > 1 ? integer(vm, argv[1]) : 0;
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (off < 0) return throw_re(vm, "Negative TypedArray offset");
+    uint32_t length = 0;
+    xjs_typed_info(vm, self, NULL, &length, NULL, NULL, NULL);
+    XjsVal src = argc ? argv[0] : xjs_undefined();
+    int sk = xjs_typed_kind(vm, src);
+    Indexed a;
+    if (!indexed_open(vm, &a, src, sk >= 0 && sk < 11)) return xjs_undefined();
+    if (off > length || a.len > length - off) throw_re(vm, "TypedArray source too large");
+    else if (a.kind >= 0) {
+        if ((kind >= 9) != (sk >= 9)) throw_te(vm, "Incompatible typed array contents");
+        else typed_copy(vm, self, (uint32_t)off, src, 0, (uint32_t)a.len, true);
+    } else {
+        for (int64_t i = 0; i < a.len; ++i) {
+            XjsVal value = xjs_obj_get_val(vm, a.obj, index_key(i));
+            if (xjs_has_exception(vm) || !xjs_obj_set_val(vm, self, index_key(off + i), value)) break;
+        }
+    }
+    xjs_unpin(vm, a.obj);
+    return xjs_undefined();
+}
+
+enum { TYPED_SLICE, TYPED_SUBARRAY, BUFFER_SLICE };
+
+static XjsVal fn_binary_slice(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    uintptr_t op = (uintptr_t)ud;
+    int kind = xjs_typed_kind(vm, self);
+    if (op == BUFFER_SLICE ? kind != 12 : kind < 0 || kind >= 11)
+        return throw_te(vm, "Invalid binary array receiver");
+    uint32_t length, offset;
+    XjsVal buffer = xjs_undefined();
+    xjs_typed_info(vm, self, NULL, &length, NULL, &offset, op == TYPED_SUBARRAY ? &buffer : NULL);
+    int64_t start = argc ? relative_index(vm, argv[0], length) : 0;
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    int64_t end = argc > 1 && !xjs_is_undefined(argv[1]) ? relative_index(vm, argv[1], length) : length;
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    uint32_t n = end > start ? (uint32_t)(end - start) : 0;
+    Indexed a = { self, length, kind };
+    XjsVal out;
+    if (op == TYPED_SLICE) {
+        out = indexed_result(vm, &a, n);
+        if (xjs_has_exception(vm) || xjs_is_undefined(out)) return xjs_undefined();
+        xjs_pin(vm, out);
+        typed_copy(vm, out, 0, self, (uint32_t)start, n, false);
+        xjs_unpin(vm, out);
+        return out;
+    }
+    XjsVal ctor = indexed_species(vm, &a);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (op == TYPED_SUBARRAY) {
+        offset += (uint32_t)start * xjs_typed_width((uint8_t)kind);
+        if (xjs_is_undefined(ctor)) return xjs_new_typed_view(vm, (uint8_t)kind, buffer, offset, n);
+        XjsVal args[] = {buffer, index_key(offset), index_key(n)};
+        if (xjs_construct(vm, ctor, 3, args, &out) != XJS_OK) return xjs_undefined();
+        return check_typed_result(vm, out, kind, 0);
+    }
+    XjsVal size = index_key(n);
+    if (xjs_is_undefined(ctor)) out = xjs_new_typed_array(vm, 12, n);
+    else if (xjs_construct(vm, ctor, 1, &size, &out) != XJS_OK) return xjs_undefined();
+    if (xjs_typed_kind(vm, out) != 12 || xjs_strict_eq(vm, self, out))
+        return throw_te(vm, "Invalid ArrayBuffer species result");
+    size_t bytes = 0;
+    uint8_t *dst = xjs_typed_data(vm, out, &bytes);
+    if (bytes < n) return throw_te(vm, "ArrayBuffer result too short");
+    if (n) memcpy(dst, xjs_typed_data(vm, self, NULL) + start, n);
+    return out;
+}
+
+void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buffer_proto) {
+    def_fn(vm, ctor, "of", 0, fn_TypedArray_of, NULL);
+    def_fn(vm, proto, "set", 1, fn_TypedProto_set, NULL);
+    def_fn(vm, proto, "slice", 2, fn_binary_slice, (void *)TYPED_SLICE);
+    def_fn(vm, proto, "subarray", 2, fn_binary_slice, (void *)TYPED_SUBARRAY);
+    def_fn(vm, buffer_proto, "slice", 2, fn_binary_slice, (void *)BUFFER_SLICE);
+}
+
+static bool put_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal value) {
+    if (xjs_has_exception(vm)) return false;
+    xjs_pin(vm, value);
+    bool ok = xjs_reflect_set(vm, obj, key, value, obj);
+    xjs_unpin(vm, value);
+    if (!ok && !xjs_has_exception(vm)) throw_te(vm, "Cannot write property");
+    return ok && !xjs_has_exception(vm);
+}
+
+static bool put_length(XjsVm *vm, XjsVal obj, int64_t n) {
+    return put_property(vm, obj, mk_str(vm, "length"), index_key(n));
+}
+
+static bool remove_index(XjsVm *vm, XjsVal obj, int64_t i) {
+    if (xjs_has_exception(vm)) return false;
+    bool ok = xjs_obj_delete(vm, obj, index_key(i));
+    if (!ok && !xjs_has_exception(vm)) throw_te(vm, "Cannot delete element");
+    return ok && !xjs_has_exception(vm);
+}
+
+static bool move_index(XjsVm *vm, XjsVal obj, int64_t from, int64_t to) {
+    XjsVal key = index_key(from);
+    if (!xjs_obj_has(vm, obj, key)) return remove_index(vm, obj, to);
+    return put_property(vm, obj, index_key(to), xjs_obj_get_val(vm, obj, key));
+}
+
+/* Slice and splice copy only existing properties. The result constructor
+   may return an arbitrary object, so both creation and Set(length) matter. */
+static XjsVal copy_range(XjsVm *vm, const Indexed *a, int64_t start, int64_t count) {
+    XjsVal out = indexed_result(vm, a, count);
+    if (xjs_has_exception(vm) || xjs_is_undefined(out)) return xjs_undefined();
+    xjs_pin(vm, out);
+    bool ok = true;
+    for (int64_t i = start; i < start + count; i++) {
+        if (!next_present(vm, a, &i, false)) {
+            if (xjs_has_exception(vm)) { ok = false; break; }
+            continue;
+        }
+        if (i >= start + count) break;
+        XjsVal item = xjs_obj_get_val(vm, a->obj, index_key(i));
+        if (xjs_has_exception(vm) || !xjs_create_data(vm, out, index_key(i - start), item)) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) ok = put_length(vm, out, count);
+    xjs_unpin(vm, out);
+    return ok ? out : xjs_undefined();
+}
+
+/* Sort a snapshot so a comparator can mutate the receiver or run GC.
+   Both work arrays use the isolate's allocator. Merge from the left on
+   equal keys to preserve input order. */
+static bool sorts_after(XjsVm *vm, XjsVal x, XjsVal y, XjsVal compare) {
+    if (xjs_is_undefined(x)) return !xjs_is_undefined(y);
+    if (xjs_is_undefined(y)) return false;
+    if (!xjs_is_undefined(compare)) {
+        XjsVal args[] = {x, y}, value;
+        if (xjs_call(vm, compare, xjs_undefined(), 2, args, &value) != XJS_OK) return false;
+        return xjs_coerce_number(vm, value) > 0;
+    }
+    XjsVal left = xjs_coerce_string(vm, x);
+    if (xjs_has_exception(vm)) return false;
+    xjs_pin(vm, left);
+    XjsVal right = xjs_coerce_string(vm, y);
+    bool after = !xjs_has_exception(vm) && xjs_compare_keys(vm, left, right) > 0;
+    xjs_unpin(vm, left);
+    return after;
+}
+
+/* Numeric order as unsigned keys, preserving all original bit patterns.
+   Negative floats sort in reverse bit order, -0 precedes +0 and all NaNs
+   share the last key. No user code runs on this path. */
+static uint64_t typed_order_key(const uint8_t *data, unsigned width, int kind) {
+    uint64_t bits;
+    if (width == 1) bits = *data;
+    else if (width == 2) { uint16_t word; memcpy(&word, data, 2); bits = word; }
+    else if (width == 4) { uint32_t word; memcpy(&word, data, 4); bits = word; }
+    else memcpy(&bits, data, 8);
+    uint64_t sign = UINT64_C(1) << (width * 8 - 1);
+    if (kind == 2 || kind == 3) {
+        uint64_t inf = kind == 2 ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+        if ((bits & (sign - 1)) > inf) return UINT64_MAX;
+        return bits & sign ? (~bits & (sign - 1)) : bits | sign;
+    }
+    return kind == 1 || kind == 5 || kind == 7 || kind == 9 ? bits ^ sign : bits;
+}
+
+/* Stable byte-wise radix sort. A scratch buffer of the same element
+   width avoids expanding large byte arrays into two lists of XjsVal. */
+static XjsVal typed_sort(XjsVm *vm, const Indexed *a, bool copy) {
+    uint32_t n = (uint32_t)a->len;
+    uint8_t kind = (uint8_t)a->kind;
+    unsigned w = xjs_typed_width(kind);
+    XjsVal result = copy ? xjs_new_typed_array(vm, kind, n) : a->obj;
+    if (!n || xjs_is_undefined(result)) return result;
+    uint8_t *out = xjs_typed_data(vm, result, NULL);
+    uint8_t *src = xjs_typed_data(vm, a->obj, NULL);
+    if (copy) memcpy(out, src, n * w);
+    if (n <= 32) {
+        for (uint32_t i = 1; i < n; ++i) {
+            uint8_t item[8];
+            memcpy(item, out + i * w, w);
+            uint64_t key = typed_order_key(item, w, kind);
+            uint32_t j = i;
+            while (j && typed_order_key(out + (j - 1) * w, w, kind) > key) {
+                memcpy(out + j * w, out + (j - 1) * w, w);
+                --j;
+            }
+            memcpy(out + j * w, item, w);
+        }
+        return result;
+    }
+    XjsVal scratch = xjs_new_typed_array(vm, kind, n);
+    if (xjs_is_undefined(scratch)) return xjs_undefined();
+    uint8_t *dst = xjs_typed_data(vm, scratch, NULL);
+    src = out;
+    for (unsigned shift = 0; shift < w * 8; shift += 8) {
+        uint32_t pos[256] = {0};
+        for (uint32_t i = 0; i < n; ++i)
+            ++pos[(typed_order_key(src + i * w, w, kind) >> shift) & 255];
+        uint32_t start = 0;
+        for (unsigned j = 0; j < 256; ++j) {
+            uint32_t size = pos[j];
+            pos[j] = start;
+            start += size;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            uint8_t *item = src + i * w;
+            unsigned key = (unsigned)(typed_order_key(item, w, kind) >> shift) & 255;
+            memcpy(dst + pos[key]++ * w, item, w);
+        }
+        uint8_t *swap = src; src = dst; dst = swap;
+    }
+    if (src != out) memcpy(out, src, n * w);
+    return result;
+}
+
+static XjsVal indexed_sort(XjsVm *vm, const Indexed *a, XjsVal cmp, bool copy) {
+    if (!copy && a->len <= 1) return a->obj;
+    if (a->kind >= 0 && xjs_is_undefined(cmp)) return typed_sort(vm, a, copy);
+    if (copy && a->len > UINT32_MAX) return throw_re(vm, "Invalid array length");
+    bool typed = a->kind >= 0;
+    XjsVal items = xjs_new_array(vm), temp = xjs_new_array(vm);
+    XjsVal out = a->obj;
+    xjs_pin(vm, items);
+    xjs_pin(vm, temp);
+    for (int64_t i = 0; i < a->len; ++i) {
+        if (!copy && !next_present(vm, a, &i, false)) {
+            if (xjs_has_exception(vm)) goto done;
+            continue;
+        }
+        XjsVal item = xjs_obj_get_val(vm, a->obj, index_key(i));
+        if (xjs_has_exception(vm) || !xjs_arr_push(vm, items, item)) goto done;
+    }
+    uint32_t n = xjs_arr_len(vm, items);
+    for (uint64_t width = 1; width < n; width *= 2) {
+        for (uint64_t lo = 0; lo < n; lo += width * 2) {
+            uint32_t mid = lo + width < n ? (uint32_t)(lo + width) : n;
+            uint32_t hi = lo + width * 2 < n ? (uint32_t)(lo + width * 2) : n;
+            uint32_t l = (uint32_t)lo, r = mid;
+            for (uint32_t j = l; j < hi; ++j) {
+                bool right = l == mid || (r < hi &&
+                    sorts_after(vm, xjs_arr_get(vm, items, l), xjs_arr_get(vm, items, r), cmp));
+                if (xjs_has_exception(vm)) goto done;
+                XjsVal item = xjs_arr_get(vm, items, right ? r++ : l++);
+                if (!xjs_arr_set(vm, temp, j, item)) goto done;
+            }
+        }
+        XjsVal swap = items; items = temp; temp = swap;
+    }
+    if (copy && !typed) {
+        out = items;
+        goto done;
+    }
+    if (copy) out = xjs_new_typed_array(vm, (uint8_t)a->kind, n);
+    if (xjs_is_undefined(out)) goto done;
+    for (uint32_t i = 0; i < n; ++i) {
+        XjsVal value = xjs_arr_get(vm, items, i);
+        if (typed ? !xjs_obj_set_val(vm, out, index_key(i), value) :
+                    !put_property(vm, out, index_key(i), value)) goto done;
+    }
+    for (int64_t i = n; i < a->len; ++i) {
+        if (xjs_is_array(a->obj)) {
+            i = xjs_next_index(vm, a->obj, (uint32_t)i, false);
+            if (i >= a->len) break;
+        }
+        if (!remove_index(vm, a->obj, i)) break;
+    }
+done:
+    xjs_unpin(vm, items);
+    xjs_unpin(vm, temp);
+    return out;
+}
+
+enum { FILL, COPY_WITHIN, REVERSE, TO_REVERSED, WITH, SORT, TO_SORTED };
+
+static bool reverse_pair(XjsVm *vm, XjsVal obj, int64_t lo, int64_t hi) {
+    XjsVal left = index_key(lo), right = index_key(hi);
+    bool lower = xjs_obj_has(vm, obj, left);
+    if (xjs_has_exception(vm)) return false;
+    XjsVal x = lower ? xjs_obj_get_val(vm, obj, left) : xjs_undefined();
+    if (xjs_has_exception(vm)) return false;
+    xjs_pin(vm, x);
+    bool upper = xjs_obj_has(vm, obj, right);
+    bool ok = !xjs_has_exception(vm);
+    if (ok && upper) {
+        XjsVal y = xjs_obj_get_val(vm, obj, right);
+        ok = put_property(vm, obj, left, y);
+    } else if (ok && lower) ok = remove_index(vm, obj, lo);
+    if (ok && lower) ok = put_property(vm, obj, right, x);
+    else if (ok && upper) ok = remove_index(vm, obj, hi);
+    xjs_unpin(vm, x);
+    return ok;
+}
+
+static XjsVal indexed_transform(XjsVm *vm, const Indexed *a, int op, int argc, const XjsVal *argv) {
+    bool typed = a->kind >= 0;
+    XjsVal obj = a->obj;
+    int64_t n = a->len;
+    if (op == REVERSE) {
+        if (typed && n > 1) {
+            size_t bytes = 0;
+            uint8_t *p = xjs_typed_data(vm, obj, &bytes);
+            size_t width = bytes / n;
+            for (size_t i = 0; i < (size_t)n / 2; ++i) {
+                uint8_t tmp[8];
+                uint8_t *x = p + i * width, *y = p + (n - i - 1) * width;
+                memcpy(tmp, x, width); memcpy(x, y, width); memcpy(y, tmp, width);
+            }
+        } else for (int64_t i = 0; i < n / 2; ++i)
+            if (!reverse_pair(vm, obj, i, n - 1 - i)) break;
+        return obj;
+    }
+    if (op == FILL) {
+        XjsVal value = argc ? argv[0] : xjs_undefined();
+        if (typed) value = xjs_typed_value(vm, (uint8_t)a->kind, value);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        xjs_pin(vm, value);
+        int64_t start = argc > 1 ? relative_index(vm, argv[1], n) : 0;
+        int64_t end = n;
+        if (!xjs_has_exception(vm) && argc > 2 && !xjs_is_undefined(argv[2]))
+            end = relative_index(vm, argv[2], n);
+        if (!xjs_has_exception(vm)) {
+            for (int64_t i = start; i < end; ++i) {
+                bool ok = typed ? xjs_obj_set_val(vm, obj, index_key(i), value)
+                                : put_property(vm, obj, index_key(i), value);
+                if (!ok) break;
+            }
+        }
+        xjs_unpin(vm, value);
+        return obj;
+    }
+    if (op == COPY_WITHIN) {
+        int64_t to = argc ? relative_index(vm, argv[0], n) : 0;
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        int64_t from = argc > 1 ? relative_index(vm, argv[1], n) : 0;
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        int64_t end = argc > 2 && !xjs_is_undefined(argv[2]) ? relative_index(vm, argv[2], n) : n;
+        if (xjs_has_exception(vm) || end <= from || to == n) return obj;
+        int64_t count = end - from < n - to ? end - from : n - to;
+        if (typed) {
+            size_t bytes = 0;
+            uint8_t *p = xjs_typed_data(vm, obj, &bytes);
+            size_t width = bytes / n;
+            memmove(p + to * width, p + from * width, count * width);
+        } else if (from < to && to < from + count) {
+            for (int64_t i = count; i > 0; --i)
+                if (!move_index(vm, obj, from + i - 1, to + i - 1)) break;
+        } else {
+            for (int64_t i = 0; i < count; ++i)
+                if (!move_index(vm, obj, from + i, to + i)) break;
+        }
+        return obj;
+    }
+
+    /* The change-by-copy methods always create a built-in result. Holes
+       become explicit undefined values and the replaced key is never read. */
+    int64_t index = -1;
+    XjsVal replacement = xjs_undefined();
+    if (op == WITH) {
+        index = argc ? integer(vm, argv[0]) : 0;
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (index < 0) index += n;
+        if (argc > 1) replacement = argv[1];
+        if (typed) replacement = xjs_typed_value(vm, (uint8_t)a->kind, replacement);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (index < 0 || index >= n) return throw_re(vm, "Index out of bounds");
+    }
+    if (n > UINT32_MAX) return throw_re(vm, "Invalid array length");
+    XjsVal result = typed ? xjs_new_typed_array(vm, (uint8_t)a->kind, (uint32_t)n) : xjs_new_array(vm);
+    xjs_pin(vm, result);
+    for (int64_t i = 0; i < n; ++i) {
+        int64_t src = op == WITH ? i : n - 1 - i;
+        XjsVal value = i == index ? replacement : xjs_obj_get_val(vm, obj, index_key(src));
+        if (xjs_has_exception(vm)) break;
+        if (typed ? !xjs_obj_set_val(vm, result, index_key(i), value) : !xjs_arr_push(vm, result, value)) break;
+    }
+    xjs_unpin(vm, result);
+    return result;
+}
+
+static XjsVal fn_transform(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    int op = (int)(uintptr_t)data;
+    bool sorting = (op & ~TYPED_METHOD) == SORT || (op & ~TYPED_METHOD) == TO_SORTED;
+    XjsVal cmp = argc ? argv[0] : xjs_undefined();
+    if (sorting && !xjs_is_undefined(cmp) && !is_callable(vm, cmp))
+        return throw_te(vm, "Expected a comparator");
+    Indexed a;
+    if (!indexed_open(vm, &a, self, (op & TYPED_METHOD) != 0)) return xjs_undefined();
+    XjsVal result = sorting ? indexed_sort(vm, &a, cmp, (op & ~TYPED_METHOD) == TO_SORTED)
+                            : indexed_transform(vm, &a, op & ~TYPED_METHOD, argc, argv);
+    xjs_unpin(vm, a.obj);
+    return xjs_has_exception(vm) ? xjs_undefined() : result;
+}
+
+enum { PUSH, POP, SHIFT, UNSHIFT, SLICE, SPLICE, TO_SPLICED };
+
+static XjsVal indexed_edit(XjsVm *vm, const Indexed *a, int op, int argc, const XjsVal *argv) {
+    int64_t n = a->len, start = 0, drop = 0, add = 0;
+    XjsVal result = xjs_undefined();
+    if (op == PUSH || op == UNSHIFT) {
+        start = op == PUSH ? n : 0;
+        add = argc;
+        result = index_key(n + add);
+    } else if (op == POP || op == SHIFT) {
+        if (n) {
+            start = op == POP ? n - 1 : 0;
+            drop = 1;
+            result = xjs_obj_get_val(vm, a->obj, index_key(start));
+            if (xjs_has_exception(vm)) return xjs_undefined();
+        }
+    } else {
+        if (argc) start = relative_index(vm, argv[0], n);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (op == SLICE) {
+            int64_t end = argc < 2 || xjs_is_undefined(argv[1]) ? n : relative_index(vm, argv[1], n);
+            if (xjs_has_exception(vm)) return xjs_undefined();
+            return copy_range(vm, a, start, end > start ? end - start : 0);
+        }
+        if (argc == 1) drop = n - start;
+        if (argc >= 2) {
+            drop = integer(vm, argv[1]);
+            if (xjs_has_exception(vm)) return xjs_undefined();
+            if (drop < 0) drop = 0;
+            if (drop > n - start) drop = n - start;
+            add = argc - 2;
+            argv += 2;
+        }
+    }
+    int64_t size = n - drop + add;
+    if (size > MAX_INDEX_LENGTH) return throw_te(vm, "Array-like length overflow");
+    if (op == TO_SPLICED) {
+        if (size > UINT32_MAX) return throw_re(vm, "Invalid array length");
+        result = xjs_new_array(vm);
+        xjs_pin(vm, result);
+        for (int64_t i = 0; i < size; ++i) {
+            XjsVal value = i >= start && i < start + add ? argv[i - start] :
+                xjs_obj_get_val(vm, a->obj, index_key(i < start ? i : i - add + drop));
+            if (xjs_has_exception(vm) || !xjs_arr_push(vm, result, value)) break;
+        }
+        xjs_unpin(vm, result);
+        return result;
+    }
+    if (op == SPLICE) {
+        result = copy_range(vm, a, start, drop);
+        if (xjs_has_exception(vm) || xjs_is_undefined(result)) return xjs_undefined();
+    }
+    xjs_pin(vm, result);
+    if (add > drop) {
+        for (int64_t i = n; i > start + drop; --i)
+            if (!move_index(vm, a->obj, i - 1, i - 1 + add - drop)) goto done;
+    } else if (add < drop) {
+        for (int64_t i = start + drop; i < n; ++i)
+            if (!move_index(vm, a->obj, i, i + add - drop)) goto done;
+        for (int64_t i = n; i > size; --i)
+            if (!remove_index(vm, a->obj, i - 1)) goto done;
+    }
+    for (int64_t i = 0; i < add; ++i)
+        if (!put_property(vm, a->obj, index_key(start + i), argv[i])) goto done;
+    put_length(vm, a->obj, size);
+done:
+    xjs_unpin(vm, result);
+    return result;
+}
+
+static XjsVal fn_edit(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    Indexed a;
+    if (!indexed_open(vm, &a, self, false)) return xjs_undefined();
+    XjsVal result = indexed_edit(vm, &a, (int)(uintptr_t)data, argc, argv);
+    xjs_unpin(vm, a.obj);
+    return xjs_has_exception(vm) ? xjs_undefined() : result;
+}
+
+static XjsVal fn_ArrProto_concat(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud;
+    if (xjs_is_null(self) || xjs_is_undefined(self)) return throw_te(vm, "Invalid receiver");
+    if (!is_object_value(self)) self = box_primitive(vm, self, xjs_undefined());
+    xjs_pin(vm, self);
+    Indexed a = {self, 0, -1};
+    XjsVal out = indexed_result(vm, &a, 0);
+    xjs_pin(vm, out);
+    if (xjs_has_exception(vm) || xjs_is_undefined(out)) goto done;
+    int64_t size = 0;
+    for (int k = -1; k < argc; k++) {
+        XjsVal item = k < 0 ? self : argv[k];
+        bool spread = false;
+        if (is_object_value(item)) {
+            XjsVal flag = xjs_obj_get_val(vm, item, xjs_well_known_symbol(10));
+            if (xjs_has_exception(vm)) goto done;
+            spread = xjs_is_undefined(flag) ? xjs_array_is_array(vm, item) : xjs_to_boolean(vm, flag);
+            if (xjs_has_exception(vm)) goto done;
+        }
+        a.obj = item;
+        a.len = spread ? array_like_length(vm, item) : 1;
+        if (xjs_has_exception(vm)) goto done;
+        if (a.len > MAX_INDEX_LENGTH - size) { throw_te(vm, "Array-like length overflow"); goto done; }
+        if (!spread) {
+            if (!xjs_create_data(vm, out, index_key(size), item)) goto done;
+        } else {
+            for (int64_t i = 0; i < a.len; i++) {
+                if (!next_present(vm, &a, &i, false)) {
+                    if (xjs_has_exception(vm)) goto done;
+                    continue;
+                }
+                XjsVal value = xjs_obj_get_val(vm, item, index_key(i));
+                if (xjs_has_exception(vm) || !xjs_create_data(vm, out, index_key(size + i), value)) goto done;
+            }
+        }
+        size += a.len;
+    }
+    put_length(vm, out, size);
+done:
+    xjs_unpin(vm, out);
+    xjs_unpin(vm, self);
+    return out;
+}
+
+static XjsVal fn_ArrProto_flat(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    Indexed a;
+    if (!indexed_open(vm, &a, self, false)) return xjs_undefined();
+    XjsVal root = a.obj;
+    int64_t depth = 1, index = 0, size = 0;
+    XjsVal out = xjs_undefined(), stack = xjs_undefined();
+    if (ud && (!argc || !is_callable(vm, argv[0]))) {
+        xjs_unpin(vm, root);
+        return throw_te(vm, "Expected a callback");
+    }
+    if (!ud && argc && !xjs_is_undefined(argv[0])) depth = integer(vm, argv[0]);
+    if (xjs_has_exception(vm)) goto done;
+    out = indexed_result(vm, &a, 0);
+    if (xjs_has_exception(vm) || xjs_is_undefined(out)) goto done;
+    xjs_pin(vm, out);
+    /* Save traversal state in VM storage so deep nesting and callbacks
+       cannot exhaust the C stack or lose an unreferenced inner array. */
+    stack = xjs_new_array(vm);
+    xjs_pin(vm, stack);
+    uint32_t top = 0;
+    for (;;) {
+        if (index >= a.len) {
+            if (!top) break;
+            xjs_unpin(vm, a.obj);
+            index = (int64_t)xjs_as_f64(xjs_arr_get(vm, stack, --top));
+            a.len = (int64_t)xjs_as_f64(xjs_arr_get(vm, stack, --top));
+            a.obj = xjs_arr_get(vm, stack, --top);
+            if (top) xjs_pin(vm, a.obj);
+            xjs_arr_set_len(vm, stack, top);
+            depth++;
+            continue;
+        }
+        if (!next_present(vm, &a, &index, false)) {
+            if (xjs_has_exception(vm)) break;
+            index++;
+            continue;
+        }
+        XjsVal key = index_key(index++);
+        XjsVal value = xjs_obj_get_val(vm, a.obj, key);
+        if (xjs_has_exception(vm)) break;
+        if (ud && !top) {
+            XjsVal args[] = {value, key, root};
+            XjsVal recv = argc > 1 ? argv[1] : xjs_undefined();
+            if (xjs_call(vm, argv[0], recv, 3, args, &value) != XJS_OK) break;
+        }
+        if (depth > 0 && xjs_array_is_array(vm, value)) {
+            if (!xjs_arr_push(vm, stack, a.obj) || !xjs_arr_push(vm, stack, index_key(a.len)) ||
+                !xjs_arr_push(vm, stack, index_key(index))) break;
+            if (top) xjs_unpin(vm, a.obj);
+            top += 3;
+            depth--;
+            index = 0;
+            a.obj = value;
+            xjs_pin(vm, value);
+            a.len = array_like_length(vm, value);
+            if (xjs_has_exception(vm)) break;
+        } else {
+            if (xjs_has_exception(vm)) break;
+            if (size >= MAX_INDEX_LENGTH) { throw_te(vm, "Array-like length overflow"); break; }
+            if (!xjs_create_data(vm, out, index_key(size++), value)) break;
+        }
+    }
+    if (top) xjs_unpin(vm, a.obj);
+    xjs_unpin(vm, stack);
+    xjs_unpin(vm, out);
+done:
+    xjs_unpin(vm, root);
+    return out;
+}
+
+static XjsVal fn_Array_of(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud;
+    XjsVal out;
+    if (xjs_is_constructor(vm, self)) {
+        XjsVal len = xjs_i32(argc);
+        if (xjs_construct(vm, self, 1, &len, &out) != XJS_OK) return xjs_undefined();
+    } else out = xjs_new_array(vm);
+    xjs_pin(vm, out);
+    for (int i = 0; i < argc; ++i)
+        if (!xjs_create_data(vm, out, xjs_i32(i), argv[i])) goto done;
+    put_length(vm, out, argc);
+done:
+    xjs_unpin(vm, out);
     return out;
 }
 
@@ -887,85 +1576,18 @@ static XjsVal fn_ArrProto_join(XjsVm *vm, void *ud, XjsVal this_v, int argc, con
     return xjs_join_list(vm, this_v, argc && !ud ? argv[0] : xjs_undefined(), ud != NULL, false);
 }
 
-static XjsVal fn_ArrProto_indexOf(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    int is_inc = (int)(intptr_t)ud;
-    if (!xjs_is_array(this_v) || argc < 1) return is_inc ? xjs_bool(false) : xjs_i32(-1);
-    int32_t n = (int32_t)xjs_arr_len(vm, this_v);
-    int32_t from = argc > 1 ? xjs_as_i32(argv[1]) : 0;
-    if (from < 0) { from += n; if (from < 0) from = 0; }
-    for (int32_t i = from; i < n; i++) {
-        XjsVal el = xjs_arr_get(vm, this_v, (uint32_t)i);
-        bool eq = is_inc ? same_value(vm, el, argv[0]) || (xjs_is_number(el) && xjs_is_number(argv[0]) && xjs_as_f64(el) == 0.0 && xjs_as_f64(argv[0]) == 0.0)
-                         : xjs_strict_eq(vm, el, argv[0]);
-        if (eq) return is_inc ? xjs_bool(true) : xjs_i32(i);
-    }
-    return is_inc ? xjs_bool(false) : xjs_i32(-1);
-}
-
-static XjsVal fn_ArrProto_iter_cb(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    int mode = (int)(intptr_t)ud; /* 0=forEach, 1=map, 2=filter */
-    if (xjs_is_undefined(this_v) || xjs_is_null(this_v))
-        return throw_te(vm, "Expected a non-null receiver");
-    XjsVal length = xjs_obj_get(vm, this_v, "length");
-    if (xjs_has_exception(vm)) return xjs_undefined();
-    double count = xjs_coerce_number(vm, length);
-    if (xjs_has_exception(vm)) return xjs_undefined();
-    if (argc < 1 || !is_callable(vm, argv[0]))
-        return throw_te(vm, "Expected a callback");
-    if (count > UINT32_MAX) return throw_re(vm, "Array length out of range");
-    uint32_t n = count > 0 ? (uint32_t)count : 0;
-    XjsVal fn = argv[0], targ = argc > 1 ? argv[1] : xjs_undefined();
-    XjsVal out = mode == 0 ? xjs_undefined() : xjs_new_array(vm);
-    if (mode != 0) xjs_pin(vm, out);
-    if (mode == 1 && !xjs_arr_set_len(vm, out, n)) goto done;
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal key = i <= INT32_MAX ? xjs_i32((int32_t)i) : xjs_f64((double)i);
-        if (!xjs_is_string(this_v) && !xjs_is_typed_array(this_v) && !xjs_obj_has(vm, this_v, key)) {
-            if (xjs_has_exception(vm)) break;
-            continue;
-        }
-        XjsVal el = xjs_obj_get_val(vm, this_v, key);
-        if (xjs_has_exception(vm)) break;
-        XjsVal a[3] = { el, key, this_v }, r = xjs_undefined();
-        if (xjs_call(vm, fn, targ, 3, a, &r) != XJS_OK) break;
-        if (mode == 1) {
-            if (!xjs_arr_set(vm, out, i, r)) break;
-        } else if (mode == 2 && xjs_to_boolean(vm, r)) xjs_arr_push(vm, out, el);
-    }
-done:
-    if (mode != 0) xjs_unpin(vm, out);
-    return xjs_has_exception(vm) ? xjs_undefined() : out;
-}
-
-static XjsVal fn_ArrProto_reduce(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (!xjs_is_array(this_v) || argc < 1) return xjs_undefined();
-    uint32_t n = xjs_arr_len(vm, this_v), i = 0;
-    XjsVal acc = argc >= 2 ? argv[1] : (n > 0 ? xjs_arr_get(vm, this_v, i++) : xjs_undefined());
-    for (; i < n; i++) {
-        XjsVal a[4] = { acc, xjs_arr_get(vm, this_v, i), xjs_i32((int32_t)i), this_v };
-        xjs_call(vm, argv[0], xjs_undefined(), 4, a, &acc);
-        if (xjs_has_exception(vm)) return xjs_undefined();
-    }
-    return acc;
-}
-
-static XjsVal fn_ArrProto_fill(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    if (!xjs_is_array(this_v)) return this_v;
-    int32_t n = (int32_t)xjs_arr_len(vm, this_v);
-    XjsVal v = argc > 0 ? argv[0] : xjs_undefined();
-    int32_t s = argc > 1 && !xjs_is_undefined(argv[1]) ? xjs_as_i32(argv[1]) : 0;
-    int32_t e = argc > 2 && !xjs_is_undefined(argv[2]) ? xjs_as_i32(argv[2]) : n;
-    if (s < 0) { s += n; if (s < 0) s = 0; } if (s > n) s = n;
-    if (e < 0) { e += n; if (e < 0) e = 0; } if (e > n) e = n;
-    for (int32_t i = s; i < e; i++) xjs_arr_set(vm, this_v, (uint32_t)i, v);
-    return this_v;
-}
-
 static XjsVal fn_ArrProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)argc; (void)argv;
-    return fn_ArrProto_join(vm, NULL, this_v, 0, NULL);
+    if (xjs_is_null(this_v) || xjs_is_undefined(this_v)) return throw_te(vm, "Invalid receiver");
+    XjsVal obj = is_object_value(this_v) ? this_v : box_primitive(vm, this_v, xjs_undefined());
+    xjs_pin(vm, obj);
+    XjsVal join = xjs_obj_get(vm, obj, "join"), result = xjs_undefined();
+    if (!xjs_has_exception(vm)) {
+        if (is_callable(vm, join)) xjs_call(vm, join, obj, 0, NULL, &result);
+        else result = fn_ObjProto_toString(vm, NULL, obj, 0, NULL);
+    }
+    xjs_unpin(vm, obj);
+    return result;
 }
 
 /* ─── String & String.prototype ─────────────────────────────────────────── */
@@ -1721,33 +2343,20 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, arr_ctor, "isArray", 1, fn_Array_isArray, NULL);
     def_val(vm, arr_ctor, "from", xjs_native_info(vm, xjs_array_from_builtin(), "from", 1), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_fn(vm, arr_ctor, "of", 0, fn_Array_of, NULL);
-    def_fn(vm, arr_proto, "push", 1, fn_ArrProto_push, NULL);
-    def_fn(vm, arr_proto, "pop", 0, fn_ArrProto_pop, NULL);
-    def_fn(vm, arr_proto, "slice", 2, fn_ArrProto_slice, NULL);
+    def_fn(vm, arr_proto, "push", 1, fn_edit, (void *)PUSH);
+    def_fn(vm, arr_proto, "pop", 0, fn_edit, (void *)POP);
+    def_fn(vm, arr_proto, "shift", 0, fn_edit, (void *)SHIFT);
+    def_fn(vm, arr_proto, "unshift", 1, fn_edit, (void *)UNSHIFT);
+    def_fn(vm, arr_proto, "slice", 2, fn_edit, (void *)SLICE);
+    def_fn(vm, arr_proto, "splice", 2, fn_edit, (void *)SPLICE);
+    def_fn(vm, arr_proto, "toSpliced", 2, fn_edit, (void *)TO_SPLICED);
     def_fn(vm, arr_proto, "join", 1, fn_ArrProto_join, NULL);
     def_fn(vm, arr_proto, "toLocaleString", 0, fn_ArrProto_join, (void *)1);
-    def_fn(vm, arr_proto, "indexOf", 1, fn_ArrProto_indexOf, (void *)0);
-    def_fn(vm, arr_proto, "includes", 1, fn_ArrProto_indexOf, (void *)1);
-    def_fn(vm, arr_proto, "forEach", 1, fn_ArrProto_iter_cb, (void *)0);
-    def_fn(vm, arr_proto, "map", 1, fn_ArrProto_iter_cb, (void *)1);
-    def_fn(vm, arr_proto, "filter", 1, fn_ArrProto_iter_cb, (void *)2);
-    def_fn(vm, arr_proto, "reduce", 1, fn_ArrProto_reduce, NULL);
-    def_fn(vm, arr_proto, "fill", 1, fn_ArrProto_fill, NULL);
-    def_fn(vm, arr_proto, "shift", 0, fn_ArrProto_shift, NULL);
-    def_fn(vm, arr_proto, "unshift", 1, fn_ArrProto_unshift, NULL);
-    def_fn(vm, arr_proto, "splice", 2, fn_ArrProto_splice, NULL);
+    xjs_install_species(vm, arr_ctor);
+    xjs_install_indexed_methods(vm, arr_proto, false);
     def_fn(vm, arr_proto, "concat", 1, fn_ArrProto_concat, NULL);
-    def_fn(vm, arr_proto, "reverse", 0, fn_ArrProto_reverse, NULL);
-    def_fn(vm, arr_proto, "sort", 1, fn_ArrProto_sort, NULL);
-    def_fn(vm, arr_proto, "find", 1, fn_ArrProto_find_impl, (void *)0);
-    def_fn(vm, arr_proto, "findIndex", 1, fn_ArrProto_find_impl, (void *)1);
-    def_fn(vm, arr_proto, "some", 1, fn_ArrProto_find_impl, (void *)2);
-    def_fn(vm, arr_proto, "every", 1, fn_ArrProto_find_impl, (void *)3);
-    def_fn(vm, arr_proto, "lastIndexOf", 1, fn_ArrProto_lastIndexOf, NULL);
-    def_fn(vm, arr_proto, "at", 1, fn_ArrProto_at, NULL);
     def_fn(vm, arr_proto, "flat", 0, fn_ArrProto_flat, NULL);
-    def_fn(vm, arr_proto, "flatMap", 1, fn_ArrProto_flatMap, NULL);
-    def_fn(vm, arr_proto, "reduceRight", 1, fn_ArrProto_reduceRight, NULL);
+    def_fn(vm, arr_proto, "flatMap", 1, fn_ArrProto_flat, (void *)1);
     def_fn(vm, arr_proto, "toString", 0, fn_ArrProto_toString, NULL);
     def_val(vm, arr_proto, "values", xjs_native_info(vm, xjs_iterator_builtin(XJS_ITER_VALUES), "values", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_val(vm, arr_proto, "keys", xjs_native_info(vm, xjs_iterator_builtin(XJS_ITER_KEYS), "keys", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
@@ -1755,6 +2364,16 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_obj_define_prop(vm, arr_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_iterator_builtin(XJS_ITER_VALUES), xjs_undefined(), xjs_undefined());
     xjs_set_global(vm, "Array", arr_ctor);
+    def_val(vm, G, "Array", arr_ctor, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    XjsVal blocked = xjs_new_object_proto(vm, xjs_null());
+    static const char *const unscopables[] = {
+        "at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex",
+        "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"
+    };
+    for (size_t i = 0; i < sizeof unscopables / sizeof *unscopables; ++i)
+        xjs_obj_set(vm, blocked, unscopables[i], xjs_bool(true));
+    xjs_obj_define_prop(vm, arr_proto, xjs_well_known_symbol(11), XJS_PROP_CONFIGURABLE,
+                        blocked, xjs_undefined(), xjs_undefined());
 
     /* String & String.prototype */
     XjsVal str_ctor = xjs_stdlib_ctor(vm, "String", 1, fn_String_ctor, NULL);
@@ -1864,6 +2483,9 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, math_obj, "hypot", 2, fn_Math_hypot, NULL);
     def_fn(vm, math_obj, "random", 0, fn_Math_random, NULL);
     xjs_set_global(vm, "Math", math_obj);
+    def_val(vm, G, "Math", math_obj, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_obj_define_prop(vm, math_obj, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
+                        mk_str(vm, "Math"), xjs_undefined(), xjs_undefined());
 
     /* Date */
     XjsVal date_ctor = xjs_stdlib_ctor(vm, "Date", 7, fn_Date_ctor, NULL);
@@ -1976,6 +2598,9 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_val(vm, json_obj, "parse", xjs_native_info(vm, xjs_json_builtin(false), "parse", 2), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_val(vm, json_obj, "stringify", xjs_native_info(vm, xjs_json_builtin(true), "stringify", 3), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     xjs_set_global(vm, "JSON", json_obj);
+    def_val(vm, G, "JSON", json_obj, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_obj_define_prop(vm, json_obj, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
+                        mk_str(vm, "JSON"), xjs_undefined(), xjs_undefined());
     xjs_set_global(vm, "queueMicrotask", xjs_native_info(vm, xjs_new_native_function(vm, fn_queueMicrotask, NULL), "queueMicrotask", 1));
 
     /* Error subclasses */
@@ -2132,6 +2757,56 @@ void xjs_install_stdlib(XjsVm *vm) {
                               xjs_new_native_function(vm, fn_then_raw, NULL) };
         XjsVal result;
         xjs_call(vm, factory, xjs_undefined(), 3, helpers, &result);
+    }
+
+    /* The wrapper forwards the cached method. A second @@iterator
+       lookup on the original input could run an accessor twice. */
+    static const char from_async_js[] =
+        "(function(isCtor){\n"
+        "'use strict';\n"
+        "const A=Array, def=Object.defineProperty, apply=Reflect.apply, Type=TypeError;\n"
+        "const ai=Symbol.asyncIterator, si=Symbol.iterator, floor=Math.floor;\n"
+        "function write(out,i,v){\n"
+          "def(out,i,{__proto__:null,value:v,writable:true,enumerable:true,configurable:true});\n"
+        "}\n"
+        "return async function fromAsync(items,...args){\n"
+          "const map=args[0], that=args[1], mapping=map!==undefined;\n"
+          "if(mapping&&typeof map!=='function')throw new Type('Invalid mapper');\n"
+          "const asyncMethod=items[ai];\n"
+          "const asyncInput=asyncMethod!=null;\n"
+          "const method=asyncInput?asyncMethod:items[si];\n"
+          "const C=isCtor(this)?this:A;\n"
+          "let out, i=0;\n"
+          "if(method!=null){\n"
+            "if(typeof method!=='function')throw new Type('Invalid iterator');\n"
+            "out=new C();\n"
+            "const iterable={ [asyncInput?ai:si](){return apply(method,items,[]);} };\n"
+            "for await(const value of iterable){\n"
+              "if(i>=9007199254740991)throw new Type('Too many items');\n"
+              "const next=mapping?await apply(map,that,[value,i]):value;\n"
+              "write(out,i,next);\n"
+              "i++;\n"
+            "}\n"
+          "}else{\n"
+            "const size=+items.length;\n"
+            "const n=!(size>0)?0:size>9007199254740991?9007199254740991:floor(size);\n"
+            "out=new C(n);\n"
+            "for(;i<n;i++){\n"
+              "const value=await items[i];\n"
+              "const next=mapping?await apply(map,that,[value,i]):value;\n"
+              "write(out,i,next);\n"
+            "}\n"
+          "}\n"
+          "out.length=i;\n"
+          "return out;\n"
+        "};\n"
+        "})\n";
+    if (xjs_eval(vm, from_async_js, sizeof from_async_js - 1, &factory) == XJS_OK) {
+        XjsVal check = xjs_new_native_function(vm, fn_is_constructor, NULL), fn;
+        if (xjs_call(vm, factory, xjs_undefined(), 1, &check, &fn) == XJS_OK) {
+            xjs_set_proto(vm, fn, fn_proto);
+            def_val(vm, arr_ctor, "fromAsync", fn, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+        }
     }
 
     /* console */
