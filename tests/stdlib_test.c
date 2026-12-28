@@ -644,6 +644,38 @@ int main(void) {
         "store instanceof Store,store.byteLength,store.tag,task instanceof Task,task()].join('|');",
         "true|true|3|12|14|false|0,1,tag|true|12|11|true|9");
 
+    run_check(vm, "Date clipping and expanded years",
+        "(function(){const lo=new Date(-8640000000000000),hi=new Date(8640000000000000);"
+        "return [lo.toISOString(),hi.toISOString(),Date.parse(lo.toISOString())===+lo,"
+        "Date.parse(hi.toISOString())===+hi,new Date(8640000000000001).toJSON(),"
+        "new Date(-1.75).toISOString(),Object.is(+new Date(-0),0),Date.parse('-000000-01-01')].join('|');})()",
+        "-271821-04-20T00:00:00.000Z|+275760-09-13T00:00:00.000Z|true|true||1969-12-31T23:59:59.999Z|true|NaN");
+
+    run_check(vm, "Date parses local, UTC, and explicit offsets separately",
+        "(function(){const epoch=new Date(0),past=new Date(1899,11,31);"
+        "return [Date.parse('1970-01-01'),Date.parse('1970-01-01T00:00')===+new Date(1970,0,1),"
+        "Date.parse('1970-01-01T05:45:00+05:45'),Date.parse(epoch.toUTCString()),"
+        "Date.parse(past.toString())===+past, Date.parse('2023-02-32'),Date.parse('1970-01-01T24:00:00.001Z'),"
+        "Date.parse('1970-01-01T00:00:00.1259Z'),Date.UTC(1970,0,213503982336,0,0,0,-18446744073709552000)].join('|');})()",
+        "0|true|0|0|true|NaN|NaN|125|34447360");
+
+    run_check(vm, "Date setters snapshot before coercion, normalize and recover",
+        "(function(){class D extends Date{}const d=new D(0);Object.freeze(d);"
+        "d.setUTCHours({valueOf(){d.setTime(NaN);collectNow();return -1}},59,59,999);let a=d.toISOString();"
+        "d.setTime(NaN);d.setUTCFullYear(20,1,29);const b=d.toISOString();"
+        "d.setUTCMonth(-1,32);const c=d.toISOString();d.setFullYear(2020,1,29);"
+        "return [d instanceof D,a,b,c,d.getFullYear(),d.getMonth(),d.getDate()].join('|');})()",
+        "true|1969-12-31T23:59:59.999Z|0020-02-29T00:00:00.000Z|0020-01-01T00:00:00.000Z|2020|1|29");
+
+    run_check(vm, "Date JSON and primitive hooks",
+        "(function(){const d=new Date(0);d.valueOf=()=>{throw 1};const copy=new Date(d);"
+        "let log='';const x={[Symbol.toPrimitive](hint){log+=hint;return 1},toISOString(){collectNow();return 7}};"
+        "let n=Date.prototype.toJSON.call(x);"
+        "try{Date.prototype.getTime.call(new Proxy(copy,{}))}catch(e){log+=e.name}"
+        "return [n,log, +copy,JSON.stringify([new Date(NaN)]),copy+''===copy.toString(),"
+        "Date.prototype.toGMTString===Date.prototype.toUTCString].join('|');})()",
+        "7|numberTypeError|0|[null]|true|true");
+
     run_check(vm, "Date+Error subclass",
         "var d = new Date(Date.UTC(2026, 0, 15, 12, 30, 0));"
         "class MyErr extends Error { constructor(m){ super(m); this.code = 404; } }"

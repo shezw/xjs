@@ -20,6 +20,8 @@ pub struct XjsVmImpl {
     pub SharedModule mod;
     pub VmIsolate    iso;
     pub XjsMem       host_mem;
+    void*?           date_cache = null;
+    usize            date_cache_size = 0;
     pub char[256]    last_err;
 }
 
@@ -44,6 +46,8 @@ pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
     if raw == null { return null; }
     XjsVmImpl* vm = raw as <XjsVmImpl*>;
     *(&vm->host_mem) = m;
+    vm->date_cache = null;
+    vm->date_cache_size = 0;
     vm->mod.init();
     _ = vm->mod.intern_cstr("constructor");
     _ = vm->mod.intern_cstr("toString");
@@ -67,6 +71,7 @@ pub fn xjs_vm_create(const XjsConfig*? cfg) -> XjsVm*? {
 pub fn xjs_vm_destroy(XjsVm*? vm_opt) {
     if vm_opt != null {
         XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+        vm->iso.heap.mem.free_sized(vm->date_cache, vm->date_cache_size);
         vm->iso.destroy();
         vm->mod.destroy();
         XjsMem hm;
@@ -1506,10 +1511,28 @@ pub fn xjs_to_boolean(XjsVm*? vm_opt, XjsVal value) -> bool {
     return vm->iso.truthy(value);
 }
 
-pub fn xjs_default_primitive(XjsVm*? vm_opt, XjsVal value) -> XjsVal {
+// Optional per-host scratch. A tight heap can always use libc directly.
+pub fn xjs_date_cache(XjsVm*? vm_opt, usize size) -> void*? {
+    if vm_opt == null { return null; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if vm->date_cache == null && !vm->iso.heap.mem.oom {
+        vm->date_cache = vm->iso.heap.mem.zalloc(size);
+        if vm->date_cache == null { vm->iso.heap.mem.oom = false; return null; }
+        vm->date_cache_size = size;
+    }
+    return size == vm->date_cache_size ? vm->date_cache : null;
+}
+
+pub fn xjs_date_prototype(XjsVm*? vm_opt) -> XjsVal {
+    if vm_opt == null { return JS_NULL; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.date_proto_obj == NO_PROTO ? JS_NULL : val_obj(vm->iso.date_proto_obj);
+}
+
+pub fn xjs_to_primitive(XjsVm*? vm_opt, XjsVal value, bool default_hint) -> XjsVal {
     if vm_opt == null { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
-    return vm->iso.to_primitive(value, false, true);
+    return vm->iso.to_primitive(value, false, default_hint);
 }
 
 pub fn xjs_number_value(XjsVm*? vm_opt, XjsVal value) -> XjsVal {
