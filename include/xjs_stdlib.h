@@ -43,6 +43,7 @@ enum {
 };
 XjsVal xjs_iterator_builtin(uint8_t mode);
 XjsVal xjs_register_eval(XjsVm *vm, XjsNativeFn fn);
+XjsVal xjs_promise_resolver(XjsVal promise, bool reject);
 XjsStatus xjs_eval_source(XjsVm *vm, const char *source, size_t len, XjsVal *result, bool strict);
 XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool typed_only);
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);

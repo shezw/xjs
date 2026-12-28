@@ -487,6 +487,26 @@ CASES = {
         }
         console.log(b.read(),read(),n);
     """, "10 5 7500"),
+    "await-script-name": ("""
+        var await=2;
+        function ordinary(await){return await+1;}
+        async function read(){
+            function inner(){await=ordinary(await);}
+            inner();
+            const pass=async v=>await v;
+            console.log(await pass(5));
+        }
+        read(); console.log(await);
+    """, "3\n5"),
+    "await-static-arrow-default": ("class C {static {((x=await)=>0);}}", None),
+    "await-async-parameter": ("async function f(await){}", None),
+    "await-ordinary-body": ("function f(){return await 1;}", None),
+    "construct-return-other-object": ("""
+        function A(){return [42];}
+        class B{constructor(){return function(){return 9;};}}
+        const f=new B();
+        console.log(new A()[0],f());
+    """, "42 9"),
     "await-capture": ("""
         async function run(){
             let x=1;

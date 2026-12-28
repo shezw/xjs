@@ -817,6 +817,42 @@ static void test_private_and_promise_lifetimes(void) {
     assert(xjs_promise_state(vm, promise) == 1);
     assert(xjs_as_i32(xjs_promise_result(vm, promise)) == 23);
     xjs_unpin(vm, promise);
+
+    /* No .buffer read has materialized a backing object. The property
+       object must still be traced from the typed array itself. */
+    const char *create_view =
+        "new (class extends Uint16Array {tag={n:37}; #bias=4;"
+        "  get total(){return this.tag.n+this.#bias;}})(2);";
+    XjsVal view;
+    assert(xjs_eval(vm, create_view, strlen(create_view), &view) == XJS_OK);
+    xjs_pin(vm, view);
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 64; ++i) (void)xjs_new_object(vm);
+    assert(xjs_as_i32(xjs_obj_get(vm, view, "total")) == 41);
+    xjs_unpin(vm, view);
+
+    /* A host may keep just the resolving functions, including their own
+       properties. They retain the pending promise through a full GC. */
+    promise = xjs_new_promise(vm);
+    XjsVal resolve = xjs_promise_resolver(promise, false);
+    XjsVal reject = xjs_promise_resolver(promise, true);
+    xjs_pin(vm, resolve);
+    xjs_pin(vm, reject);
+    assert(xjs_obj_set(vm, resolve, "token", xjs_i32(5)));
+    assert(xjs_obj_set(vm, reject, "token", xjs_i32(9)));
+    assert(xjs_obj_set(vm, promise, "token", xjs_i32(7)));
+    xjs_gc_collect(vm);
+    assert(xjs_as_i32(xjs_obj_get(vm, resolve, "token")) == 5);
+    assert(xjs_as_i32(xjs_obj_get(vm, reject, "token")) == 9);
+    assert(xjs_as_i32(xjs_obj_get(vm, promise, "token")) == 7);
+    XjsVal value = xjs_i32(41);
+    assert(xjs_call(vm, resolve, xjs_undefined(), 1, &value, &result) == XJS_OK);
+    xjs_gc_collect(vm);
+    assert(xjs_call(vm, reject, xjs_undefined(), 0, NULL, &result) == XJS_OK);
+    assert(xjs_promise_state(vm, promise) == 1);
+    assert(xjs_as_i32(xjs_promise_result(vm, promise)) == 41);
+    xjs_unpin(vm, resolve);
+    xjs_unpin(vm, reject);
     xjs_vm_destroy(vm);
     assert(!ta.live_bytes && !ta.live_blocks && ta.peak_bytes <= cfg.memory_limit);
 }

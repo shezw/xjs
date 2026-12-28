@@ -962,7 +962,8 @@ pub struct Compiler {
             else if self.match_kw(start, len, "catch")      { kind = TK_CATCH; }
             else if self.match_kw(start, len, "finally")    { kind = TK_FINALLY; }
             else if self.match_kw(start, len, "throw")      { kind = TK_THROW; }
-            else if self.match_kw(start, len, "await")      { kind = TK_AWAIT; }
+            else if self.match_kw(start, len, "await") && (self.module_count != 0 ||
+                    (self.sp >= 0 && (self.fs()->is_async || self.fs()->class_initializer))) { kind = TK_AWAIT; }
             else if self.match_kw(start, len, "in")         { kind = TK_IN; }
             else if self.match_kw(start, len, "delete")     { kind = TK_DELETE; }
             else if self.match_kw(start, len, "void")       { kind = TK_VOID; }
@@ -1442,6 +1443,10 @@ pub struct Compiler {
         if directive { self.fs()->strict = true; }
         bool simple = true;
         for (u8 a = 0; a < count; a++) {
+            if (self.fs()->is_async || self.module_count != 0) && !params[a].is_pattern &&
+               self.match_atom(params[a].atom, "await") {
+                self.fail("invalid await binding"); return;
+            }
             if (self.fs()->strict || self.fs()->is_generator) && !params[a].is_pattern &&
                 params[a].atom < self.mod->atoms_len && self.mod->atom_len(params[a].atom) == 5 &&
                 memcmp(self.mod->atom_ptr(params[a].atom), "yield", 5) == 0 {
@@ -1783,7 +1788,7 @@ pub struct Compiler {
             }
 
             bool async_decl = false;
-            if !script && at_body_top && self.is_cur_async() {
+            if !is_prop && self.is_cur_async() {
                 u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind == TK_FUNC && self.cur.line == st2.line { async_decl = true; }
@@ -2044,7 +2049,7 @@ pub struct Compiler {
                     else if self.cur.kind == TK_RBRACE || self.cur.kind == TK_RBRACK || self.cur.kind == TK_RPAREN { depth -= 1; }
                     self.next_token();
                 }
-            } else if self.cur.kind == TK_IDENT {
+            } else if self.cur.kind == TK_IDENT || self.cur.kind == TK_AWAIT {
                 patom = self.current_atom();
                 self.next_token();
             } else {
@@ -2173,6 +2178,12 @@ pub struct Compiler {
         self.fs()->is_derived_ctor = is_derived_ctor;
         self.fs()->static_method = is_arrow && self.sp > 0 ? self.scopes[(self.sp-1) as <u32>].ptr->static_method : static_method;
         self.fs()->class_initializer = static_block;
+        // Arrow parameters inherit [Await] from the surrounding grammar.
+        // The concise body below has its own await context.
+        if is_arrow && self.sp > 0 {
+            FuncScope* outer = self.scopes[(self.sp-1) as <u32>].ptr as <FuncScope*>;
+            if outer->is_async || outer->class_initializer { self.fs()->is_async = true; }
+        }
         self.check_params(params, total_params, is_arrow_expr);
         if bind_self { self.check_strict_name(name_atom); }
         bool split_params = self.declare_params(params, total_params);
@@ -2185,7 +2196,14 @@ pub struct Compiler {
             self.emit_instance_fields(ctor_init_reg);
         }
         if split_params && !self.has_error { self.emit_param_defaults(params, total_params); }
+        self.fs()->is_async = is_async;
         if is_arrow_expr {
+            // The enclosing function read the first token before we knew
+            // whether the arrow's concise body allowed an AwaitExpression.
+            if self.cur.kind == TK_AWAIT || self.is_cur_kw("await") {
+                self.cur.kind = is_async || self.module_count != 0 ? TK_AWAIT : TK_IDENT;
+                self.update_can_end_expr(self.cur.kind);
+            }
             u8 r = self.alloc_reg();
             self.compile_assign_into(r);
             _ = self.emit(enc_abc(OP_RET, r, 0, 0));
@@ -5032,6 +5050,7 @@ pub struct Compiler {
                         bool is_gen = false;
                         if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
                         u32 fname = self.mod->intern_cstr("");
+                        if self.is_cur_kw("await") { self.fail("invalid async function name"); return; }
                         if self.cur.kind == TK_IDENT {
                             fname = self.current_atom();
                             self.next_token();
@@ -6431,10 +6450,17 @@ pub struct Compiler {
                           && prev_kind != TK_TYPEOF && prev_kind != TK_NEW);
             bool at_top = (brace_depth == 0 && paren_depth == 0 && brack_depth == 0 && can_decl);
             bool is_async_hoist = false;
-            if at_top && self.is_cur_async() {
+            if self.is_cur_async() {
                 u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
                 if self.cur.kind == TK_FUNC && self.cur.line == st2.line {
+                    // Skip an async expression as a unit. Its function name
+                    // does not introduce a second, synchronous declaration.
+                    if !at_top {
+                        self.skip_function_decl(true);
+                        prev_kind = TK_RBRACE;
+                        continue;
+                    }
                     is_async_hoist = true;
                 } else {
                     self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;

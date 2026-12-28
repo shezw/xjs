@@ -253,7 +253,7 @@ pub struct JsTypedArray {
     u8       gc_mark = 0;
     u8       gc_alive = 0;
     u8       owns_data = 1;
-    u32      next_free = 0xFFFFFFFFu;
+    u32      props_or_next = 0xFFFFFFFFu; // property object while live, free-list link otherwise
     u32      buf_id = 0xFFFFFFFFu;
     u32      byte_offset = 0;
 }
@@ -329,7 +329,7 @@ pub struct JsPromise {
     u8    flags = 0;
     u32   reactions_head = 0xFFFFFFFFu;
     u32   reactions_tail = 0xFFFFFFFFu;
-    u32   next_free = 0xFFFFFFFFu;
+    u32   props_or_next = 0xFFFFFFFFu; // property object while live, free-list link otherwise
     JsVal result = 0;
 }
 
@@ -1062,7 +1062,7 @@ pub struct IsolateHeap {
     }
 
     fn pin_val(JsVal v) {
-        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) && !val_is_heap_bigint(v) { return; }
+        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) && !val_is_resolver(v) && !val_is_heap_bigint(v) { return; }
         u32 h = self.ext_pin_hash(v);
         if self.ext_pin_ht != null && self.ext_pin_ht_cap > 0 {
             u32 mask = self.ext_pin_ht_cap - 1;
@@ -1129,7 +1129,7 @@ pub struct IsolateHeap {
     }
 
     fn ext_pin_add_int_ref(JsVal v) {
-        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) && !val_is_heap_bigint(v) { return; }
+        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) && !val_is_resolver(v) && !val_is_heap_bigint(v) { return; }
         if self.ext_pin_ht == null || self.ext_pin_ht_cap == 0 { return; }
         u32 mask = self.ext_pin_ht_cap - 1;
         u32 slot = self.ext_pin_hash(v) & mask;
@@ -1145,7 +1145,7 @@ pub struct IsolateHeap {
     }
 
     fn unpin_val(JsVal v) {
-        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) && !val_is_heap_bigint(v) { return; }
+        if !val_is_obj(v) && !val_is_arr(v) && !val_is_str(v) && !val_is_typed(v) && !val_is_promise(v) && !val_is_closure(v) && !val_is_resolver(v) && !val_is_heap_bigint(v) { return; }
         if self.ext_pin_ht == null || self.ext_pin_ht_cap == 0 { return; }
         u32 mask = self.ext_pin_ht_cap - 1;
         u32 slot = self.ext_pin_hash(v) & mask;
@@ -1570,7 +1570,38 @@ pub struct IsolateHeap {
             }
             return NO_PROTO;
         }
-        if (raw & FUNC_RESOLVER_BIT) != 0 { return NO_PROTO; }
+        if (raw & FUNC_RESOLVER_BIT) != 0 {
+            // Keep the resolving pair allocation-free until a property is
+            // observed. The two callbacks already keep their owner alive.
+            u32 pid = raw & FUNC_RESOLVER_ID_MASK;
+            bool reject = (raw & FUNC_RESOLVER_REJ_BIT) != 0;
+            JsVal* slot;
+            if (pid & FUNC_REACTION_BIT) != 0 {
+                u32 rid = pid & (~FUNC_REACTION_BIT);
+                if rid >= self.reactions_len { return NO_PROTO; }
+                // REACT_THENABLE clears the saved method before calling it.
+                PromiseReaction* rx = &self.reactions[rid];
+                slot = reject ? &rx->on_rejected : &rx->on_fulfilled;
+            } else {
+                if pid >= self.promises_len { return NO_PROTO; }
+                u32 oid = self.promises[pid].props_or_next;
+                if oid == NO_PROTO {
+                    if !create { return NO_PROTO; }
+                    oid = self.new_object();
+                    if self.mem.oom { return NO_PROTO; }
+                    self.promises[pid].props_or_next = oid;
+                }
+                if !create && self.objs[oid].aux == null { return NO_PROTO; }
+                if let ax = self.ensure_obj_aux(oid) {
+                    slot = reject ? &ax->aux_val1 : &ax->aux_val0;
+                } else { return NO_PROTO; }
+            }
+            if !val_is_obj(*slot) {
+                if !create { return NO_PROTO; }
+                *slot = val_obj(self.new_object_with_proto(fn_proto));
+            }
+            return val_as_u32(*slot);
+        }
         u32 pidx = raw;
         if pidx >= self.proto_props_cap {
             if !create { return NO_PROTO; }
@@ -1764,7 +1795,7 @@ pub struct IsolateHeap {
         u32 id = 0;
         if self.free_typed != FREE_NONE {
             id = self.free_typed;
-            self.free_typed = self.typeds[id].next_free;
+            self.free_typed = self.typeds[id].props_or_next;
         } else {
             if self.typeds_len + 1 > self.typeds_cap {
                 u32 ncap = self.typeds_cap == 0 ? 16 : self.typeds_cap * 2;
@@ -1789,7 +1820,7 @@ pub struct IsolateHeap {
         typed.byte_len = blen;
         typed.kind = kind;
         typed.gc_alive = 1;
-        typed.next_free = FREE_NONE;
+        typed.props_or_next = FREE_NONE;
         typed.buf_id = FREE_NONE;
         self.typeds[id] = typed;
         return id;
@@ -1824,7 +1855,7 @@ pub struct IsolateHeap {
         u32 id = 0;
         if self.free_typed != FREE_NONE {
             id = self.free_typed;
-            self.free_typed = self.typeds[id].next_free;
+            self.free_typed = self.typeds[id].props_or_next;
         } else {
             if self.typeds_len + 1 > self.typeds_cap {
                 u32 ncap = self.typeds_cap == 0 ? 16 : self.typeds_cap * 2;
@@ -1847,7 +1878,7 @@ pub struct IsolateHeap {
         typed.kind = kind;
         typed.gc_alive = 1;
         typed.owns_data = 0;
-        typed.next_free = FREE_NONE;
+        typed.props_or_next = FREE_NONE;
         typed.buf_id = backing_id;
         typed.byte_offset = byte_offset;
         self.typeds[id] = typed;
@@ -2070,7 +2101,7 @@ pub struct IsolateHeap {
         u32 id = 0;
         if self.free_promise != FREE_NONE {
             id = self.free_promise;
-            self.free_promise = self.promises[id].next_free;
+            self.free_promise = self.promises[id].props_or_next;
         } else {
             if self.promises_len + 1 > self.promises_cap {
                 u32 ncap = self.promises_cap == 0 ? 32 : self.promises_cap * 2;
@@ -2087,7 +2118,7 @@ pub struct IsolateHeap {
         promise.gc_alive = 1;
         promise.reactions_head = FREE_NONE;
         promise.reactions_tail = FREE_NONE;
-        promise.next_free = FREE_NONE;
+        promise.props_or_next = NO_PROTO;
         promise.result = JS_UNDEFINED;
         self.promises[id] = promise;
         return id;
@@ -2847,7 +2878,7 @@ pub struct IsolateHeap {
             u32 id = val_as_u32(v);
             if id < self.typeds_len && self.typeds[id].gc_alive != 0 && self.typeds[id].gc_mark == 0 {
                 self.typeds[id].gc_mark = 1;
-                if self.typeds[id].buf_id != FREE_NONE { self.gc_push(v); }
+                if self.typeds[id].buf_id != FREE_NONE || self.typeds[id].props_or_next != NO_PROTO { self.gc_push(v); }
             }
         } else if val_is_str(v) {
             u32 raw = val_as_u32(v);
@@ -3061,6 +3092,7 @@ pub struct IsolateHeap {
             } else if val_is_typed(v) {
                 JsTypedArray* t = &self.typeds[val_as_u32(v)];
                 if t->buf_id != FREE_NONE { self.gc_mark_val(val_typed(t->buf_id)); }
+                if t->props_or_next != NO_PROTO { self.gc_mark_val(val_obj(t->props_or_next)); }
             } else if val_is_arr(v) {
                 JsArray* a = &self.arrs[val_as_u32(v)];
                 if a->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(a->prop_obj)); }
@@ -3085,6 +3117,7 @@ pub struct IsolateHeap {
                 }
             } else if val_is_promise(v) {
                 JsPromise* p = &self.promises[val_as_u32(v)];
+                if p->props_or_next != NO_PROTO { self.gc_mark_val(val_obj(p->props_or_next)); }
                 self.gc_mark_val(p->result);
                 u32 rid = p->reactions_head;
                 while rid != FREE_NONE && rid < self.reactions_len {
@@ -3157,7 +3190,7 @@ pub struct IsolateHeap {
                         t->data = null;
                     }
                     t->len = 0; t->byte_len = 0; t->gc_alive = 0;
-                    t->next_free = self.free_typed; self.free_typed = i;
+                    t->props_or_next = self.free_typed; self.free_typed = i;
                 }
             }
         }
@@ -3207,7 +3240,7 @@ pub struct IsolateHeap {
                     p->gc_alive = 0;
                     p->reactions_head = FREE_NONE; p->reactions_tail = FREE_NONE;
                     p->result = JS_UNDEFINED;
-                    p->next_free = self.free_promise; self.free_promise = i;
+                    p->props_or_next = self.free_promise; self.free_promise = i;
                 }
             }
         }

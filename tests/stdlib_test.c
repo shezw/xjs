@@ -327,6 +327,45 @@ int main(void) {
     run_check(vm, "Promise own elements after drain",
         "delete Array.prototype[0];[setterCount,settledValue].join('|');", "0|17");
 
+    run_check(vm, "Promise subclass, resolver and thenable hooks",
+        "var promiseTrace=[];"
+        "class Deferred extends Promise {static get [Symbol.species](){return Promise;}}"
+        "var pair=Deferred.withResolvers(), observed=pair.promise;"
+        "var nextValue=observed.then(v=>promiseTrace.push(v));"
+        "var source=Promise.resolve(0);"
+        "Object.defineProperty(source,'then',{get(){promiseTrace.push('get');"
+        "return function(ok,no){promiseTrace.push('then');ok(17);no(18);};}});"
+        "pair.resolve(source);pair.reject(19);"
+        "[observed instanceof Deferred,nextValue.constructor===Promise,pair.resolve.length,"
+        "pair.resolve.name==='',promiseTrace.join(',')].join('|');", "true|true|1|true|get");
+    run_check(vm, "Promise job order", "promiseTrace.join(',');", "get,then,17");
+
+    run_check(vm, "Promise combinator closes an iterator on first failed resolve",
+        "var closedPromise=0,promiseReason=0;"
+        "class Broken extends Promise {static resolve(){throw 23;}}"
+        "function* tasks(){try{yield 1;closedPromise+=100;yield 2;}finally{closedPromise++;}}"
+        "Broken.all(tasks()).catch(e=>{promiseReason=e;});closedPromise;", "1");
+    run_check(vm, "Promise abrupt completion", "promiseReason;", "23");
+
+    run_check(vm, "Promise keyed results and try identity",
+        "var dictResult, sentinel=Promise.resolve(7);"
+        "Promise.allKeyed({z:sentinel,a:2}).then(o=>{dictResult=o;});"
+        "Promise.try(()=>sentinel)===sentinel;", "true");
+    run_check(vm, "Promise keyed result after drain",
+        "[Object.getPrototypeOf(dictResult)===null,Object.keys(dictResult).join(','),"
+        "dictResult.z,dictResult.a].join('|');", "true|z,a|7|2");
+
+    run_check(vm, "Native constructor results preserve the derived prototype",
+        "class Bytes extends Uint8Array {tag=3; #x=5; get sum(){return this.#x+this[0];}}"
+        "class Store extends ArrayBuffer {tag=11;}"
+        "class Task extends Function {}"
+        "var bytes=new Bytes([7,8]), store=new Store(12), task=new Task('return 9');"
+        "Object.defineProperty(bytes,'1',{value:14});"
+        "[bytes instanceof Bytes,bytes instanceof Uint8Array,bytes.tag,bytes.sum,bytes[1],"
+        "Reflect.defineProperty(bytes,'-0',{value:6}),Object.keys(bytes).join(','),"
+        "store instanceof Store,store.byteLength,store.tag,task instanceof Task,task()].join('|');",
+        "true|true|3|12|14|false|0,1,tag|true|12|11|true|9");
+
     run_check(vm, "Date+Error subclass",
         "var d = new Date(Date.UTC(2026, 0, 15, 12, 30, 0));"
         "class MyErr extends Error { constructor(m){ super(m); this.code = 404; } }"

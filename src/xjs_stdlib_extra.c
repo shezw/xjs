@@ -62,13 +62,29 @@ static XjsVal typed_error(XjsVm *vm, unsigned type, const char *message) {
     return xjs_undefined();
 }
 
+static XjsVal typed_prototype(XjsVm *vm) {
+    XjsVal target = xjs_get_new_target(vm);
+    XjsVal proto = xjs_obj_get(vm, target, "prototype");
+    if (xjs_is_object(proto) || xjs_is_function(proto) || xjs_is_array(proto) ||
+        xjs_is_typed_array(proto) || xjs_is_promise(proto)) return proto;
+    return xjs_undefined();
+}
+
+static XjsVal typed_result(XjsVm *vm, XjsVal value, XjsVal proto) {
+    if (!xjs_is_undefined(proto) && xjs_is_typed_array(value) && !xjs_has_exception(vm))
+        xjs_set_proto(vm, value, proto);
+    return value;
+}
+
 static XjsVal fn_ArrayBuffer_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
     if (xjs_is_undefined(xjs_get_new_target(vm))) return typed_error(vm, 1, "ArrayBuffer requires new");
     double size = 0;
     if (argc && !view_index(vm, argv[0], &size)) return xjs_undefined();
+    XjsVal proto = typed_prototype(vm);
+    if (xjs_has_exception(vm)) return xjs_undefined();
     if (size > UINT32_MAX) return typed_error(vm, 2, "Invalid ArrayBuffer length");
-    return xjs_new_typed_array(vm, 12, (uint32_t)size);
+    return typed_result(vm, xjs_new_typed_array(vm, 12, (uint32_t)size), proto);
 }
 
 static XjsVal fn_ArrayBuffer_isView(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -104,18 +120,17 @@ static XjsVal make_data_view(XjsVm *vm, int argc, const XjsVal *argv) {
         size = n - offset;
         if (argc > 2 && !xjs_is_undefined(argv[2]) && !view_index(vm, argv[2], &size))
             return xjs_undefined();
-        if (size <= n - offset)
-            return xjs_new_typed_view(vm, 11, argv[0], (uint32_t)offset, (uint32_t)size);
+        if (size <= n - offset) {
+            XjsVal proto = typed_prototype(vm);
+            if (xjs_has_exception(vm)) return xjs_undefined();
+            return typed_result(vm, xjs_new_typed_view(vm, 11, argv[0], (uint32_t)offset, (uint32_t)size), proto);
+        }
     }
     xjs_throw(vm, xjs_new_error(vm, 2, "Invalid DataView bounds"));
     return xjs_undefined();
 }
 
-static XjsVal fn_TypedArray_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)this_v;
-    uint8_t kind = (uint8_t)(uintptr_t)ud;
-    if (xjs_is_undefined(xjs_get_new_target(vm))) return typed_error(vm, 1, "Typed array requires new");
-    if (kind == 11) return make_data_view(vm, argc, argv);
+static XjsVal make_typed_array(XjsVm *vm, uint8_t kind, int argc, const XjsVal *argv) {
     if (argc == 0) return xjs_new_typed_array(vm, kind, 0);
     uint32_t width = kind_elem_size(kind);
     int source_kind = xjs_typed_kind(vm, argv[0]);
@@ -149,13 +164,31 @@ static XjsVal fn_TypedArray_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
         }
         return out;
     }
-    if (xjs_is_object(argv[0]) || xjs_is_array(argv[0]) || xjs_is_function(argv[0]) ||
-        xjs_is_promise(argv[0]) || source_kind == 11)
-        return xjs_typed_from_items(vm, kind, argv[0]);
-    double size;
-    if (!view_index(vm, argv[0], &size)) return xjs_undefined();
-    if (size > UINT32_MAX / width) return typed_error(vm, 2, "Invalid typed array length");
-    return xjs_new_typed_array(vm, kind, (uint32_t)size);
+    return xjs_typed_from_items(vm, kind, argv[0]);
+}
+
+static XjsVal fn_TypedArray_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)this_v;
+    uint8_t kind = (uint8_t)(uintptr_t)ud;
+    if (xjs_is_undefined(xjs_get_new_target(vm))) return typed_error(vm, 1, "Typed array requires new");
+    if (kind == 11) return make_data_view(vm, argc, argv);
+    /* Primitive lengths are converted before GetPrototypeFromConstructor.
+       Object arguments are read only after the prototype is selected. */
+    if (argc && !xjs_is_object(argv[0]) && !xjs_is_function(argv[0]) && !xjs_is_array(argv[0]) &&
+        !xjs_is_typed_array(argv[0]) && !xjs_is_promise(argv[0])) {
+        double size;
+        if (!view_index(vm, argv[0], &size)) return xjs_undefined();
+        XjsVal proto = typed_prototype(vm);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (size > UINT32_MAX / kind_elem_size(kind)) return typed_error(vm, 2, "Invalid typed array length");
+        return typed_result(vm, xjs_new_typed_array(vm, kind, (uint32_t)size), proto);
+    }
+    XjsVal proto = typed_prototype(vm);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    xjs_pin(vm, proto);
+    XjsVal result = typed_result(vm, make_typed_array(vm, kind, argc, argv), proto);
+    xjs_unpin(vm, proto);
+    return result;
 }
 
 static XjsVal fn_TypedProto_subarray(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {

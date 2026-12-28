@@ -468,6 +468,10 @@ pub fn xjs_new_promise(XjsVm*? vm_opt) -> XjsVal {
     return val_promise(pid);
 }
 
+pub fn xjs_promise_resolver(XjsVal promise, bool reject) -> XjsVal {
+    return val_is_promise(promise) ? val_promise_resolver(val_as_u32(promise), reject) : JS_UNDEFINED;
+}
+
 pub fn xjs_promise_resolve(XjsVm*? vm_opt, XjsVal promise, XjsVal value) -> bool {
     if vm_opt == null || !val_is_promise(promise) { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
@@ -682,7 +686,7 @@ pub fn xjs_obj_define_prop(XjsVm*? vm_opt, XjsVal obj, XjsVal key, u8 flags, Xjs
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
     else if val_is_class(obj) { oid = vm->iso.heap.classes[val_as_u32(obj) & (~FUNC_CLASS_BIT)].static_obj; }
-    else if val_is_func(obj) { oid = vm->iso.property_object(obj, true); }
+    else if val_is_func(obj) || val_is_promise(obj) { oid = vm->iso.property_object(obj, true); }
     if oid == NO_PROTO || oid >= vm->iso.heap.objs_len { return false; }
     u32 ka = vm->iso.val_to_key_atom(key);
     // Ensure shape slot exists
@@ -735,6 +739,7 @@ pub fn xjs_obj_get_desc(XjsVm*? vm_opt, XjsVal obj, XjsVal key, u8*? out_flags, 
     if vm->iso.has_exception || vm->iso.heap.mem.oom { return false; }
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
+    else if val_is_promise(obj) || val_is_typed(obj) { oid = vm->iso.property_object(obj, false); }
     else if val_is_func(obj) {
         oid = vm->iso.function_props(obj, ka);
     } else if val_is_arr(obj) {
@@ -777,6 +782,10 @@ pub fn xjs_obj_own_keys(XjsVm*? vm_opt, XjsVal obj, u8 include_non_enum, u8 incl
     }
     if val_is_str(obj) || val_is_typed(obj) {
         if include_symbols != 2 { vm->iso.index_keys(out_id, obj, include_non_enum != 0); }
+        if val_is_typed(obj) {
+            u32 extra = vm->iso.property_object(obj, false);
+            if extra != NO_PROTO { vm->iso.append_own_keys(out_id, extra, include_non_enum != 0, include_symbols); }
+        }
         if val_is_str(obj) && include_symbols != 2 && include_non_enum != 0 {
             vm->iso.heap.arr_push(out_id, val_shared_str(vm->mod.intern_cstr("length")));
         }
@@ -793,6 +802,7 @@ pub fn xjs_obj_own_keys(XjsVm*? vm_opt, XjsVal obj, u8 include_non_enum, u8 incl
     }
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
+    else if val_is_promise(obj) { oid = vm->iso.property_object(obj, false); }
     else if val_is_func(obj) {
         oid = include_non_enum != 0 && include_symbols != 2 ? vm->iso.function_props(obj, FREE_NONE) :
             vm->iso.heap.func_prop_obj(obj, false, vm->iso.function_proto_obj);

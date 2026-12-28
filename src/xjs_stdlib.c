@@ -517,6 +517,11 @@ static XjsVal fn_Function_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, con
     result = eval_source(vm, buf, pos, false);
     free(buf);
     if (xjs_is_function(result) && !xjs_has_exception(vm)) {
+        xjs_pin(vm, result);
+        XjsVal proto = constructor_prototype(vm, xjs_get_new_target(vm), xjs_undefined());
+        if (is_object_value(proto) && !xjs_has_exception(vm)) xjs_set_proto(vm, result, proto);
+        xjs_unpin(vm, result);
+        if (xjs_has_exception(vm)) goto done;
         /* SetFunctionName does not introduce a lexical binding. */
         def_val(vm, result, "name", mk_str(vm, "anonymous"), XJS_PROP_CONFIGURABLE);
     }
@@ -1549,71 +1554,38 @@ static XjsVal fn_FinReg_noop(XjsVm *vm, void *ud, XjsVal this_v, int argc, const
 
 /* ─── Promise & JSON & queueMicrotask ───────────────────────────────────── */
 
-static XjsVal fn_prom_resolver_bound(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    int is_reject = (int)(intptr_t)ud;
-    XjsVal val = argc > 0 ? argv[0] : xjs_undefined();
-    if (is_reject) xjs_promise_reject(vm, this_v, val);
-    else xjs_promise_resolve(vm, this_v, val);
-    return xjs_undefined();
-}
-
-static XjsVal make_bound_resolver(XjsVm *vm, XjsVal promise, int is_reject) {
-    XjsVal raw = xjs_new_native_function(vm, fn_prom_resolver_bound, (void *)(intptr_t)is_reject);
-    XjsVal bf = xjs_new_object(vm);
-    xjs_obj_set_special(vm, bf, XJS_OBJ_BOUND_FN, raw, promise, xjs_new_array(vm), 0.0);
-    return bf;
-}
-
 static XjsVal fn_Promise_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
+    XjsVal target = xjs_get_new_target(vm);
+    if (xjs_is_undefined(target)) return throw_te(vm, "Promise requires new");
+    if (!argc || !is_callable(vm, argv[0])) return throw_te(vm, "Expected promise executor");
+    XjsVal proto = constructor_prototype(vm, target, xjs_undefined());
+    if (xjs_has_exception(vm)) return xjs_undefined();
     XjsVal p = xjs_new_promise(vm);
-    if (argc >= 1 && is_callable(vm, argv[0])) {
-        XjsVal res_fn = make_bound_resolver(vm, p, 0);
-        XjsVal rej_fn = make_bound_resolver(vm, p, 1);
-        XjsVal a[2] = { res_fn, rej_fn }, dummy;
-        xjs_call(vm, argv[0], xjs_undefined(), 2, a, &dummy);
-        if (xjs_has_exception(vm)) {
-            XjsVal err = xjs_get_exception(vm);
-            xjs_clear_exception(vm);
-            xjs_promise_reject(vm, p, err);
-        }
+    if (!xjs_is_promise(p)) return xjs_undefined();
+    xjs_pin(vm, p);
+    if (is_object_value(proto) && xjs_get_proto(vm, p) != proto) xjs_set_proto(vm, p, proto);
+    XjsVal a[] = { xjs_promise_resolver(p, false), xjs_promise_resolver(p, true) }, dummy;
+    xjs_call(vm, argv[0], xjs_undefined(), 2, a, &dummy);
+    if (xjs_has_exception(vm)) {
+        XjsVal err = xjs_get_exception(vm);
+        xjs_clear_exception(vm);
+        xjs_promise_reject(vm, p, err);
     }
+    xjs_unpin(vm, p);
     return p;
 }
-static XjsVal fn_Promise_resolve(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+static XjsVal fn_is_promise(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)vm; (void)ud; (void)this_v;
+    return xjs_bool(argc && xjs_is_promise(argv[0]));
+}
+static XjsVal fn_is_constructor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    XjsVal v = argc > 0 ? argv[0] : xjs_undefined();
-    if (xjs_is_promise(v)) return v;
-    XjsVal p = xjs_new_promise(vm);
-    xjs_promise_resolve(vm, p, v);
-    return p;
+    return xjs_bool(argc && xjs_is_constructor(vm, argv[0]));
 }
-static XjsVal fn_Promise_reject(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+static XjsVal fn_then_raw(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    XjsVal p = xjs_new_promise(vm);
-    xjs_promise_reject(vm, p, argc > 0 ? argv[0] : xjs_undefined());
-    return p;
-}
-static XjsVal fn_Promise_withResolvers(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v; (void)argc; (void)argv;
-    XjsVal p = xjs_new_promise(vm);
-    XjsVal o = xjs_new_object(vm);
-    xjs_obj_set(vm, o, "promise", p);
-    xjs_obj_set(vm, o, "resolve", make_bound_resolver(vm, p, 0));
-    xjs_obj_set(vm, o, "reject", make_bound_resolver(vm, p, 1));
-    return o;
-}
-static XjsVal fn_PromiseProto_then(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    return xjs_promise_then(vm, this_v, argc > 0 ? argv[0] : xjs_undefined(), argc > 1 ? argv[1] : xjs_undefined());
-}
-static XjsVal fn_PromiseProto_catch(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    return xjs_promise_then(vm, this_v, xjs_undefined(), argc > 0 ? argv[0] : xjs_undefined());
-}
-static XjsVal fn_PromiseProto_finally(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    return xjs_promise_finally(vm, this_v, argc > 0 ? argv[0] : xjs_undefined());
+    return argc == 3 ? xjs_promise_then(vm, argv[0], argv[1], argv[2]) : xjs_undefined();
 }
 static XjsVal fn_queueMicrotask(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
@@ -1997,13 +1969,8 @@ void xjs_install_stdlib(XjsVm *vm) {
     XjsVal prom_proto = xjs_class_get_proto(vm, prom_ctor);
     xjs_set_proto(vm, prom_proto, obj_proto);
     xjs_set_builtin_proto(vm, XJS_PROTO_PROMISE, prom_proto);
-    def_fn(vm, prom_ctor, "resolve", 1, fn_Promise_resolve, NULL);
-    def_fn(vm, prom_ctor, "reject", 1, fn_Promise_reject, NULL);
-    def_fn(vm, prom_ctor, "withResolvers", 0, fn_Promise_withResolvers, NULL);
-    def_fn(vm, prom_proto, "then", 2, fn_PromiseProto_then, NULL);
-    def_fn(vm, prom_proto, "catch", 1, fn_PromiseProto_catch, NULL);
-    def_fn(vm, prom_proto, "finally", 1, fn_PromiseProto_finally, NULL);
     xjs_set_global(vm, "Promise", prom_ctor);
+    def_val(vm, G, "Promise", prom_ctor, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
 
     XjsVal json_obj = xjs_new_object_proto(vm, obj_proto);
     def_val(vm, json_obj, "parse", xjs_native_info(vm, xjs_json_builtin(false), "parse", 2), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
@@ -2028,29 +1995,144 @@ void xjs_install_stdlib(XjsVm *vm) {
         def_val(vm, G, err_names[i], ec, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     }
 
-    /* JS-implemented Promise.all / Promise.allSettled / Promise.race / Promise.any */
-    static const char *prom_js =
-        "(function(define){"
-        "function put(a,i,v){define(a,i,{value:v,writable:true,enumerable:true,configurable:true});}"
-        "Promise.all=function(it){return new Promise(function(res,rej){"
-        "var arr=Array.from(it);if(arr.length===0){res([]);return;}"
-        "var out=new Array(arr.length),rem=arr.length;"
-        "arr.forEach(function(v,i){Promise.resolve(v).then(function(x){put(out,i,x);if(--rem===0)res(out);},rej);});});};"
-        "Promise.allSettled=function(it){return new Promise(function(res){"
-        "var arr=Array.from(it);if(arr.length===0){res([]);return;}"
-        "var out=new Array(arr.length),rem=arr.length;"
-        "arr.forEach(function(v,i){Promise.resolve(v).then("
-        "function(x){put(out,i,{status:'fulfilled',value:x});if(--rem===0)res(out);},"
-        "function(e){put(out,i,{status:'rejected',reason:e});if(--rem===0)res(out);});});});};"
-        "Promise.race=function(it){return new Promise(function(res,rej){"
-        "Array.from(it).forEach(function(v){Promise.resolve(v).then(res,rej);});});};"
-        "Promise.any=function(it){return new Promise(function(res,rej){"
-        "var arr=Array.from(it);if(arr.length===0){rej(new AggregateError([],'All promises were rejected'));return;}"
-        "var errs=new Array(arr.length),rem=arr.length;"
-        "arr.forEach(function(v,i){Promise.resolve(v).then(res,function(e){put(errs,i,e);if(--rem===0)rej(new AggregateError(errs,'All promises were rejected'));});});});};"
-        "})(Object.defineProperty);";
-    XjsVal dummy_r;
-    xjs_eval(vm, prom_js, strlen(prom_js), &dummy_r);
+    /* Promise operations share the VM reaction queue. Capture the intrinsics
+       once, but look up species, resolve and then at their observable steps. */
+    static const char prom_js[] =
+        "(function(isPromise,isCtor,rawThen){\n"
+        "'use strict';\n"
+        "const P=Promise, def=Object.defineProperty, apply=Reflect.apply;\n"
+        "const keys=Reflect.ownKeys, desc=Object.getOwnPropertyDescriptor, create=Object.create;\n"
+        "const Type=TypeError, Aggregate=AggregateError, species=Symbol.species;\n"
+        "function object(x){return (typeof x==='object' && x!==null)||typeof x==='function';}\n"
+        "function check(x){if(typeof x!=='function')throw new Type('Expected function');}\n"
+        "function capability(C){\n"
+          "let resolve,reject;\n"
+          "const promise=new C((a,b)=>{\n"
+            "if(resolve!==undefined||reject!==undefined)throw new Type('Duplicate executor call');\n"
+            "resolve=a;reject=b;\n"
+          "});\n"
+          "check(resolve);check(reject);\n"
+          "return {promise,resolve,reject};\n"
+        "}\n"
+        "function resolveValue(C,v){\n"
+          "if(!object(C))throw new Type('Expected constructor');\n"
+          "if(isPromise(v)&&v.constructor===C)return v;\n"
+          "const {promise,resolve}=capability(C);\n"
+          "resolve(v);\n"
+          "return promise;\n"
+        "}\n"
+        "function derived(o){\n"
+          "const C=o.constructor;\n"
+          "if(C===undefined)return P;\n"
+          "if(!object(C))throw new Type('Invalid constructor');\n"
+          "const S=C[species];\n"
+          "if(S==null)return P;\n"
+          "if(!isCtor(S))throw new Type('Invalid species');\n"
+          "return S;\n"
+        "}\n"
+        "function combine(C,items,kind,keyed){\n"
+          "const {promise,resolve,reject}=capability(C);\n"
+          "const out=keyed?create(null):[];\n"
+          "let remaining=1, count=0;\n"
+          "function finish(){\n"
+            "if(--remaining===0){\n"
+              "if(kind==='any')reject(new Aggregate(out,'All promises were rejected'));\n"
+              "else resolve(out);\n"
+            "}\n"
+          "}\n"
+          "function watch(p,i){\n"
+            "let called=false;\n"
+            "function store(v){\n"
+              "if(called)return;\n"
+              "called=true;\n"
+              "def(out,i,{value:v,writable:true,enumerable:true,configurable:true});\n"
+              "finish();\n"
+            "}\n"
+            "if(kind==='all')p.then(v=>store(v),reject);\n"
+            "else if(kind==='any')p.then(resolve,e=>store(e));\n"
+            "else p.then(v=>store({status:'fulfilled',value:v}),e=>store({status:'rejected',reason:e}));\n"
+          "}\n"
+          "try{\n"
+            "const next=C.resolve;\n"
+            "check(next);\n"
+            "if(keyed){\n"
+              "const names=keys(items);\n"
+              "for(let j=0;j<names.length;j++){\n"
+                "const k=names[j];\n"
+                "const d=desc(items,k);\n"
+                "if(d&&d.enumerable){\n"
+                  "const p=apply(next,C,[items[k]]);\n"
+                  "def(out,k,{value:undefined,writable:true,enumerable:true,configurable:true});\n"
+                  "remaining++;watch(p,k);\n"
+                "}\n"
+              "}\n"
+            "}else for(const item of items){\n"
+              "const p=apply(next,C,[item]);\n"
+              "if(kind==='race')p.then(resolve,reject);\n"
+              "else{remaining++;watch(p,count++);}\n"
+            "}\n"
+            "if(kind!=='race')finish();\n"
+          "}catch(e){reject(e);}\n"
+          "return promise;\n"
+        "}\n"
+        "function install(target,methods){\n"
+          "for(const k in methods)def(target,k,{value:methods[k],writable:true,configurable:true});\n"
+        "}\n"
+        "install(P,{\n"
+          "resolve(x){return resolveValue(this,x);},\n"
+          "reject(e){const {promise,reject}=capability(this);reject(e);return promise;},\n"
+          "withResolvers(){return capability(this);},\n"
+          "try(f,...args){\n"
+            "if(!object(this))throw new Type('Expected constructor');\n"
+            "let v;\n"
+            "try{v=apply(f,undefined,args);}catch(e){\n"
+              "const {promise,reject}=capability(this);reject(e);return promise;\n"
+            "}\n"
+            "return resolveValue(this,v);\n"
+          "},\n"
+          "allKeyed(o){return combine(this,o,'all',true);},\n"
+          "allSettledKeyed(o){return combine(this,o,'settled',true);},\n"
+          "all(it){return combine(this,it,'all');},\n"
+          "allSettled(it){return combine(this,it,'settled');},\n"
+          "race(it){return combine(this,it,'race');},\n"
+          "any(it){return combine(this,it,'any');}\n"
+        "});\n"
+        "install(P.prototype,{\n"
+          "then(f,r){\n"
+            "if(!isPromise(this))throw new Type('Expected Promise');\n"
+            "const C=derived(this);\n"
+            "if(C===P)return rawThen(this,f,r);\n"
+            "const {promise,resolve,reject}=capability(C);\n"
+            "function react(fn,v,failed){\n"
+              "if(typeof fn!=='function'){if(failed)reject(v);else resolve(v);return;}\n"
+              "let result;\n"
+              "try{result=fn(v);}catch(e){reject(e);return;}\n"
+              "resolve(result);\n"
+            "}\n"
+            "rawThen(this,v=>react(f,v,false),e=>react(r,e,true));\n"
+            "return promise;\n"
+          "},\n"
+          "catch(f){return this.then(undefined,f);},\n"
+          "finally(f){\n"
+            "if(!object(this))throw new Type('Expected object');\n"
+            "const C=derived(this);\n"
+            "if(typeof f!=='function')return this.then(f,f);\n"
+            "return this.then(v=>resolveValue(C,f()).then(()=>v),e=>resolveValue(C,f()).then(()=>{throw e;}));\n"
+          "}\n"
+        "});\n"
+        "const get={get(){return this;}}.get;\n"
+        "def(get,'name',{value:'get [Symbol.species]',configurable:true});\n"
+        "def(P,species,{get:get,configurable:true});\n"
+        "def(P.prototype,Symbol.toStringTag,{value:'Promise',configurable:true});\n"
+        "})\n";
+    XjsVal factory;
+    if (xjs_eval(vm, prom_js, sizeof prom_js - 1, &factory) == XJS_OK) {
+        XjsVal helpers[] = { xjs_new_native_function(vm, fn_is_promise, NULL),
+                              xjs_new_native_function(vm, fn_is_constructor, NULL),
+                              xjs_new_native_function(vm, fn_then_raw, NULL) };
+        XjsVal result;
+        xjs_call(vm, factory, xjs_undefined(), 3, helpers, &result);
+    }
 
     /* console */
     XjsVal con = xjs_new_object_proto(vm, obj_proto);
