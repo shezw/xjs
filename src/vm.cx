@@ -246,6 +246,7 @@ pub struct VmIsolate {
     u32[11]              iterator_protos; // generators, matchAll, array, sync/async bases, Map, Set, String, wrapper, helper
     u32                  regexp_class = 0xFFFFFFFFu;
     void*?               regexp_driver = null;
+    RegexHistory*?       regexp_history = null;
     u32                  date_proto_obj = 0xFFFFFFFFu;
     u32                  promise_proto_obj = 0xFFFFFFFFu;
     u32                  global_obj = 0xFFFFFFFFu;
@@ -278,6 +279,7 @@ pub struct VmIsolate {
         self.host_vm = host_vm_ptr;
         self.heap.init_with_mem(mem_cfg);
         self.regexp_driver = xjs_rx_default();
+        self.regexp_history = null;
         self.regexp_class = NO_CLASS;
         self.templates = NO_PROTO;
         for (u32 i = 0; i < 11; i++) { self.iterator_protos[i] = NO_PROTO; }
@@ -394,6 +396,10 @@ pub struct VmIsolate {
     }
 
     fn destroy() {
+        if let hist = self.regexp_history {
+            self.heap.mem.free_sized(hist as <void*>, sizeof<RegexHistory>());
+            self.regexp_history = null;
+        }
         if let dtor = self.jit_destroy {
             dtor(self.jit_ctx);
         }
@@ -557,6 +563,10 @@ pub struct VmIsolate {
             if self.typed_kind_protos[i] != NO_PROTO { self.heap.gc_mark_val(val_obj(self.typed_kind_protos[i])); }
         }
         if self.regexp_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.regexp_proto_obj)); }
+        if let hist = self.regexp_history {
+            self.heap.gc_mark_val(hist->input);
+            self.heap.gc_mark_val(hist->subject);
+        }
         if self.reflect_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.reflect_obj)); }
         for (u32 i = 0; i < 11; i++) {
             if self.iterator_protos[i] != NO_PROTO { self.heap.gc_mark_val(val_obj(self.iterator_protos[i])); }
@@ -1483,48 +1493,94 @@ pub struct VmIsolate {
         return test ? val_bool(result != JS_NULL) : result;
     }
 
-    fn match_with_exec(JsVal re, JsVal input, bool search, bool global, bool unicode) -> JsVal {
-        if !global && !search { return self.exec_method(re, input, false); }
-        u32 oid = val_as_u32(re);
-        u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
-        if search {
-            JsVal old = self.heap.obj_get_prop_no_ic(oid, last);
-            self.heap.pin_val(old);
-            defer self.heap.unpin_val(old);
-            if !self.same_value(old, val_i32(0)) { self.set_prop_full(re, last, val_i32(0), self.reg_sp + 8, true); }
-            if self.has_exception { return JS_UNDEFINED; }
-            JsVal item = self.exec_method(re, input, false);
-            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-            if !self.same_value(old, self.heap.obj_get_prop_no_ic(oid, last)) {
-                self.set_prop_full(re, last, old, self.reg_sp + 8, true);
-            }
-            if self.has_exception || item == JS_NULL { return val_i32(-1); }
-            return self.get_prop_full(item, self.intern_key_bytes("index".ptr as <const u8*>, 5), self.reg_sp + 8);
+    fn regex_number(JsVal value) -> f64 {
+        f64 number = self.coerce_number(value);
+        if !(number > 0.0) { return 0.0; }
+        if number > 9007199254740991.0 { return 9007199254740991.0; }
+        return trunc(number);
+    }
+
+    fn regex_length(JsVal re, u32 key) -> f64 {
+        JsVal value = self.get_prop_full(re, key, self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return 0.0; }
+        return self.regex_number(value);
+    }
+
+    fn read_regex_flags(JsVal re) -> JsVal {
+        u32 key = self.intern_key_bytes("flags".ptr as <const u8*>, 5);
+        return self.coerce_string(self.get_prop_full(re, key, self.reg_sp + 8));
+    }
+
+    // The observable flags string can come from a getter. Look only for
+    // the flags the algorithm needs, without validating it as a pattern.
+    fn match_flags(JsVal flags) -> u32 {
+        const u8*? p = null; u32 n = 0;
+        self.get_str_slice(flags, &p, &n);
+        u32 bits = 0;
+        for (u32 i = 0; i < n; i++) {
+            if p[i] == 103 { bits |= 1; }
+            else if p[i] == 117 || p[i] == 118 { bits |= 16; }
+            else if p[i] == 121 { bits |= 32; }
         }
-        self.set_prop_full(re, last, val_i32(0), self.reg_sp + 8, true);
-        if self.has_exception { return JS_UNDEFINED; }
+        return bits;
+    }
+
+    fn regex_advance(JsVal recv, JsVal input, u32 last, bool unicode) {
+        f64 pos = self.regex_length(recv, last);
+        if self.has_exception || self.heap.mem.oom { return; }
+        u32 cp = unicode && pos < 4294967295.0 ? self.text_at(input, pos as <u32>, true) : 0;
+        f64 step = cp != UTF_END && cp > 65535 ? 2.0 : 1.0;
+        self.set_prop_full(recv, last, val_num(pos + step), self.reg_sp + 8, true);
+    }
+
+    fn regex_search(JsVal re, JsVal input) -> JsVal {
+        u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
+        JsVal old = self.get_prop_full(re, last, self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        self.heap.pin_val(old);
+        defer self.heap.unpin_val(old);
+        if !self.same_value(old, val_i32(0)) { self.set_prop_full(re, last, val_i32(0), self.reg_sp + 8, true); }
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        JsVal item = self.exec_method(re, input, false);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        self.heap.pin_val(item);
+        defer self.heap.unpin_val(item);
+        JsVal current = self.get_prop_full(re, last, self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if !self.same_value(old, current) { self.set_prop_full(re, last, old, self.reg_sp + 8, true); }
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if item == JS_NULL { return val_i32(-1); }
+        return self.get_prop_full(item, self.intern_key_bytes("index".ptr as <const u8*>, 5), self.reg_sp + 8);
+    }
+
+    fn regex_part(JsVal item) -> JsVal {
+        u32 zero = self.intern_key_bytes("0".ptr as <const u8*>, 1);
+        self.heap.pin_val(item);
+        defer self.heap.unpin_val(item);
+        return self.coerce_string(self.get_prop_full(item, zero, self.reg_sp + 8));
+    }
+
+    // @@match collects strings. @@replace must instead collect the result
+    // objects before calling any replacer, even for custom exec methods.
+    fn collect_regex(JsVal re, JsVal input, bool global, bool unicode, bool strings) -> JsVal {
+        if !global && strings { return self.exec_method(re, input, false); }
+        u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
+        if global { self.set_prop_full(re, last, val_i32(0), self.reg_sp + 8, true); }
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
         u32 out = self.heap.new_array(4);
         if self.heap.mem.oom { return JS_UNDEFINED; }
         self.heap.pin_val(val_arr(out));
         defer self.heap.unpin_val(val_arr(out));
-        u32 zero = self.intern_key_bytes("0".ptr as <const u8*>, 1);
-        while !self.heap.mem.oom && !self.has_exception && !self.has_error {
+        while self.iteration_poll() {
             JsVal item = self.exec_method(re, input, false);
             if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
             if item == JS_NULL { return self.heap.arrs[out].len == 0 ? JS_NULL : val_arr(out); }
-            JsVal part = self.coerce_string(self.get_prop_full(item, zero, self.reg_sp + 8));
+            if !strings { self.heap.arr_push(out, item); }
+            if !global { return val_arr(out); }
+            JsVal part = self.regex_part(item);
             if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-            self.heap.arr_push(out, part);
-            const u8*? p = null; u32 len = 0;
-            self.get_str_slice(part, &p, &len);
-            if len == 0 {
-                u32 pos = self.regex_index(oid, last);
-                if self.has_exception { return JS_UNDEFINED; }
-                self.get_str_slice(input, &p, &len);
-                u32 cp = unicode ? utf16_at(p as <const u8*>, len, pos, true) : 0;
-                u32 step = cp != UTF_END && cp > 65535 ? 2 : 1;
-                self.set_prop_full(re, last, val_num((pos + step) as <f64>), self.reg_sp + 8, true);
-            }
+            if strings { self.heap.arr_push(out, part); }
+            if !self.truthy(part) { self.regex_advance(re, input, last, unicode); }
         }
         return JS_UNDEFINED;
     }
@@ -1570,6 +1626,9 @@ pub struct VmIsolate {
             u32 until = rc == 1 ? subject.offset(1) : 0;
             self.set_prop_full(recv, last, val_i32(until as <i32>), self.reg_sp + 8, true);
             if self.has_exception { return JS_UNDEFINED; }
+        }
+        if rc == 1 && self.regexp_history != null {
+            self.regexp_history->update(input, &subject, code, ax->regexp_derived != 0);
         }
         if test { return val_bool(rc == 1); }
         if rc != 1 { return JS_NULL; }
@@ -1659,20 +1718,58 @@ pub struct VmIsolate {
         return val_obj(obj);
     }
 
+    fn regex_species(JsVal re) -> JsVal {
+        JsVal ctor = self.get_prop_full(re, self.intern_key_bytes("constructor".ptr as <const u8*>, 11), self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if ctor == JS_UNDEFINED { return val_class(self.regexp_class); }
+        if !self.object_like(ctor) { self.throw_type_error("Invalid constructor"); return JS_UNDEFINED; }
+        self.heap.pin_val(ctor);
+        JsVal species = self.get_prop_full(ctor, ATOM_SYM_BIT | SYM_SPECIES, self.reg_sp + 8);
+        self.heap.unpin_val(ctor);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if species == JS_NULL || species == JS_UNDEFINED { return val_class(self.regexp_class); }
+        if !self.is_constructor(species) { self.throw_type_error("Invalid RegExp species"); return JS_UNDEFINED; }
+        return species;
+    }
+
+    fn regex_clone(JsVal re, bool sticky, u32* bits, bool*? intrinsic = null) -> JsVal {
+        JsVal ctor = self.regex_species(re);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if intrinsic != null { *intrinsic = ctor == val_class(self.regexp_class); }
+        self.heap.pin_val(ctor);
+        defer self.heap.unpin_val(ctor);
+        JsVal flags = self.read_regex_flags(re);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        *bits = self.match_flags(flags);
+        if sticky && (*bits & 32u) == 0 {
+            flags = self.concat_strings(flags, val_local_str(self.heap.new_local_str("y".ptr as <const u8*>, 1)));
+            if self.heap.mem.oom { return JS_UNDEFINED; }
+        }
+        self.heap.pin_val(flags);
+        defer self.heap.unpin_val(flags);
+        JsVal[2] args;
+        args[0] = re; args[1] = flags;
+        return self.construct_value_at(ctor, &args[0], 2, self.reg_sp + 16);
+    }
+
     fn regex_iterator(JsVal re, JsVal input) -> JsVal {
+        u32 bits = 0;
+        JsVal clone_v = self.regex_clone(re, false, &bits);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        self.heap.pin_val(clone_v);
+        defer self.heap.unpin_val(clone_v);
         u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
-        u32 index = self.regex_index(val_as_u32(re), last);
+        f64 index = self.regex_length(re, last);
         if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-        JsObjectAux* ax = self.heap.objs[val_as_u32(re)].aux as <JsObjectAux*>;
-        JsVal clone_v = self.regex_create(ax->aux_val0, ax->aux_val1);
+        self.set_prop_full(clone_v, last, val_num(index), self.reg_sp + 8, true);
         if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-        self.heap.obj_set_prop_direct(val_as_u32(clone_v), last, val_i32(index as <i32>));
         u32 oid = self.heap.new_object_with_proto(self.iterator_proto(2));
         if self.heap.mem.oom { return JS_UNDEFINED; }
         self.heap.objs[oid].special_kind = OBJ_KIND_RE_ITER;
         if let it = self.heap.ensure_obj_aux(oid) {
             it->aux_val0 = clone_v;
             it->aux_val1 = input;
+            it->aux_f64 = bits as <f64>;
         }
         return val_obj(oid);
     }
@@ -1685,35 +1782,92 @@ pub struct VmIsolate {
         JsVal re = it->aux_val0;
         if re == JS_UNDEFINED { return self.iterator_result(JS_UNDEFINED, true); }
         JsVal input = it->aux_val1;
-        JsVal match = self.regex_exec(re, input, false);
+        u32 bits = it->aux_f64 as <u32>;
+        self.heap.pin_val(re);
+        self.heap.pin_val(input);
+        defer self.heap.unpin_val(re);
+        defer self.heap.unpin_val(input);
+        JsVal match = self.exec_method(re, input, false);
         if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-        if match == JS_NULL {
+        if match == JS_NULL || (bits & 1u) == 0 {
             it->aux_val0 = JS_UNDEFINED;
             it->aux_val1 = JS_UNDEFINED;
-            return self.iterator_result(JS_UNDEFINED, true);
+            return self.iterator_result(match == JS_NULL ? JS_UNDEFINED : match, match == JS_NULL);
         }
-        if (self.heap.objs[val_as_u32(re)].aux->aux_f64 as <u32> & 1u) == 0 {
-            it->aux_val0 = JS_UNDEFINED;
-            it->aux_val1 = JS_UNDEFINED;
-            return self.iterator_result(match, false);
+        self.heap.pin_val(match);
+        defer self.heap.unpin_val(match);
+        JsVal text = self.regex_part(match);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if !self.truthy(text) {
+            self.regex_advance(re, input, self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9), (bits & 16u) != 0);
         }
-        JsVal text = self.heap.arrs[val_as_u32(match)].get(0);
-        const u8*? p = null; u32 n = 0;
-        self.get_str_slice(text, &p, &n);
-        if n == 0 {
-            u32 oid = val_as_u32(re);
-            JsObjectAux* ax = self.heap.objs[oid].aux as <JsObjectAux*>;
-            u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
-            u32 pos = val_as_u32(self.heap.obj_get_prop_no_ic(oid, last));
-            u32 step = 1;
-            if ((ax->aux_f64 as <u32>) & 144u) != 0 {
-                self.get_str_slice(input, &p, &n);
-                u32 cp = utf16_at(p as <const u8*>, n, pos, true);
-                if cp != UTF_END && cp > 65535 { step = 2; }
-            }
-            self.heap.obj_set_prop_direct(oid, last, val_i32((pos + step) as <i32>));
-        }
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
         return self.iterator_result(match, false);
+    }
+
+    fn builtin_exec(JsVal re) -> bool {
+        if !self.is_regex(re) { return false; }
+        u32 oid = val_as_u32(re);
+        if self.heap.objs[oid].proto_obj != self.regexp_proto_obj { return false; }
+        u32 key = self.intern_key_bytes("exec".ptr as <const u8*>, 4);
+        if self.heap.obj_has_own_prop(oid, key) { return false; }
+        if let d = self.heap.obj_find_desc(self.regexp_proto_obj, key) {
+            if (d->flags & PROP_ACCESSOR) != 0 { return false; }
+        }
+        return self.heap.obj_get_prop_no_ic(self.regexp_proto_obj, key) == val_native_func(NATIVE_RE_EXEC);
+    }
+
+    fn split_captures(u32 out, JsVal item, u32 limit) -> bool {
+        self.heap.pin_val(item);
+        defer self.heap.unpin_val(item);
+        f64 n = self.regex_length(item, self.intern_key_bytes("length".ptr as <const u8*>, 6));
+        if self.has_exception || self.heap.mem.oom { return false; }
+        for (u32 i = 1; (i as <f64>) < n; i++) {
+            if !self.iteration_poll() { return false; }
+            JsVal value = self.get_prop_full(item, self.val_to_key_atom(val_u32(i)), self.reg_sp + 8);
+            if self.has_exception || self.heap.mem.oom { return false; }
+            self.heap.arr_push(out, value);
+            if self.heap.arrs[out].len >= limit { break; }
+        }
+        return !self.heap.mem.oom;
+    }
+
+    fn split_with_exec(JsVal input, JsVal re, u32 limit, bool unicode) -> JsVal {
+        u32 out = self.heap.new_array(4);
+        if self.heap.mem.oom { return JS_UNDEFINED; }
+        if limit == 0 { return val_arr(out); }
+        self.heap.pin_val(val_arr(out));
+        defer self.heap.unpin_val(val_arr(out));
+        RegexInput subject;
+        defer subject.release(&self.heap.mem);
+        if !self.prepare_input(&subject, null, input) { return JS_UNDEFINED; }
+        if subject.len == 0 {
+            if self.exec_method(re, input, false) == JS_NULL { self.heap.arr_push(out, input); }
+            return val_arr(out);
+        }
+        u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
+        u32 pos = 0; u32 prev = 0;
+        while pos < subject.len {
+            if !self.iteration_poll() { return JS_UNDEFINED; }
+            self.set_prop_full(re, last, val_u32(pos), self.reg_sp + 8, true);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            JsVal item = self.exec_method(re, input, false);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            if item == JS_NULL { pos = subject.advance(pos, unicode); continue; }
+            self.heap.pin_val(item);
+            f64 value = self.regex_length(re, last);
+            self.heap.unpin_val(item);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            u32 end = value >= (subject.len as <f64>) ? subject.len : value as <u32>;
+            if end == prev { pos = subject.advance(pos, unicode); continue; }
+            self.heap.arr_push(out, subject.slice(&self.heap, prev, pos));
+            if self.heap.arrs[out].len >= limit { return val_arr(out); }
+            if !self.split_captures(out, item, limit) { return JS_UNDEFINED; }
+            if self.heap.arrs[out].len >= limit { return val_arr(out); }
+            pos = end; prev = end;
+        }
+        self.heap.arr_push(out, subject.slice(&self.heap, prev, subject.len));
+        return val_arr(out);
     }
 
     fn regex_split(JsVal input, JsVal re, u32 limit) -> JsVal {
@@ -1728,7 +1882,11 @@ pub struct VmIsolate {
         defer subject.release(&self.heap.mem);
         if !self.prepare_input(&subject, code, input) { return JS_UNDEFINED; }
         if subject.len == 0 {
-            if self.run_pattern(&subject, code, 0) == 0 { self.heap.arr_push(out, input); }
+            i32 rc = self.run_pattern(&subject, code, 0);
+            if rc == 0 { self.heap.arr_push(out, input); }
+            else if rc == 1 && self.regexp_history != null {
+                self.regexp_history->update(input, &subject, code, ax->regexp_derived != 0);
+            }
             return val_arr(out);
         }
         u32 pos = 0;
@@ -1742,6 +1900,7 @@ pub struct VmIsolate {
                 pos = subject.advance(pos, unicode);
                 continue;
             }
+            if let hist = self.regexp_history { hist->update(input, &subject, code, ax->regexp_derived != 0); }
             u32 start = subject.offset(0);
             u32 end = subject.offset(1);
             if start == subject.len { break; }
@@ -1843,23 +2002,194 @@ pub struct VmIsolate {
         return true;
     }
 
+    fn append_match_text(JsonWriter* out, JsVal text) {
+        if text == JS_UNDEFINED { return; }
+        const u8*? p = null; u32 n = 0;
+        self.get_str_slice(text, &p, &n);
+        out->push_bytes(p as <const u8*>, n);
+    }
+
+    // GetSubstitution for an observable exec result. Captures may differ
+    // from input slices, and named groups may be a proxy or use accessors.
+    fn expand_replacement(JsonWriter* out, RegexInput* subject, u32 start, u32 end,
+                          u32 captures, JsVal groups, JsVal repl) {
+        const u8*? tpl = null; u32 n = 0;
+        self.get_str_slice(repl, &tpl, &n);
+        u32 count = self.heap.arrs[captures].len;
+        u32 i = 0;
+        while i < n && !self.heap.mem.oom {
+            u8 c = tpl[i]; i += 1;
+            if c != 36 || i == n { out->push_byte(c); continue; }
+            u8 next = tpl[i];
+            if next == 36 { out->push_byte(36); i += 1; continue; }
+            if next == 38 { self.append_match_text(out, self.heap.arrs[captures].get(0)); i += 1; continue; }
+            if next == 96 { subject->append(out, 0, start); i += 1; continue; }
+            if next == 39 { subject->append(out, end, subject->len); i += 1; continue; }
+            if next >= 48 && next <= 57 {
+                u32 group = (next - 48) as <u32>;
+                if i + 1 < n && tpl[i+1] >= 48 && tpl[i+1] <= 57 {
+                    u32 two = group * 10 + (tpl[i+1] as <u32>) - 48;
+                    if two > 0 && two < count { group = two; i += 1; }
+                }
+                if group > 0 && group < count {
+                    self.append_match_text(out, self.heap.arrs[captures].get(group));
+                    i += 1; continue;
+                }
+            } else if next == 60 && groups != JS_UNDEFINED {
+                u32 stop = i + 1;
+                while stop < n && tpl[stop] != 62 { stop += 1; }
+                if stop < n {
+                    // Interning or calling a getter can grow the atom pool
+                    // containing repl. Give the name independent storage.
+                    JsVal key = val_local_str(self.heap.new_local_str(&tpl[i+1], stop - i - 1));
+                    if self.heap.mem.oom { return; }
+                    JsVal part = self.get_prop_full(groups, self.val_to_key_atom(key), self.reg_sp + 8);
+                    if self.has_exception || self.heap.mem.oom { return; }
+                    if part != JS_UNDEFINED {
+                        JsVal text = self.coerce_string(part);
+                        if self.has_exception || self.heap.mem.oom { return; }
+                        self.append_match_text(out, text);
+                    }
+                    self.get_str_slice(repl, &tpl, &n);
+                    i = stop + 1; continue;
+                }
+            }
+            out->push_byte(36);
+        }
+    }
+
+    fn replace_result(JsonWriter* writer, RegexInput* subject, JsVal input, JsVal item,
+                      JsVal repl, bool callback, u32* prev) {
+        f64 length = self.regex_length(item, self.intern_key_bytes("length".ptr as <const u8*>, 6));
+        if self.has_exception || self.heap.mem.oom { return; }
+        JsVal matched = self.regex_part(item);
+        if self.has_exception || self.heap.mem.oom { return; }
+        u32 args = self.heap.new_array(4);
+        if self.heap.mem.oom { return; }
+        self.heap.pin_val(val_arr(args));
+        defer self.heap.unpin_val(val_arr(args));
+        self.heap.arr_push(args, matched);
+        f64 pos = self.regex_length(item, self.intern_key_bytes("index".ptr as <const u8*>, 5));
+        if self.has_exception || self.heap.mem.oom { return; }
+        u32 at = pos >= (subject->len as <f64>) ? subject->len : pos as <u32>;
+        u32 len = self.text_units(matched);
+        u32 end = len > subject->len - at ? subject->len : at + len;
+        for (u32 j = 1; (j as <f64>) < length; j++) {
+            if !self.iteration_poll() { return; }
+            JsVal cap = self.get_prop_full(item, self.val_to_key_atom(val_u32(j)), self.reg_sp + 8);
+            if self.has_exception || self.heap.mem.oom { return; }
+            if cap != JS_UNDEFINED { cap = self.coerce_string(cap); }
+            if self.has_exception || self.heap.mem.oom { return; }
+            self.heap.arr_push(args, cap);
+            if j == 0xFFFFFFFEu { self.heap.mem.oom = true; return; }
+        }
+        JsVal groups = self.get_prop_full(item, self.intern_key_bytes("groups".ptr as <const u8*>, 6), self.reg_sp + 8);
+        if self.has_exception || self.heap.mem.oom { return; }
+        // Overlaps still perform the observable work of substitution.
+        u32 before = writer->len;
+        if at >= *prev { subject->append(writer, *prev, at); }
+        if callback {
+            self.heap.arr_push(args, val_u32(at));
+            self.heap.arr_push(args, input);
+            if groups != JS_UNDEFINED { self.heap.arr_push(args, groups); }
+            if self.heap.mem.oom { return; }
+            u32 argc = self.heap.arrs[args].len;
+            if argc > 255 {
+                self.exception_val = self.named_error("RangeError", "Too many replacement arguments");
+                self.has_exception = true; return;
+            }
+            JsVal text = self.call_value_at(repl, JS_UNDEFINED, self.heap.arrs[args].data as <const JsVal*>, argc as <u8>, self.reg_sp + 16);
+            text = self.coerce_string(text);
+            if self.has_exception || self.heap.mem.oom { return; }
+            self.append_match_text(writer, text);
+        } else {
+            if groups != JS_UNDEFINED { groups = self.to_object(groups); }
+            if self.has_exception || self.heap.mem.oom { return; }
+            self.heap.pin_val(groups);
+            self.expand_replacement(writer, subject, at, end, args, groups, repl);
+            self.heap.unpin_val(groups);
+        }
+        if at >= *prev { *prev = end; }
+        else { writer->len = before; }
+    }
+
+    fn replace_with_exec(JsVal re, JsVal input, JsVal repl, bool callback, u32 bits) -> JsVal {
+        JsVal results = self.collect_regex(re, input, (bits & 1u) != 0, (bits & 16u) != 0, false);
+        if self.has_exception || self.heap.mem.oom || !val_is_arr(results) { return input; }
+        self.heap.pin_val(results);
+        defer self.heap.unpin_val(results);
+        RegexInput subject;
+        defer subject.release(&self.heap.mem);
+        if !self.prepare_input(&subject, null, input) { return JS_UNDEFINED; }
+        JsonWriter writer;
+        writer.init(&self.heap.mem, 64);
+        defer writer.release();
+        u32 previous = 0;
+        u32 aid = val_as_u32(results);
+        for (u32 i = 0; i < self.heap.arrs[aid].len; i++) {
+            if !self.iteration_poll() { return JS_UNDEFINED; }
+            JsVal item = self.heap.arrs[aid].get(i);
+            self.replace_result(&writer, &subject, input, item, repl, callback, &previous);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        }
+        subject.append(&writer, previous, subject.len);
+        if !self.heap.mem.oom { writer.len = utf8_pair_surrogates(writer.buf as <u8*>, writer.len); }
+        return writer.finish(&self.heap);
+    }
+
     fn pattern_method(u32 symbol, JsVal re, const JsVal* args, u8 argc) -> JsVal {
-        if !self.is_regex(re) { self.throw_type_error("Expected a RegExp receiver"); return JS_UNDEFINED; }
+        if !self.object_like(re) { self.throw_type_error("Expected a RegExp receiver"); return JS_UNDEFINED; }
         JsVal input = self.coerce_string(argc == 0 ? JS_UNDEFINED : args[0]);
         if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-        JsVal[2] params;
-        params[0] = re;
-        params[1] = argc > 1 ? args[1] : JS_UNDEFINED;
+        self.heap.pin_val(input);
+        defer self.heap.unpin_val(input);
+        if symbol == SYM_SEARCH { return self.regex_search(re, input); }
+        if symbol == SYM_MATCH_ALL { return self.regex_iterator(re, input); }
+        JsVal extra = argc > 1 ? args[1] : JS_UNDEFINED;
+        u32 bits = 0;
         if symbol == SYM_SPLIT {
-            self.heap.pin_val(input);
-            defer self.heap.unpin_val(input);
-            u32 limit = params[1] == JS_UNDEFINED ? UTF_END : val_to_i32(val_num(self.coerce_number(params[1]))) as <u32>;
+            bool builtin = false;
+            JsVal splitter = self.regex_clone(re, true, &bits, &builtin);
             if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-            return self.regex_split(input, re, limit);
+            self.heap.pin_val(splitter);
+            defer self.heap.unpin_val(splitter);
+            u32 limit = extra == JS_UNDEFINED ? UTF_END : val_to_i32(val_num(self.coerce_number(extra))) as <u32>;
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            if builtin && self.builtin_exec(splitter) { return self.regex_split(input, splitter, limit); }
+            return self.split_with_exec(input, splitter, limit, (bits & 16u) != 0);
         }
-        u32 id = symbol == SYM_MATCH ? NATIVE_STR_MATCH : (symbol == SYM_SEARCH ? NATIVE_STR_SEARCH :
-            (symbol == SYM_REPLACE ? NATIVE_STR_REPLACE : NATIVE_STR_MATCH_ALL));
-        return self.string_pattern(id, input, &params[0], 2, true);
+        bool replace = symbol == SYM_REPLACE;
+        bool callback = replace && self.callable(extra);
+        if replace && !callback {
+            extra = self.coerce_string(extra);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        }
+        self.heap.pin_val(extra);
+        defer self.heap.unpin_val(extra);
+        JsVal flags = self.read_regex_flags(re);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        bits = self.match_flags(flags);
+        bool global = (bits & 1u) != 0;
+        bool unicode = (bits & 16u) != 0;
+        // The span-based matcher remains valid only for intrinsic exec
+        // with the original flags and no observable lastIndex coercion.
+        bool fast = self.builtin_exec(re);
+        if fast {
+            u32 oid = val_as_u32(re);
+            u32 actual = self.heap.objs[oid].aux->aux_f64 as <u32>;
+            fast = global == ((actual & 1u) != 0) && unicode == ((actual & 144u) != 0);
+            if fast && !global {
+                u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
+                fast = val_is_i32(self.heap.obj_get_prop_no_ic(oid, last));
+            }
+        }
+        if !replace && (!global || !fast) { return self.collect_regex(re, input, global, unicode, true); }
+        if replace && (!fast || (callback && global && self.regexp_history != null)) {
+            return self.replace_with_exec(re, input, extra, callback, bits);
+        }
+        JsVal[2] params;
+        params[0] = re; params[1] = extra;
+        return self.string_pattern(symbol == SYM_MATCH ? NATIVE_STR_MATCH : NATIVE_STR_REPLACE, input, &params[0], 2, true);
     }
 
     fn string_pattern(u32 id, JsVal recv, const JsVal* args, u8 argc, bool direct = false) -> JsVal {
@@ -1906,17 +2236,8 @@ pub struct VmIsolate {
             JsObjectAux* ax = self.heap.objs[val_as_u32(pat)].aux as <JsObjectAux*>;
             bits = ax->aux_f64 as <u32>;
             global = (bits & 1u) != 0;
-            if id == NATIVE_STR_MATCH || id == NATIVE_STR_SEARCH {
-                u32 exec_key = self.intern_key_bytes("exec".ptr as <const u8*>, 4);
-                if self.heap.obj_has_own_prop(val_as_u32(pat), exec_key) ||
-                    self.heap.obj_get_prop_no_ic(self.regexp_proto_obj, exec_key) != val_native_func(NATIVE_RE_EXEC) {
-                    return self.match_with_exec(pat, input, id == NATIVE_STR_SEARCH, global, (bits & 144u) != 0);
-                }
-            }
             code = ax->exotic_ctx;
             if xjs_rx_available() == 0 || code == null { self.throw_type_error("RegExp engine not linked"); return JS_UNDEFINED; }
-            if id == NATIVE_STR_MATCH_ALL { return self.regex_iterator(pat, input); }
-            if id == NATIVE_STR_MATCH && !global { return self.regex_exec(pat, input, false); }
         }
         xjs_rx_retain(code);
         defer xjs_rx_release(code);
@@ -1924,13 +2245,13 @@ pub struct VmIsolate {
         bool sticky = (bits & 32u) != 0;
         JsVal repl = replace && argc > 1 ? args[1] : JS_UNDEFINED;
         bool callback = replace && self.callable(repl);
-        if replace && !callback {
+        if replace && !callback && !direct {
             repl = self.coerce_string(repl);
             if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
         }
         u32 last = self.intern_key_bytes("lastIndex".ptr as <const u8*>, 9);
         u32 pos = 0;
-        if code != null && id != NATIVE_STR_SEARCH {
+        if code != null {
             if global {
                 self.set_prop_full(pat, last, val_i32(0), self.reg_sp + 8, true);
                 if self.has_exception { return JS_UNDEFINED; }
@@ -1945,23 +2266,6 @@ pub struct VmIsolate {
         RegexInput subject;
         defer subject.release(&self.heap.mem);
         if !self.prepare_input(&subject, code, input) { return JS_UNDEFINED; }
-        if id == NATIVE_STR_SEARCH {
-            JsVal old = self.heap.obj_get_prop_no_ic(val_as_u32(pat), last);
-            if !self.same_value(old, val_i32(0)) {
-                self.set_prop_full(pat, last, val_i32(0), self.reg_sp + 8, true);
-                if self.has_exception { return JS_UNDEFINED; }
-            }
-            i32 rc = self.run_pattern(&subject, code as <void*>, 0);
-            if rc < 0 { return JS_UNDEFINED; }
-            if global || sticky {
-                self.set_prop_full(pat, last, val_i32(rc == 1 ? subject.offset(1) as <i32> : 0), self.reg_sp + 8, true);
-                if self.has_exception { return JS_UNDEFINED; }
-            }
-            if !self.same_value(old, self.heap.obj_get_prop_no_ic(val_as_u32(pat), last)) {
-                self.set_prop_full(pat, last, old, self.reg_sp + 8, true);
-            }
-            return val_i32(rc == 1 ? subject.offset(0) as <i32> : -1);
-        }
         RegexInput needle;
         defer needle.release(&self.heap.mem);
         if code == null && !self.prepare_input(&needle, null, pat) { return JS_UNDEFINED; }
@@ -1984,6 +2288,10 @@ pub struct VmIsolate {
             } else {
                 start = subject.find(&needle, pos);
                 if start != UTF_END { end = start + needle.len; }
+            }
+            if start != UTF_END && code != null && self.regexp_history != null {
+                bool derived = self.heap.objs[val_as_u32(pat)].aux->regexp_derived != 0;
+                self.regexp_history->update(input, &subject, code as <void*>, derived);
             }
             if start == UTF_END { break; }
             if replace {

@@ -99,6 +99,30 @@ done:
     return result;
 }
 
+static XjsVal regexp_static(XjsVm *vm, void *data, XjsVal receiver, int argc, const XjsVal *argv) {
+    return xjs_regexp_static(vm, receiver, (uint32_t)(uintptr_t)data, argc ? argv[0] : xjs_undefined());
+}
+
+static void install_regexp_statics(XjsVm *vm, XjsVal ctor) {
+    static const struct { const char *name; uintptr_t slot; } fields[] = {
+        {"input", 0}, {"$_", 0}, {"$1", 1}, {"$2", 2}, {"$3", 3}, {"$4", 4}, {"$5", 5},
+        {"$6", 6}, {"$7", 7}, {"$8", 8}, {"$9", 9}, {"lastParen", 10}, {"$+", 10},
+        {"lastMatch", 11}, {"$&", 11}, {"leftContext", 12}, {"$`", 12}, {"rightContext", 13}, {"$'", 13}
+    };
+    for (size_t i = 0; i < sizeof(fields)/sizeof(fields[0]); i++) {
+        char label[24];
+        snprintf(label, sizeof(label), "get %s", fields[i].name);
+        XjsVal get = xjs_native_info(vm, xjs_new_native_function(vm, regexp_static, (void *)fields[i].slot), label, 0);
+        XjsVal set = xjs_undefined();
+        if (!fields[i].slot) {
+            label[0] = 's';
+            set = xjs_native_info(vm, xjs_new_native_function(vm, regexp_static, (void *)14), label, 1);
+        }
+        xjs_obj_define_prop(vm, ctor, mk_str(vm, fields[i].name), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                            xjs_undefined(), get, set);
+    }
+}
+
 /* ─── ArrayBuffer, DataView, All 11 TypedArrays ─────────────────────────── */
 
 /* The shared %TypedArray%.prototype accessors must also work when
@@ -378,6 +402,7 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     XjsVal re_ctor = xjs_install_regexp_driver(vm, xjs_rx_default());
     xjs_set_proto(vm, xjs_class_get_proto(vm, re_ctor), obj_proto);
     xjs_install_species(vm, re_ctor);
+    install_regexp_statics(vm, re_ctor);
     xjs_set_builtin_global(vm, "RegExp", re_ctor);
 
     /* ArrayBuffer & SharedArrayBuffer */

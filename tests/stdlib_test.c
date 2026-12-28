@@ -695,6 +695,30 @@ int main(void) {
         "return Reflect.construct(RegExp,[old],nt).source+'|'+old.source;})()",
         "q|z");
 
+    run_check(vm, "RegExp static contexts, aliases and invalidation",
+        "(function(){/(x)(y)/.test('😀xyz');collectNow();"
+        "const first=[RegExp.input,RegExp.$1,RegExp.$2,RegExp.lastMatch,RegExp.lastParen,"
+        "RegExp.leftContext,RegExp.rightContext].join('|');"
+        "RegExp.$_={toString(){collectNow();return 'new';}};let saved=RegExp.input+'|'+RegExp.$1;"
+        "class RX extends RegExp{} new RX('a').exec('ab');"
+        "try{RegExp.$1;return 'bad';}catch(e){if(!(e instanceof TypeError))return 'not TypeError';}"
+        "'aabb'.match(/(a|b)/g);return first+'|'+saved+'|'+RegExp.$1+'|'+RegExp.leftContext;})()",
+        "😀xyz|x|y|xy|y|😀|z|new|x|b|aab");
+
+    run_check(vm, "RegExp replacement ordered getters and GC",
+        "(function(){let r=/x/,log='';r.exec=function(){"
+        "return {get length(){log+='l';collectNow();return 2;},get 0(){log+='m';return 'X';},"
+        "get index(){log+='i';return 1;},get 1(){log+='c';collectNow();return 42;},"
+        "get groups(){log+='g';return {get n(){log+='n';collectNow();return 'Y';}};}};};"
+        "let s='abc'.replace(r,'$<n>/$1/$&');return [s,log].join('|');})()",
+        "aY/42/Xc|lmicgn");
+
+    run_check(vm, "RegExp source escapes actual line terminators",
+        "(function(){let seq=['\\n','\\r','\\u2028','\\u2029'];let result='';"
+        "for(const x of seq){const a=new RegExp('\\\\'+x);"
+        "result+=a.source===new RegExp(x).source&&a.test(x)?'y':'n';}return result;})()",
+        "yyyy");
+
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"
         "var st = new Set([1, 2, 2, 3]);"

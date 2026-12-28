@@ -17,6 +17,29 @@ from semantics import main
 
 
 CASES = {
+    "regexp-replacement-observable": (r"""
+        const r=/./g;let n=0,log='';
+        r.exec=function(){log+='e';if(n===2)return null;return {length:2,0:'x',1:n,index:2*n++,groups:{name:'N'}};};
+        const a='abc'.replace(r,(s,c,i,input,g)=>{log+='r';return c+g.name+i;});
+        console.log(a,log);
+        n=0;console.log('abc'.replace(r,'$<name>:$1:$&'));
+    """, "0N0b1N2 eeerr\nN:0:xbN:1:x"),
+    "regexp-species-split": (r"""
+        const r=/a/u;let log='';
+        r.constructor={[Symbol.species]:function(x,f){log+=(x===r)+':'+f;return /b/y;}};
+        console.log('abc'.split(r).join(','),log);
+        const x=/x/g;x.lastIndex=1;
+        x.constructor={[Symbol.species]:function(a,f){return /b/g;}};
+        const it='abb'.matchAll(x);
+        console.log(it.next().value.index,it.next().value.index,it.next().done,x.lastIndex);
+    """, "a,c true:uy\n1 2 true 1"),
+    "regexp-generic": (r"""
+        let n=0;
+        const r={flags:'gu',lastIndex:8,exec(){if(n++===2)return null;return {0:'',index:3,length:1};}};
+        console.log(RegExp.prototype[Symbol.match].call(r,'😀b').length,r.lastIndex);
+        r.exec=function(){this.lastIndex=5;return {index:'hit'};};
+        console.log(RegExp.prototype[Symbol.search].call(r,'a'),r.lastIndex);
+    """, "2 3\nhit 3"),
     "regexp-recompile": (r"""
         const re=/(a)/g;
         const value='aa'.replace(re, (s,x)=>{re.compile('b','i');return x+'!';});

@@ -94,6 +94,7 @@ XjsVal xjs_define_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal desc, bool 
 
 /* RegExp helpers used by String.prototype.{match, matchAll, replace, replaceAll, search, split}. */
 XjsVal xjs_install_regexp_driver(XjsVm *vm, void *driver);
+XjsVal xjs_regexp_static(XjsVm *vm, XjsVal receiver, uint32_t slot, XjsVal value);
 XjsVal xjs_regexp_create(XjsVm *vm, const char *pat, size_t pat_len, const char *flags, size_t flags_len);
 XjsVal xjs_regexp_exec(XjsVm *vm, XjsVal re_obj, XjsVal str_val);
 bool   xjs_regexp_test(XjsVm *vm, XjsVal re_obj, XjsVal str_val);

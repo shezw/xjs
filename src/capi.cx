@@ -12,6 +12,7 @@ import bytecode;
 import mem;
 import heap;
 import json;
+import regexp;
 import compiler;
 import vm;
 import jit_arm64;
@@ -1834,7 +1835,44 @@ pub fn xjs_install_regexp_driver(XjsVm*? vm_opt, void*? driver) -> XjsVal {
     if vm_opt == null || driver == null { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     vm->iso.regexp_driver = driver;
+    if vm->iso.regexp_history == null {
+        if let storage = vm->iso.heap.mem.zalloc(sizeof<RegexHistory>()) {
+            RegexHistory* hist = storage as <RegexHistory*>;
+            hist->input = JS_UNDEFINED; hist->subject = JS_UNDEFINED;
+            vm->iso.regexp_history = hist;
+        } else { return JS_UNDEFINED; }
+    }
     return vm->iso.ensure_regexp();
+}
+
+pub fn xjs_regexp_static(XjsVm*? vm_opt, XjsVal receiver, u32 slot, XjsVal value) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    if receiver != val_class(iso->regexp_class) || iso->regexp_history == null || slot > 14 {
+        iso->throw_type_error("Expected the RegExp constructor"); return JS_UNDEFINED;
+    }
+    RegexHistory* hist = iso->regexp_history as <RegexHistory*>;
+    if slot == 14 {
+        JsVal text = iso->coerce_string(value);
+        if !iso->has_exception && !iso->heap.mem.oom { hist->input = text; }
+        return JS_UNDEFINED;
+    }
+    JsVal text = slot == 0 ? hist->input : hist->subject;
+    if text == JS_NULL { iso->throw_type_error("RegExp statics unavailable after a subclass match"); return JS_UNDEFINED; }
+    if text == JS_UNDEFINED { return val_local_str(iso->heap.new_local_str("".ptr as <const u8*>, 0)); }
+    if slot == 0 { return text; }
+    u32 i = slot >= 11 ? 0 : slot;
+    u32 start = slot == 12 ? 0 : (slot == 13 ? hist->end[0] : hist->start[i]);
+    u32 end = slot == 12 ? hist->start[0] : (slot == 13 ? iso->text_units(text) : hist->end[i]);
+    if start == UTF_END || end <= start {
+        return val_local_str(iso->heap.new_local_str("".ptr as <const u8*>, 0));
+    }
+    if start == 0 && end == iso->text_units(text) { return text; }
+    const u8*? p = null; u32 n = 0;
+    iso->get_str_slice(text, &p, &n);
+    if iso->heap.mem.oom { return JS_UNDEFINED; }
+    return iso->str_slice(p as <const u8*>, n, start, end);
 }
 
 pub fn xjs_regexp_create(XjsVm*? vm_opt, const char*? pat, usize plen, const char*? flags, usize flen) -> XjsVal {

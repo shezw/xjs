@@ -168,6 +168,31 @@ pub struct RegexInput {
     }
 }
 
+// The standard library exposes the Annex B statics. Keep UTF-16 offsets
+// instead of copying the subject and both contexts after every match.
+pub struct RegexHistory {
+    JsVal input = JS_UNDEFINED;
+    JsVal subject = JS_UNDEFINED;
+    u32[11] start;
+    u32[11] end;
+
+    fn update(JsVal text, RegexInput* match, void* code, bool derived) {
+        if derived {
+            self.input = JS_NULL;
+            self.subject = JS_NULL;
+            return;
+        }
+        self.input = text;
+        self.subject = text;
+        u32 count = xjs_rx_count(code);
+        for (u32 i = 0; i < 11; i++) {
+            u32 k = i == 10 && count > 1 ? count - 1 : i;
+            self.start[i] = k < count ? match->offset(2*k) : UTF_END;
+            self.end[i] = k < count ? match->offset(2*k+1) : UTF_END;
+        }
+    }
+}
+
 // Escape a literal fragment, including the first alphanumeric when it
 // could become part of a preceding decimal or hexadecimal escape.
 pub fn regex_escape(IsolateHeap* heap, const u8* text, u32 length) -> JsVal {
@@ -196,6 +221,11 @@ pub fn regex_escape(IsolateHeap* heap, const u8* text, u32 length) -> JsVal {
     return out.finish(heap);
 }
 
+priv fn regex_source_break(const u8* p, u32 len, u32 i) -> bool {
+    return p[i] == 10 || p[i] == 13 ||
+           (i + 2 < len && p[i] == 0xE2u && p[i+1] == 0x80u && (p[i+2] == 0xA8u || p[i+2] == 0xA9u));
+}
+
 // The original pattern stays intact for matching. Escape only its public
 // source representation so new RegExp("a/b").toString() is a valid literal.
 pub fn regex_source(IsolateHeap* heap, JsVal raw, const u8* p, u32 len) -> JsVal {
@@ -203,7 +233,10 @@ pub fn regex_source(IsolateHeap* heap, JsVal raw, const u8* p, u32 len) -> JsVal
     u32 extra = 0;
     bool in_set = false;
     for (u32 i = 0; i < len; i++) {
-        if p[i] == 92 { i += 1; continue; }
+        if p[i] == 92 {
+            if i + 1 < len && !regex_source_break(p, len, i+1) { i += 1; }
+            continue;
+        }
         if p[i] == 91 { in_set = true; }
         if p[i] == 93 { in_set = false; }
         if (p[i] == 47 && !in_set) || p[i] == 10 || p[i] == 13 { extra += 1; }
@@ -218,7 +251,12 @@ pub fn regex_source(IsolateHeap* heap, JsVal raw, const u8* p, u32 len) -> JsVal
         in_set = false;
         for (u32 i = 0; i < len; i++) {
             u8 c = p[i];
-            if c == 92 && i + 1 < len { buf[off++] = c; i += 1; buf[off++] = p[i]; continue; }
+            if c == 92 && i + 1 < len {
+                // A backslash before an actual line terminator is already
+                // supplied by the normalized escape in the next iteration.
+                if !regex_source_break(p, len, i+1) { buf[off++] = c; i += 1; buf[off++] = p[i]; }
+                continue;
+            }
             if c == 91 { in_set = true; }
             if c == 93 { in_set = false; }
             if c == 47 && !in_set { buf[off++] = 92; }
