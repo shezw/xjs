@@ -326,6 +326,9 @@ pub fn xjs_arr_push(XjsVm*? vm_opt, XjsVal arr, XjsVal val) -> bool {
     u32 aid = val_as_u32(arr);
     if aid >= vm->iso.heap.arrs_len { return false; }
     if vm->iso.heap.arrs[aid].len == FREE_NONE { return false; }
+    if vm->iso.heap.arrs[aid].indexed_props != 0 || vm->iso.heap.arrs[aid].fixed_length != 0 {
+        return xjs_arr_set(vm_opt, arr, vm->iso.heap.arrs[aid].len, val);
+    }
     vm->iso.heap.arr_push(aid, val);
     return !vm->iso.heap.mem.oom;
 }
@@ -370,6 +373,18 @@ pub fn xjs_set_global(XjsVm*? vm_opt, const char*? name, XjsVal val) -> bool {
         vm->iso.heap.obj_set_prop_direct(vm->iso.global_obj, atom, val);
     }
     return true;
+}
+
+pub fn xjs_set_builtin_global(XjsVm*? vm_opt, const char*? name, XjsVal val) {
+    if !xjs_set_global(vm_opt, name, val) { return; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    if vm->iso.global_obj == NO_PROTO { return; }
+    const char* s = name as <const char*>;
+    u32 atom = vm->mod.intern_atom(s as <const u8*>, strlen(s) as <u32>);
+    u8 flags = PROP_WRITABLE | PROP_CONFIGURABLE;
+    if strcmp(s, "NaN") == 0 || strcmp(s, "Infinity") == 0 || strcmp(s, "undefined") == 0 { flags = 0; }
+    _ = xjs_obj_define_prop(vm_opt, val_obj(vm->iso.global_obj), val_shared_str(atom), flags,
+                            val, JS_UNDEFINED, JS_UNDEFINED);
 }
 
 pub fn xjs_get_global(XjsVm*? vm_opt, const char*? name) -> XjsVal {
@@ -613,8 +628,7 @@ pub fn xjs_obj_set_val(XjsVm*? vm_opt, XjsVal obj, XjsVal key, XjsVal val) -> bo
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     if val_is_arr(obj) && val_is_i32(key) {
         i32 idx = val_as_i32(key);
-        if idx >= 0 { vm->iso.heap.arr_set(val_as_u32(obj), idx as <u32>, val); return !vm->iso.heap.mem.oom; }
-        return false;
+        if idx >= 0 { return xjs_arr_set(vm_opt, obj, idx as <u32>, val); }
     }
     if val_is_typed(obj) && val_is_i32(key) && vm->iso.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
         i32 idx = val_as_i32(key);
@@ -750,9 +764,18 @@ pub fn xjs_obj_define_prop(XjsVm*? vm_opt, XjsVal obj, XjsVal key, u8 flags, Xjs
     u32 oid = NO_PROTO;
     if val_is_obj(obj) { oid = val_as_u32(obj); }
     else if val_is_class(obj) { oid = vm->iso.heap.classes[val_as_u32(obj) & (~FUNC_CLASS_BIT)].static_obj; }
-    else if val_is_func(obj) || val_is_promise(obj) { oid = vm->iso.property_object(obj, true); }
+    else if vm->iso.object_like(obj) { oid = vm->iso.property_object(obj, true); }
     if oid == NO_PROTO || oid >= vm->iso.heap.objs_len { return false; }
-    u32 ka = vm->iso.val_to_key_atom(key);
+    u32 ka = vm->iso.property_key(key);
+    if vm->iso.has_exception || vm->iso.heap.mem.oom { return false; }
+    if val_is_arr(obj) || val_is_typed(obj) || vm->iso.heap.objs[oid].integrity != INTEGRITY_OPEN || vm->iso.is_proxy(obj) {
+        JsVal[6] fields;
+        fields[0] = val_bool((flags & PROP_ENUMERABLE) != 0);
+        fields[1] = val_bool((flags & PROP_CONFIGURABLE) != 0);
+        fields[2] = val; fields[3] = val_bool((flags & PROP_WRITABLE) != 0);
+        fields[4] = getter; fields[5] = setter;
+        return vm->iso.define_fields(obj, ka, (flags & PROP_ACCESSOR) != 0 ? 51 : 15, &fields[0], true) == JS_TRUE;
+    }
     // Ensure shape slot exists
     JsObject* o = &vm->iso.heap.objs[oid];
     i32 sl = vm->iso.heap.shape_lookup(o->shape_id, ka);
@@ -811,7 +834,7 @@ pub fn xjs_obj_get_desc(XjsVm*? vm_opt, XjsVal obj, XjsVal key, u8*? out_flags, 
         if aid >= vm->iso.heap.arrs_len { return false; }
         oid = vm->iso.heap.arrs[aid].prop_obj;
     }
-    if !val_is_arr(obj) && !val_is_typed(obj) && oid >= vm->iso.heap.objs_len { return false; }
+    if !val_is_arr(obj) && !val_is_typed(obj) && !val_is_str(obj) && oid >= vm->iso.heap.objs_len { return false; }
     JsPropDesc attr; JsVal value = JS_UNDEFINED;
     if !vm->iso.read_own_descriptor(obj, oid, ka, &attr, &value) { return false; }
     if let of = out_flags { *of = attr.flags; }
@@ -875,6 +898,18 @@ pub fn xjs_obj_own_keys(XjsVm*? vm_opt, XjsVal obj, u8 include_non_enum, u8 incl
 
     vm->iso.append_own_keys(out_id, oid, include_non_enum != 0, include_symbols);
     return val_arr(out_id);
+}
+
+pub fn xjs_obj_seal(XjsVm*? vm_opt, XjsVal obj) {
+    if vm_opt == null { return; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    vm->iso.restrict_object(obj, false, true);
+}
+
+pub fn xjs_obj_is_sealed(XjsVm*? vm_opt, XjsVal obj) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.is_frozen(obj, true);
 }
 
 pub fn xjs_obj_freeze(XjsVm*? vm_opt, XjsVal obj) {
@@ -1130,6 +1165,66 @@ pub fn xjs_iterator_builtin(u8 mode) -> XjsVal {
 }
 pub fn xjs_symbol_builtin() -> XjsVal { return val_native_func(NATIVE_SYMBOL); }
 
+pub fn xjs_to_property_key(XjsVm*? vm_opt, XjsVal key) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    u32 atom = vm->iso.property_key(key);
+    if vm->iso.has_exception || vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    return vm->iso.key_atom_to_val(atom);
+}
+
+// ObjectDefineProperties must convert every descriptor before defining
+// the first property. A getter on a later entry can invalidate the list.
+pub fn xjs_define_properties(XjsVm*? vm_opt, XjsVal obj, XjsVal props) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    if !iso->object_like(obj) || props == JS_NULL || props == JS_UNDEFINED {
+        iso->throw_type_error("Expected a target and property descriptors"); return JS_UNDEFINED;
+    }
+    u32 root = iso->reg_sp;
+    if root + 32 >= VM_REG_STACK_SIZE { iso->has_error = true; return JS_UNDEFINED; }
+    defer iso->restore_reg_sp(root);
+    JsVal* r = &iso->regs[root];
+    r[0] = obj; r[1] = props;
+    iso->reg_sp = root + 2;
+    r[2] = xjs_obj_own_keys(vm_opt, props, 1, 1);
+    if iso->has_exception || iso->heap.mem.oom || !val_is_arr(r[2]) { return JS_UNDEFINED; }
+    u32 keys = val_as_u32(r[2]);
+    u32 list = iso->heap.new_array(8);
+    if iso->heap.mem.oom { return JS_UNDEFINED; }
+    r[3] = val_arr(list);
+    iso->reg_sp = root + 4;
+    for (u32 i = 0; i < iso->heap.arrs[keys].len; i++) {
+        JsVal key = iso->heap.arrs[keys].get(i);
+        u8 flags = 0;
+        bool own = xjs_obj_get_desc(vm_opt, props, key, &flags, null, null, null);
+        if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+        if !own || (flags & PROP_ENUMERABLE) == 0 { continue; }
+        r[4] = xjs_obj_get_val(vm_opt, props, key);
+        if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+        if !iso->object_like(r[4]) { iso->throw_type_error("Expected a property descriptor"); return JS_UNDEFINED; }
+        iso->reg_sp = root + 5;
+        u32 present = iso->descriptor_fields(r[4]);
+        if iso->has_exception || iso->has_error || iso->heap.mem.oom { return JS_UNDEFINED; }
+        iso->heap.arr_push(list, key);
+        iso->heap.arr_push(list, val_i32(present as <i32>));
+        for (u32 j = 0; j < 6; j++) { iso->heap.arr_push(list, r[5 + j]); }
+        iso->reg_sp = root + 4;
+        if iso->heap.mem.oom { return JS_UNDEFINED; }
+    }
+    for (u32 i = 0; i < iso->heap.arrs[list].len; i += 8) {
+        JsArray* data = &iso->heap.arrs[list];
+        u32 atom = iso->val_to_key_atom(data->get(i));
+        u32 present = val_as_u32(data->get(i + 1));
+        for (u32 j = 0; j < 6; j++) { r[4 + j] = data->get(i + 2 + j); }
+        iso->reg_sp = root + 10;
+        _ = iso->define_fields(obj, atom, present, &r[4], false);
+        if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    }
+    return obj;
+}
+
 pub fn xjs_define_property(XjsVm*? vm_opt, XjsVal obj, XjsVal key, XjsVal desc, bool reflect) -> XjsVal {
     if vm_opt == null { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
@@ -1164,6 +1259,10 @@ pub fn xjs_arr_set(XjsVm*? vm_opt, XjsVal arr, u32 idx, XjsVal val) -> bool {
     if vm_opt == null || !val_is_arr(arr) { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     if idx == FREE_NONE || val_as_u32(arr) >= vm->iso.heap.arrs_len { return false; }
+    JsArray* a = &vm->iso.heap.arrs[val_as_u32(arr)];
+    if a->indexed_props != 0 || a->fixed_length != 0 {
+        return xjs_reflect_set(vm_opt, arr, val_u32(idx), val, arr);
+    }
     vm->iso.heap.arr_set(val_as_u32(arr), idx, val);
     return !vm->iso.heap.mem.oom;
 }
@@ -1174,6 +1273,10 @@ pub fn xjs_arr_set_len(XjsVm*? vm_opt, XjsVal arr, u32 new_len) -> bool {
     u32 aid = val_as_u32(arr);
     if aid >= vm->iso.heap.arrs_len { return false; }
     JsArray* a = &vm->iso.heap.arrs[aid];
+    if a->fixed_length != 0 { return false; }
+    if a->indexed_props != 0 {
+        return vm->iso.set_array_length(aid, val_u32(new_len)) && !vm->iso.heap.mem.oom;
+    }
     if new_len <= a->len { a->truncate(new_len); return true; }
     vm->iso.heap.arr_set(aid, new_len - 1, JS_HOLE_V);
     return !vm->iso.heap.mem.oom;
@@ -1227,6 +1330,90 @@ pub fn xjs_typed_info(XjsVm*? vm_opt, XjsVal v, u8*? out_kind, u32*? out_len, u3
         *p = buffer == FREE_NONE ? JS_UNDEFINED : val_typed(buffer);
     }
     return vm->iso.heap.typeds[tid].data;
+}
+
+// AddEntriesFromIterable and GroupBy use the same iterator protocol as
+// for-of. Keep the partially built collection and any callback results in
+// registers across property access, conversion and user code.
+pub fn xjs_collect_items(XjsVm*? vm_opt, XjsVal target, XjsVal src, XjsVal callback, bool pairs, bool group) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    if !val_is_obj(target) || (group && !iso->callable(callback)) {
+        iso->throw_type_error("Invalid collection or callback"); return JS_UNDEFINED;
+    }
+    u32 oid = val_as_u32(target);
+    bool map = iso->heap.objs[oid].special_kind == OBJ_KIND_MAP;
+    u32 root = iso->reg_sp;
+    if root + 32 >= VM_REG_STACK_SIZE { iso->has_error = true; return JS_UNDEFINED; }
+    defer iso->restore_reg_sp(root);
+    JsVal* it = &iso->regs[root];
+    for (u32 i = 0; i < 12; i++) { it[i] = JS_UNDEFINED; }
+    it[5] = target; it[6] = src; it[7] = callback;
+    iso->reg_sp = root + 12;
+    iso->open_iterator(it, src, false);
+    f64 index = 0.0;
+    while !iso->has_exception && !iso->has_error && !iso->heap.mem.oom {
+        iso->iterator_step(it, &it[3], false);
+        if iso->has_exception || iso->heap.mem.oom { break; }
+        iso->iterator_read(it, &it[3], false);
+        if iso->has_exception || iso->heap.mem.oom || it[4] == JS_TRUE { break; }
+        if group {
+            it[8] = it[3]; it[9] = val_num(index);
+            it[10] = iso->call_value_at(callback, JS_UNDEFINED, &it[8], 2, iso->reg_sp + 8);
+            index += 1.0;
+            if !iso->has_exception && !iso->heap.mem.oom {
+                if map {
+                    JsVal key = it[10];
+                    if val_is_num(key) && val_as_f64(key) == 0.0 { key = val_i32(0); }
+                    it[11] = xjs_map_get(vm_opt, target, key);
+                    if it[11] == JS_UNDEFINED {
+                        it[11] = xjs_new_array(vm_opt);
+                        xjs_map_set(vm_opt, target, key, it[11]);
+                    }
+                } else {
+                    u32 atom = iso->property_key(it[10]);
+                    if !iso->has_exception && !iso->heap.mem.oom {
+                        if iso->heap.obj_has_own_prop(oid, atom) {
+                            it[11] = iso->get_prop_full(target, atom, iso->reg_sp + 8);
+                        } else {
+                            it[11] = xjs_new_array(vm_opt);
+                            iso->heap.obj_set_prop_direct(oid, atom, it[11]);
+                        }
+                    }
+                }
+                if !iso->has_exception && !iso->heap.mem.oom && val_is_arr(it[11]) {
+                    iso->heap.arr_push(val_as_u32(it[11]), it[3]);
+                }
+            }
+        } else {
+            if pairs {
+                if !iso->object_like(it[3]) { iso->throw_type_error("Iterator entry is not an object"); }
+                else {
+                    it[8] = xjs_obj_get_val(vm_opt, it[3], val_i32(0));
+                    if !iso->has_exception { it[9] = xjs_obj_get_val(vm_opt, it[3], val_i32(1)); }
+                }
+            } else { it[8] = it[3]; }
+            if !iso->has_exception && !iso->heap.mem.oom {
+                if callback == JS_UNDEFINED {
+                    _ = xjs_create_data(vm_opt, target, it[8], it[9]);
+                } else {
+                    _ = iso->call_value_at(callback, target, &it[8], pairs ? 2 : 1, iso->reg_sp + 8);
+                }
+            }
+        }
+        if iso->has_exception {
+            it[11] = iso->exception_val;
+            iso->has_exception = false; iso->exception_val = JS_UNDEFINED;
+            iso->iterator_close(it, true, false);
+            iso->has_exception = true; iso->exception_val = it[11];
+            break;
+        }
+        if iso->heap.alloc_since_gc >= iso->heap.gc_threshold && !iso->heap.mem.oom {
+            iso->run_gc(iso->reg_sp, NO_CLOSURE, JS_UNDEFINED);
+        }
+    }
+    return target;
 }
 
 pub fn xjs_new_map_obj(XjsVm*? vm_opt, u8 special_kind, XjsVal proto_obj) -> XjsVal {
@@ -1515,6 +1702,35 @@ pub fn xjs_promise_finally(XjsVm*? vm_opt, XjsVal promise, XjsVal on_finally) ->
     if vm_opt == null || !val_is_promise(promise) { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     return vm->iso.promise_finally(val_as_u32(promise), on_finally);
+}
+
+pub fn xjs_raw_json(XjsVm*? vm_opt, XjsVal value, bool check_only) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    if check_only {
+        return val_bool(val_is_obj(value) && iso->heap.objs[val_as_u32(value)].special_kind == OBJ_KIND_RAW_JSON);
+    }
+    JsVal text = iso->coerce_string(value);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    const u8*? p = null; u32 len = 0;
+    iso->get_str_slice(text, &p, &len);
+    // A raw payload must be exactly one primitive JSON token. The JSON
+    // parser validates escapes, literals and number syntax without eval.
+    if len == 0 || p[0] <= 32 || p[len-1] <= 32 || p[0] == 123 || p[0] == 91 {
+        iso->exception_val = iso->named_error("SyntaxError", "Invalid raw JSON");
+        iso->has_exception = true;
+        return JS_UNDEFINED;
+    }
+    _ = iso->json_parse(text);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    JsVal result = iso->new_with_parent(JS_NULL);
+    if iso->heap.mem.oom { return JS_UNDEFINED; }
+    u32 oid = val_as_u32(result);
+    iso->heap.objs[oid].special_kind = OBJ_KIND_RAW_JSON;
+    iso->heap.obj_set_prop_direct(oid, vm->mod.intern_cstr("rawJSON"), text);
+    iso->restrict_object(result, true);
+    return result;
 }
 
 pub fn xjs_json_parse_val(XjsVm*? vm_opt, XjsVal str_val) -> XjsVal {

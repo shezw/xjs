@@ -376,7 +376,7 @@ pub struct JitState {
     u32 sz_obj = 0;
     u32 off_obj_shape = 0;
     u32 off_obj_proto = 0;
-    u32 off_obj_frozen = 0;
+    u32 off_obj_integrity = 0;
     u32 off_obj_special = 0;
     u32 off_obj_aux = 0;
     u32 off_obj_slots = 0;
@@ -432,7 +432,7 @@ pub struct JitState {
         self.sz_obj         = sizeof<JsObject>() as <u32>;
         self.off_obj_shape  = ((&o.shape_id) as <usize> - ob) as <u32>;
         self.off_obj_proto  = ((&o.proto_obj) as <usize> - ob) as <u32>;
-        self.off_obj_frozen  = ((&o.frozen) as <usize> - ob) as <u32>;
+        self.off_obj_integrity  = ((&o.integrity) as <usize> - ob) as <u32>;
         self.off_obj_special = ((&o.special_kind) as <usize> - ob) as <u32>;
         self.off_obj_aux     = ((&o.aux) as <usize> - ob) as <u32>;
         self.off_obj_slots   = ((&o.inline_slots[0]) as <usize> - ob) as <u32>;
@@ -1288,7 +1288,7 @@ pub struct JitState {
                             a.load_u32(9, self.sz_obj);
                             a.umaddl(9, 0, 9, 21); // x9 = &objs[oid]
 
-                            a.ldr_b(11, 9, self.off_obj_frozen);
+                            a.ldr_b(11, 9, self.off_obj_integrity);
                             u32 jb_frz = a.emit_cbnz(11, 0);
                             a.ldr_x(11, 9, self.off_obj_aux);
                             u32 jb_aux = a.emit_cbnz_x(11, 0);

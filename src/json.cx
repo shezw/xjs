@@ -216,6 +216,7 @@ struct JsonParser {
     // One parse is synchronous and cannot collect. Keep only slot IDs,
     // since the string pool can relocate. Zero denotes an empty entry.
     u32[128]            short_strings;
+    u32                 trace = FREE_NONE;
 
     fn short_string(const u8* bytes, u32 len) -> JsVal {
         IsolateHeap* h = self.heap as <IsolateHeap*>;
@@ -404,7 +405,30 @@ struct JsonParser {
         return val_f64(strtod(&nb[0], null));
     }
 
-    fn parse_val(i32 depth) -> JsVal {
+    // The reviver may mutate later siblings and collect discarded values.
+    // Use a traced array of pre-order records so source spans survive both.
+    // Each entry is (key, original value, start, end, next sibling).
+    fn parse_val(i32 depth, u32 key = 0) -> JsVal {
+        if self.trace == FREE_NONE { return self.parse_value(depth); }
+        IsolateHeap* h = self.heap as <IsolateHeap*>;
+        self.skip_ws();
+        u32 pos = h->arrs[self.trace].len;
+        h->arr_push(self.trace, val_i32(key as <i32>));
+        h->arr_push(self.trace, JS_UNDEFINED);
+        h->arr_push(self.trace, val_i32(self.pos as <i32>));
+        h->arr_push(self.trace, JS_UNDEFINED);
+        h->arr_push(self.trace, JS_UNDEFINED);
+        if h->mem.oom { self.has_error = true; return JS_UNDEFINED; }
+        JsVal parsed = self.parse_value(depth);
+        if self.has_error || h->mem.oom { return JS_UNDEFINED; }
+        JsArray* a = &h->arrs[self.trace];
+        a->data[pos+1] = parsed;
+        a->data[pos+3] = val_i32(self.pos as <i32>);
+        a->data[pos+4] = val_i32(a->len as <i32>);
+        return parsed;
+    }
+
+    fn parse_value(i32 depth) -> JsVal {
         if depth > 64 || self.has_error {
             self.has_error = true;
             return JS_UNDEFINED;
@@ -431,6 +455,7 @@ struct JsonParser {
         if c == '{' as <u8> {
             self.pos += 1;
             u32 oid = h->new_object();
+            u32 first = self.trace != FREE_NONE ? h->arrs[self.trace].len : 0;
             if h->mem.oom { self.has_error = true; return JS_UNDEFINED; }
             self.skip_ws();
             if self.pos < self.len && self.src[self.pos] == '}' as <u8> {
@@ -452,7 +477,15 @@ struct JsonParser {
                     self.has_error = true; return JS_UNDEFINED;
                 }
                 self.pos += 1;
-                JsVal val = self.parse_val(depth + 1);
+                if self.trace != FREE_NONE && h->obj_has_own_prop(oid, atom) {
+                    // The last occurrence wins, even for equal values with
+                    // differently spelled source (e.g. 1 and 1.0).
+                    JsArray* a = &h->arrs[self.trace];
+                    for (u32 i = first; i < a->len; i = val_as_u32(a->data[i+4])) {
+                        if a->data[i] == val_i32(atom as <i32>) { a->data[i] = JS_UNDEFINED; break; }
+                    }
+                }
+                JsVal val = self.parse_val(depth + 1, atom);
                 if self.has_error || h->mem.oom { return JS_UNDEFINED; }
                 h->obj_set_prop_direct(oid, atom, val);
                 if h->mem.oom { return JS_UNDEFINED; }
@@ -482,7 +515,7 @@ struct JsonParser {
                 return val_arr(aid);
             }
             while !self.has_error && self.pos < self.len {
-                JsVal ev = self.parse_val(depth + 1);
+                JsVal ev = self.parse_val(depth + 1, h->arrs[aid].len);
                 if self.has_error || h->mem.oom { return JS_UNDEFINED; }
                 h->arr_push(aid, ev);
                 if h->mem.oom { return JS_UNDEFINED; }
@@ -522,7 +555,7 @@ struct JsonParser {
     }
 }
 
-pub fn xjs_json_parse(IsolateHeap* h, const SharedModule* m, SharedModule*? mm, const u8* src, u32 len) -> JsVal {
+pub fn xjs_json_parse(IsolateHeap* h, const SharedModule* m, SharedModule*? mm, const u8* src, u32 len, u32 trace = FREE_NONE) -> JsVal {
     JsonParser p;
     p.src = src;
     p.len = len;
@@ -530,6 +563,7 @@ pub fn xjs_json_parse(IsolateHeap* h, const SharedModule* m, SharedModule*? mm, 
     p.heap = h;
     p.mod = m;
     p.mut_mod = mm;
+    p.trace = trace;
     p.has_error = false;
     JsVal result = p.parse_val(0);
     p.skip_ws();

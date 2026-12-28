@@ -234,6 +234,8 @@ bool      xjs_obj_delete(XjsVm *vm, XjsVal obj, XjsVal key);
 bool      xjs_obj_define_prop(XjsVm *vm, XjsVal obj, XjsVal key, uint8_t flags, XjsVal val, XjsVal getter, XjsVal setter);
 bool      xjs_obj_get_desc(XjsVm *vm, XjsVal obj, XjsVal key, uint8_t *out_flags, XjsVal *out_val, XjsVal *out_get, XjsVal *out_set);
 XjsVal    xjs_obj_own_keys(XjsVm *vm, XjsVal obj, uint8_t include_non_enum, uint8_t include_symbols);
+void      xjs_obj_seal(XjsVm *vm, XjsVal obj);
+bool      xjs_obj_is_sealed(XjsVm *vm, XjsVal obj);
 void      xjs_obj_freeze(XjsVm *vm, XjsVal obj);
 bool      xjs_obj_is_frozen(XjsVm *vm, XjsVal obj);
 void      xjs_obj_prevent_extensions(XjsVm *vm, XjsVal obj);

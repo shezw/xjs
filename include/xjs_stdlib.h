@@ -70,6 +70,11 @@ bool xjs_to_boolean(XjsVm *vm, XjsVal value);
 XjsVal xjs_symbol_builtin(void);
 XjsVal xjs_reflect_get(XjsVm *vm, XjsVal target, XjsVal key, XjsVal receiver);
 bool xjs_reflect_set(XjsVm *vm, XjsVal target, XjsVal key, XjsVal value, XjsVal receiver);
+void xjs_set_builtin_global(XjsVm *vm, const char *name, XjsVal value);
+XjsVal xjs_raw_json(XjsVm *vm, XjsVal value, bool check_only);
+XjsVal xjs_to_property_key(XjsVm *vm, XjsVal key);
+XjsVal xjs_define_properties(XjsVm *vm, XjsVal obj, XjsVal props);
+XjsVal xjs_collect_items(XjsVm *vm, XjsVal target, XjsVal src, XjsVal callback, bool pairs, bool group);
 XjsVal xjs_define_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal desc, bool reflect);
 
 /* RegExp helpers used by String.prototype.{match, matchAll, replace, replaceAll, search, split}. */

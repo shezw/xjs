@@ -329,7 +329,7 @@ pub struct JitArm32State {
     // Runtime-computed exact struct field byte offsets (0 hardcoded layout assumptions!)
     u32 sz_obj = 0;
     u32 off_obj_shape = 0;
-    u32 off_obj_frozen = 0;
+    u32 off_obj_integrity = 0;
     u32 off_obj_slots = 0;
 
     u32 sz_arr = 0;
@@ -371,7 +371,7 @@ pub struct JitArm32State {
         usize ob = (&o) as <usize>;
         self.sz_obj         = sizeof<JsObject>() as <u32>;
         self.off_obj_shape  = ((&o.shape_id) as <usize> - ob) as <u32>;
-        self.off_obj_frozen = ((&o.frozen) as <usize> - ob) as <u32>;
+        self.off_obj_integrity = ((&o.integrity) as <usize> - ob) as <u32>;
         self.off_obj_slots  = ((&o.inline_slots[0]) as <usize> - ob) as <u32>;
 
         JsArray a;
@@ -1088,7 +1088,7 @@ pub struct JitArm32State {
                             a.mul_r(2, 0, 2);
                             a.add_r(2, 6, 2); // r2 = &objs[oid]
 
-                            a.ldrb_imm(3, 2, self.off_obj_frozen);
+                            a.ldrb_imm(3, 2, self.off_obj_integrity);
                             a.cmp_imm8(3, 0);
                             u32 jb_frz = a.emit_bcond(A32_NE, 0);
 

@@ -230,6 +230,7 @@ pub let u32 NATIVE_MATH_MIN        = 5;
 pub let u32 NATIVE_MATH_MAX        = 6;
 pub let u32 NATIVE_OBJ_KEYS        = 7;
 pub let u32 NATIVE_OBJ_FREEZE      = 8;
+pub let u32 NATIVE_SET_PROTO       = 255;
 pub let u32 NATIVE_PROMISE_RESOLVE = 9;
 pub let u32 NATIVE_PROMISE_REJECT  = 10;
 pub let u32 NATIVE_PROMISE_ALL     = 11;

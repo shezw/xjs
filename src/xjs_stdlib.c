@@ -87,6 +87,12 @@ static XjsVal box_primitive(XjsVm *vm, XjsVal value, XjsVal target) {
 
 static XjsVal fn_Object_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
+    XjsVal target = xjs_get_new_target(vm);
+    if (!xjs_is_undefined(target) && !xjs_strict_eq(vm, target, xjs_get_global(vm, "Object"))) {
+        XjsVal proto = constructor_prototype(vm, target, xjs_class_get_proto(vm, xjs_get_global(vm, "Object")));
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        return xjs_new_object_proto(vm, proto);
+    }
     if (argc == 0 || xjs_is_undefined(argv[0]) || xjs_is_null(argv[0]))
         return xjs_new_object(vm);
     if (xjs_is_symbol(argv[0]) || xjs_is_bigint(argv[0]) || xjs_is_number(argv[0]) ||
@@ -99,19 +105,7 @@ static XjsVal fn_Object_create(XjsVm *vm, void *ud, XjsVal this_v, int argc, con
     if (!argc || (!xjs_is_null(argv[0]) && !is_object_value(argv[0])))
         return throw_te(vm, "Invalid object prototype");
     XjsVal obj = xjs_new_object_proto(vm, argv[0]);
-    if (argc > 1 && xjs_is_object(argv[1])) {
-        XjsVal keys = xjs_obj_own_keys(vm, argv[1], 0, 1);
-        uint32_t n = xjs_arr_len(vm, keys);
-        for (uint32_t i = 0; i < n; i++) {
-            XjsVal k = xjs_arr_get(vm, keys, i);
-            XjsVal d = xjs_obj_get_val(vm, argv[1], k);
-            XjsVal args[3] = { obj, k, d };
-            XjsVal obj_ctor = xjs_get_global(vm, "Object");
-            XjsVal dp = xjs_obj_get_val(vm, obj_ctor, mk_str(vm, "defineProperty"));
-            XjsVal dummy;
-            xjs_call(vm, dp, obj_ctor, 3, args, &dummy);
-        }
-    }
+    if (argc > 1 && !xjs_is_undefined(argv[1])) return xjs_define_properties(vm, obj, argv[1]);
     return obj;
 }
 
@@ -122,16 +116,9 @@ static XjsVal fn_Object_defineProperty(XjsVm *vm, void *ud, XjsVal this_v, int a
 }
 
 static XjsVal fn_Object_defineProperties(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)ud; (void)this_v;
     if (argc < 2) return throw_te(vm, "Object.defineProperties requires 2 arguments");
-    XjsVal keys = xjs_obj_own_keys(vm, argv[1], 0, 1);
-    uint32_t n = xjs_arr_len(vm, keys);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal k = xjs_arr_get(vm, keys, i);
-        XjsVal d = xjs_obj_get_val(vm, argv[1], k);
-        XjsVal args[3] = { argv[0], k, d };
-        fn_Object_defineProperty(vm, ud, this_v, 3, args);
-    }
-    return argv[0];
+    return xjs_define_properties(vm, argv[0], argv[1]);
 }
 
 static XjsVal fn_Object_getOwnPropertyDescriptor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -156,91 +143,99 @@ static XjsVal fn_Object_getOwnPropertyDescriptor(XjsVm *vm, void *ud, XjsVal thi
     return d;
 }
 
+static bool missing_object(int argc, const XjsVal *argv) {
+    return !argc || xjs_is_null(argv[0]) || xjs_is_undefined(argv[0]);
+}
+
 static XjsVal fn_Object_getOwnPropertyDescriptors(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    if (argc < 1) return xjs_new_object(vm);
-    XjsVal out = xjs_new_object(vm);
+    if (missing_object(argc, argv)) return throw_te(vm, "Expected an object");
     XjsVal keys = xjs_obj_own_keys(vm, argv[0], 1, 1);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    XjsVal out = xjs_new_object(vm);
+    xjs_pin(vm, out);
+    xjs_pin(vm, keys);
     uint32_t n = xjs_arr_len(vm, keys);
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n && !xjs_has_exception(vm); i++) {
         XjsVal k = xjs_arr_get(vm, keys, i);
-        XjsVal a[2] = { argv[0], k };
+        XjsVal a[] = { argv[0], k };
         XjsVal d = fn_Object_getOwnPropertyDescriptor(vm, ud, this_v, 2, a);
-        if (!xjs_is_undefined(d)) xjs_obj_set_val(vm, out, k, d);
+        if (!xjs_is_undefined(d)) xjs_create_data(vm, out, k, d);
     }
+    xjs_unpin(vm, keys);
+    xjs_unpin(vm, out);
     return out;
 }
 
 static XjsVal fn_Object_keys(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    return argc > 0 ? xjs_obj_own_keys(vm, argv[0], 0, 0) : xjs_new_array(vm);
+    (void)this_v;
+    if (missing_object(argc, argv)) return throw_te(vm, "Expected an object");
+    return xjs_obj_own_keys(vm, argv[0], ud != NULL, (uintptr_t)ud == 2 ? 2 : 0);
 }
 
-static XjsVal fn_Object_getOwnPropertyNames(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    return argc > 0 ? xjs_obj_own_keys(vm, argv[0], 1, 0) : xjs_new_array(vm);
-}
-
-static XjsVal fn_Object_getOwnPropertySymbols(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    return argc > 0 ? xjs_obj_own_keys(vm, argv[0], 1, 2) : xjs_new_array(vm);
+/* Snapshot the keys once. The getter for an earlier key can remove a later
+ * key, change its enumerability or install it on the prototype instead. */
+static bool enumerable_properties(XjsVm *vm, XjsVal out, XjsVal src, bool assign, bool pairs) {
+    XjsVal keys = xjs_obj_own_keys(vm, src, 1, assign);
+    if (xjs_has_exception(vm)) return false;
+    xjs_pin(vm, keys);
+    uint32_t n = xjs_arr_len(vm, keys);
+    for (uint32_t i = 0; i < n && !xjs_has_exception(vm); i++) {
+        XjsVal key = xjs_arr_get(vm, keys, i);
+        uint8_t flags = 0;
+        if (!xjs_obj_get_desc(vm, src, key, &flags, NULL, NULL, NULL) || !(flags & XJS_PROP_ENUMERABLE)) continue;
+        XjsVal value = xjs_obj_get_val(vm, src, key);
+        if (xjs_has_exception(vm)) break;
+        if (assign) {
+            xjs_pin(vm, value);
+            bool ok = xjs_reflect_set(vm, out, key, value, out);
+            xjs_unpin(vm, value);
+            if (!ok && !xjs_has_exception(vm)) throw_te(vm, "Cannot assign property");
+        } else if (pairs) {
+            XjsVal pair = xjs_new_array(vm);
+            xjs_arr_push(vm, pair, key);
+            xjs_arr_push(vm, pair, value);
+            xjs_arr_push(vm, out, pair);
+        } else xjs_arr_push(vm, out, value);
+    }
+    xjs_unpin(vm, keys);
+    return !xjs_has_exception(vm);
 }
 
 static XjsVal fn_Object_values(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
+    (void)this_v;
+    if (missing_object(argc, argv)) return throw_te(vm, "Expected an object");
     XjsVal out = xjs_new_array(vm);
-    if (argc < 1) return out;
-    XjsVal keys = xjs_obj_own_keys(vm, argv[0], 0, 0);
-    uint32_t n = xjs_arr_len(vm, keys);
-    for (uint32_t i = 0; i < n; i++) {
-        xjs_arr_push(vm, out, xjs_obj_get_val(vm, argv[0], xjs_arr_get(vm, keys, i)));
-    }
-    return out;
-}
-
-static XjsVal fn_Object_entries(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal out = xjs_new_array(vm);
-    if (argc < 1) return out;
-    XjsVal keys = xjs_obj_own_keys(vm, argv[0], 0, 0);
-    uint32_t n = xjs_arr_len(vm, keys);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal k = xjs_arr_get(vm, keys, i);
-        XjsVal pair = xjs_new_array(vm);
-        xjs_arr_push(vm, pair, k);
-        xjs_arr_push(vm, pair, xjs_obj_get_val(vm, argv[0], k));
-        xjs_arr_push(vm, out, pair);
-    }
+    xjs_pin(vm, out);
+    enumerable_properties(vm, out, argv[0], false, ud != NULL);
+    xjs_unpin(vm, out);
     return out;
 }
 
 static XjsVal fn_Object_fromEntries(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    XjsVal out = xjs_new_object(vm);
-    if (argc < 1 || !xjs_is_array(argv[0])) return out;
-    uint32_t n = xjs_arr_len(vm, argv[0]);
-    for (uint32_t i = 0; i < n; i++) {
-        XjsVal entry = xjs_arr_get(vm, argv[0], i);
-        if (xjs_is_array(entry)) {
-            xjs_obj_set_val(vm, out, xjs_arr_get(vm, entry, 0), xjs_arr_get(vm, entry, 1));
-        }
-    }
-    return out;
+    if (missing_object(argc, argv)) return throw_te(vm, "Expected an iterable");
+    return xjs_collect_items(vm, xjs_new_object(vm), argv[0], xjs_undefined(), true, false);
+}
+
+static XjsVal fn_groupBy(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)this_v;
+    if (argc < 2 || missing_object(argc, argv) || !is_callable(vm, argv[1]))
+        return throw_te(vm, "Expected iterable and grouping callback");
+    XjsVal result = ud ? xjs_new_map_obj(vm, XJS_OBJ_MAP, xjs_class_get_proto(vm, xjs_get_global(vm, "Map")))
+                       : xjs_new_object_proto(vm, xjs_null());
+    return xjs_collect_items(vm, result, argv[0], argv[1], false, true);
 }
 
 static XjsVal fn_Object_assign(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    if (argc < 1 || xjs_is_null(argv[0]) || xjs_is_undefined(argv[0]))
-        return throw_te(vm, "Cannot convert undefined or null to object");
-    XjsVal dst = argv[0];
+    if (missing_object(argc, argv)) return throw_te(vm, "Cannot convert undefined or null to object");
+    XjsVal dst = is_object_value(argv[0]) ? argv[0] : box_primitive(vm, argv[0], xjs_undefined());
+    xjs_pin(vm, dst);
     for (int s = 1; s < argc; s++) {
         if (xjs_is_null(argv[s]) || xjs_is_undefined(argv[s])) continue;
-        XjsVal keys = xjs_obj_own_keys(vm, argv[s], 0, 1);
-        uint32_t n = xjs_arr_len(vm, keys);
-        for (uint32_t i = 0; i < n; i++) {
-            XjsVal k = xjs_arr_get(vm, keys, i);
-            xjs_obj_set_val(vm, dst, k, xjs_obj_get_val(vm, argv[s], k));
-        }
+        if (!enumerable_properties(vm, dst, argv[s], true, false)) break;
     }
+    xjs_unpin(vm, dst);
     return dst;
 }
 
@@ -276,14 +271,16 @@ static XjsVal fn_Object_hasOwn(XjsVm *vm, void *ud, XjsVal this_v, int argc, con
 }
 
 static XjsVal fn_Object_freeze(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    if (argc > 0) { xjs_obj_freeze(vm, argv[0]); return argv[0]; }
-    return xjs_undefined();
+    (void)this_v;
+    if (!argc) return xjs_undefined();
+    if (ud) xjs_obj_seal(vm, argv[0]);
+    else xjs_obj_freeze(vm, argv[0]);
+    return argv[0];
 }
 
 static XjsVal fn_Object_isFrozen(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    return xjs_bool(argc == 0 || xjs_obj_is_frozen(vm, argv[0]));
+    (void)this_v;
+    return xjs_bool(argc == 0 || (ud ? xjs_obj_is_sealed(vm, argv[0]) : xjs_obj_is_frozen(vm, argv[0])));
 }
 
 static XjsVal fn_Object_preventExtensions(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -302,10 +299,61 @@ static XjsVal fn_Object_isExtensible(XjsVm *vm, void *ud, XjsVal this_v, int arg
     return xjs_bool(argc > 0 && xjs_obj_is_extensible(vm, argv[0]));
 }
 
+static XjsVal fn_ObjProto_proto(XjsVm *vm, void *ud, XjsVal receiver, int argc, const XjsVal *argv) {
+    if (xjs_is_null(receiver) || xjs_is_undefined(receiver)) return throw_te(vm, "Invalid receiver");
+    if (!ud) return xjs_get_proto(vm, receiver);
+    if (argc && (xjs_is_null(argv[0]) || is_object_value(argv[0])) && is_object_value(receiver) &&
+        !xjs_set_proto(vm, receiver, argv[0]) && !xjs_has_exception(vm))
+        return throw_te(vm, "Cannot set prototype");
+    return xjs_undefined();
+}
+
+static XjsVal fn_ObjProto_define(XjsVm *vm, void *ud, XjsVal receiver, int argc, const XjsVal *argv) {
+    if (xjs_is_null(receiver) || xjs_is_undefined(receiver)) return throw_te(vm, "Invalid receiver");
+    if (argc < 2 || !is_callable(vm, argv[1])) return throw_te(vm, "Invalid accessor");
+    XjsVal obj = is_object_value(receiver) ? receiver : box_primitive(vm, receiver, xjs_undefined());
+    xjs_pin(vm, obj);
+    XjsVal desc = xjs_new_object_proto(vm, xjs_null());
+    def_val(vm, desc, ud ? "set" : "get", argv[1], XJS_PROP_DEFAULT);
+    def_val(vm, desc, "enumerable", xjs_bool(true), XJS_PROP_DEFAULT);
+    def_val(vm, desc, "configurable", xjs_bool(true), XJS_PROP_DEFAULT);
+    xjs_pin(vm, desc);
+    xjs_define_property(vm, obj, argv[0], desc, false);
+    xjs_unpin(vm, desc);
+    xjs_unpin(vm, obj);
+    return xjs_undefined();
+}
+
+static XjsVal fn_ObjProto_lookup(XjsVm *vm, void *ud, XjsVal receiver, int argc, const XjsVal *argv) {
+    if (xjs_is_null(receiver) || xjs_is_undefined(receiver)) return throw_te(vm, "Invalid receiver");
+    XjsVal key = xjs_to_property_key(vm, argc ? argv[0] : xjs_undefined());
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    xjs_pin(vm, key);
+    XjsVal result = xjs_undefined(), obj = receiver;
+    for (int depth = 0; depth < 256 && !xjs_is_null(obj) && !xjs_has_exception(vm); depth++) {
+        uint8_t flags = 0;
+        XjsVal get, set;
+        xjs_pin(vm, obj);
+        bool own = xjs_obj_get_desc(vm, obj, key, &flags, NULL, &get, &set);
+        XjsVal proto = xjs_null();
+        if (!own && !xjs_has_exception(vm)) proto = xjs_get_proto(vm, obj);
+        xjs_unpin(vm, obj);
+        if (own) {
+            if (flags & XJS_PROP_ACCESSOR) result = ud ? set : get;
+            break;
+        }
+        obj = proto;
+    }
+    xjs_unpin(vm, key);
+    return result;
+}
+
 static XjsVal fn_ObjProto_hasOwnProperty(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud;
-    if (argc < 1) return xjs_bool(false);
-    return xjs_bool(xjs_obj_has_own(vm, this_v, argv[0]));
+    XjsVal key = xjs_to_property_key(vm, argc ? argv[0] : xjs_undefined());
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (xjs_is_null(this_v) || xjs_is_undefined(this_v)) return throw_te(vm, "Invalid receiver");
+    return xjs_bool(xjs_obj_has_own(vm, this_v, key));
 }
 
 static XjsVal fn_ObjProto_isPrototypeOf(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -371,15 +419,18 @@ static XjsVal fn_ObjProto_toLocaleString(XjsVm *vm, void *ud, XjsVal self, int a
 }
 
 static XjsVal fn_ObjProto_valueOf(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)vm; (void)ud; (void)argc; (void)argv;
-    return this_v;
+    (void)ud; (void)argc; (void)argv;
+    if (xjs_is_null(this_v) || xjs_is_undefined(this_v)) return throw_te(vm, "Invalid receiver");
+    return is_object_value(this_v) ? this_v : box_primitive(vm, this_v, xjs_undefined());
 }
 
 static XjsVal fn_ObjProto_propertyIsEnumerable(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud;
-    if (argc < 1) return xjs_bool(false);
+    XjsVal key = xjs_to_property_key(vm, argc ? argv[0] : xjs_undefined());
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (xjs_is_null(this_v) || xjs_is_undefined(this_v)) return throw_te(vm, "Invalid receiver");
     uint8_t flags = 0;
-    if (!xjs_obj_get_desc(vm, this_v, argv[0], &flags, NULL, NULL, NULL)) return xjs_bool(false);
+    if (!xjs_obj_get_desc(vm, this_v, key, &flags, NULL, NULL, NULL)) return xjs_bool(false);
     return xjs_bool((flags & XJS_PROP_ENUMERABLE) != 0);
 }
 
@@ -2209,6 +2260,11 @@ static XjsVal fn_then_raw(XjsVm *vm, void *ud, XjsVal this_v, int argc, const Xj
     (void)ud; (void)this_v;
     return argc == 3 ? xjs_promise_then(vm, argv[0], argv[1], argv[2]) : xjs_undefined();
 }
+static XjsVal fn_JSON_raw(XjsVm *vm, void *ud, XjsVal receiver, int argc, const XjsVal *argv) {
+    (void)receiver;
+    return xjs_raw_json(vm, argc ? argv[0] : xjs_undefined(), ud != NULL);
+}
+
 static XjsVal fn_queueMicrotask(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
     if (argc > 0) xjs_enqueue_callback(vm, argv[0], xjs_undefined());
@@ -2248,29 +2304,39 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, obj_proto, "toString", 0, fn_ObjProto_toString, NULL);
     def_fn(vm, obj_proto, "toLocaleString", 0, fn_ObjProto_toLocaleString, NULL);
     def_fn(vm, obj_proto, "valueOf", 0, fn_ObjProto_valueOf, NULL);
+    def_fn(vm, obj_proto, "__defineGetter__", 2, fn_ObjProto_define, NULL);
+    def_fn(vm, obj_proto, "__defineSetter__", 2, fn_ObjProto_define, (void *)1);
+    def_fn(vm, obj_proto, "__lookupGetter__", 1, fn_ObjProto_lookup, NULL);
+    def_fn(vm, obj_proto, "__lookupSetter__", 1, fn_ObjProto_lookup, (void *)1);
+    XjsVal get_proto = xjs_native_info(vm, xjs_new_native_function(vm, fn_ObjProto_proto, NULL), "get __proto__", 0);
+    XjsVal proto_setter = xjs_native_info(vm, xjs_new_native_function(vm, fn_ObjProto_proto, (void *)1), "set __proto__", 1);
+    xjs_obj_define_prop(vm, obj_proto, mk_str(vm, "__proto__"), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                        xjs_undefined(), get_proto, proto_setter);
 
-    def_fn(vm, obj_ctor, "create", 1, fn_Object_create, NULL);
+    def_fn(vm, obj_ctor, "create", 2, fn_Object_create, NULL);
     def_fn(vm, obj_ctor, "assign", 2, fn_Object_assign, NULL);
     def_fn(vm, obj_ctor, "defineProperty", 3, fn_Object_defineProperty, NULL);
     def_fn(vm, obj_ctor, "defineProperties", 2, fn_Object_defineProperties, NULL);
     def_fn(vm, obj_ctor, "getOwnPropertyDescriptor", 2, fn_Object_getOwnPropertyDescriptor, NULL);
     def_fn(vm, obj_ctor, "getOwnPropertyDescriptors", 1, fn_Object_getOwnPropertyDescriptors, NULL);
-    def_fn(vm, obj_ctor, "getOwnPropertyNames", 1, fn_Object_getOwnPropertyNames, NULL);
-    def_fn(vm, obj_ctor, "getOwnPropertySymbols", 1, fn_Object_getOwnPropertySymbols, NULL);
+    def_fn(vm, obj_ctor, "getOwnPropertyNames", 1, fn_Object_keys, (void *)1);
+    def_fn(vm, obj_ctor, "getOwnPropertySymbols", 1, fn_Object_keys, (void *)2);
     def_fn(vm, obj_ctor, "getPrototypeOf", 1, fn_Object_getPrototypeOf, NULL);
     def_fn(vm, obj_ctor, "setPrototypeOf", 2, fn_Object_setPrototypeOf, NULL);
     def_fn(vm, obj_ctor, "keys", 1, fn_Object_keys, NULL);
     def_fn(vm, obj_ctor, "values", 1, fn_Object_values, NULL);
-    def_fn(vm, obj_ctor, "entries", 1, fn_Object_entries, NULL);
+    def_fn(vm, obj_ctor, "entries", 1, fn_Object_values, (void *)1);
     def_fn(vm, obj_ctor, "fromEntries", 1, fn_Object_fromEntries, NULL);
+    def_fn(vm, obj_ctor, "groupBy", 2, fn_groupBy, NULL);
     def_fn(vm, obj_ctor, "is", 2, fn_Object_is, NULL);
     def_fn(vm, obj_ctor, "hasOwn", 2, fn_Object_hasOwn, NULL);
     def_fn(vm, obj_ctor, "freeze", 1, fn_Object_freeze, NULL);
     def_fn(vm, obj_ctor, "isFrozen", 1, fn_Object_isFrozen, NULL);
-    def_fn(vm, obj_ctor, "seal", 1, fn_Object_preventExtensions, NULL);
+    def_fn(vm, obj_ctor, "seal", 1, fn_Object_freeze, (void *)1);
+    def_fn(vm, obj_ctor, "isSealed", 1, fn_Object_isFrozen, (void *)1);
     def_fn(vm, obj_ctor, "preventExtensions", 1, fn_Object_preventExtensions, NULL);
     def_fn(vm, obj_ctor, "isExtensible", 1, fn_Object_isExtensible, NULL);
-    xjs_set_global(vm, "Object", obj_ctor);
+    xjs_set_builtin_global(vm, "Object", obj_ctor);
 
     /* Function.prototype & Function */
     XjsVal fn_ctor = xjs_stdlib_ctor(vm, "Function", 1, fn_Function_ctor, NULL);
@@ -2291,7 +2357,7 @@ void xjs_install_stdlib(XjsVm *vm) {
                         xjs_undefined(), restricted, restricted);
     xjs_obj_define_prop(vm, fn_proto, mk_str(vm, "arguments"), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
                         xjs_undefined(), restricted, restricted);
-    xjs_set_global(vm, "Function", fn_ctor);
+    xjs_set_builtin_global(vm, "Function", fn_ctor);
     static const char *const types[] = { "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction" };
     for (int i = 0; i < 3; ++i) {
         XjsVal ctor = xjs_stdlib_ctor(vm, types[i], 1, fn_Function_ctor, (void *)(uintptr_t)(i + 1));
@@ -2303,17 +2369,16 @@ void xjs_install_stdlib(XjsVm *vm) {
                             mk_str(vm, types[i]), xjs_undefined(), xjs_undefined());
         xjs_set_builtin_proto(vm, XJS_PROTO_ASYNC_FUNCTION + i, proto);
     }
-    xjs_set_global(vm, "eval", xjs_native_info(vm, xjs_register_eval(vm, fn_eval), "eval", 1));
+    xjs_set_builtin_global(vm, "eval", xjs_native_info(vm, xjs_register_eval(vm, fn_eval), "eval", 1));
 
     /* Symbol */
-    xjs_set_global(vm, "Symbol", xjs_native_info(vm, xjs_symbol_builtin(), "Symbol", 0));
+    xjs_set_builtin_global(vm, "Symbol", xjs_native_info(vm, xjs_symbol_builtin(), "Symbol", 0));
 
     /* Proxy & Reflect */
     XjsVal proxy_ctor = xjs_stdlib_ctor(vm, "Proxy", 2, fn_Proxy_ctor, NULL);
     xjs_class_set_proto(vm, proxy_ctor, xjs_undefined());
     def_fn(vm, proxy_ctor, "revocable", 2, fn_Proxy_ctor, (void *)(uintptr_t)1);
-    xjs_set_global(vm, "Proxy", proxy_ctor);
-    def_val(vm, G, "Proxy", proxy_ctor, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_set_builtin_global(vm, "Proxy", proxy_ctor);
 
     XjsVal reflect = xjs_new_object_proto(vm, obj_proto);
     def_fn(vm, reflect, "get", 2, fn_Reflect_get, NULL);
@@ -2329,8 +2394,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, reflect, "construct", 2, fn_Reflect_construct, NULL);
     def_fn(vm, reflect, "isExtensible", 1, fn_Object_isExtensible, (void *)(uintptr_t)1);
     def_fn(vm, reflect, "preventExtensions", 1, fn_Object_preventExtensions, (void *)(uintptr_t)1);
-    xjs_set_global(vm, "Reflect", reflect);
-    def_val(vm, G, "Reflect", reflect, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_set_builtin_global(vm, "Reflect", reflect);
     xjs_obj_define_prop(vm, reflect, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
                         mk_str(vm, "Reflect"), xjs_undefined(), xjs_undefined());
 
@@ -2363,8 +2427,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_val(vm, arr_proto, "entries", xjs_native_info(vm, xjs_iterator_builtin(XJS_ITER_ENTRIES), "entries", 0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     xjs_obj_define_prop(vm, arr_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_iterator_builtin(XJS_ITER_VALUES), xjs_undefined(), xjs_undefined());
-    xjs_set_global(vm, "Array", arr_ctor);
-    def_val(vm, G, "Array", arr_ctor, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_set_builtin_global(vm, "Array", arr_ctor);
     XjsVal blocked = xjs_new_object_proto(vm, xjs_null());
     static const char *const unscopables[] = {
         "at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex",
@@ -2411,7 +2474,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, str_proto, "trimRight", 0, fn_StrProto_trim, (void *)2);
     def_fn(vm, str_proto, "concat", 1, fn_StrProto_concat, NULL);
     def_fn(vm, str_proto, "localeCompare", 1, fn_StrProto_localeCompare, NULL);
-    xjs_set_global(vm, "String", str_ctor);
+    xjs_set_builtin_global(vm, "String", str_ctor);
 
     /* Number, Boolean, BigInt */
     XjsVal num_ctor = xjs_stdlib_ctor(vm, "Number", 1, fn_Number_ctor, NULL);
@@ -2437,7 +2500,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, num_proto, "toFixed", 1, fn_NumProto_toFixed, NULL);
     def_fn(vm, num_proto, "toString", 1, fn_NumProto_toString, NULL);
     def_fn(vm, num_proto, "toLocaleString", 0, fn_ObjProto_toLocaleString, NULL);
-    xjs_set_global(vm, "Number", num_ctor);
+    xjs_set_builtin_global(vm, "Number", num_ctor);
     XjsVal bool_ctor = xjs_stdlib_ctor(vm, "Boolean", 1, fn_Boolean_ctor, NULL);
     XjsVal bool_proto = xjs_class_get_proto(vm, bool_ctor);
     xjs_set_proto(vm, bool_proto, obj_proto);
@@ -2445,19 +2508,19 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_obj_set_special(vm, bool_proto, XJS_OBJ_BOXED_PRIMITIVE, xjs_bool(false), xjs_undefined(), xjs_undefined(), 0);
     def_fn(vm, bool_proto, "valueOf", 0, fn_Primitive_valueOf, (void *)1);
     def_fn(vm, bool_proto, "toString", 0, fn_Boolean_toString, NULL);
-    xjs_set_global(vm, "Boolean", bool_ctor);
-    xjs_set_global(vm, "BigInt", xjs_native_info(vm, xjs_bigint_builtin(), "BigInt", 1));
-    xjs_set_global(vm, "parseInt", xjs_native_info(vm, xjs_new_native_function(vm, fn_parseInt, NULL), "parseInt", 2));
-    xjs_set_global(vm, "parseFloat", xjs_native_info(vm, xjs_new_native_function(vm, fn_parseFloat, NULL), "parseFloat", 1));
-    xjs_set_global(vm, "isNaN", xjs_native_info(vm, xjs_new_native_function(vm, fn_global_isNaN, NULL), "isNaN", 1));
-    xjs_set_global(vm, "isFinite", xjs_native_info(vm, xjs_new_native_function(vm, fn_global_isFinite, NULL), "isFinite", 1));
-    xjs_set_global(vm, "NaN", xjs_f64(NAN));
-    xjs_set_global(vm, "Infinity", xjs_f64(INFINITY));
-    xjs_set_global(vm, "undefined", xjs_undefined());
-    xjs_set_global(vm, "encodeURI", xjs_native_info(vm, xjs_new_native_function(vm, fn_encodeURI_impl, (void *)0), "encodeURI", 1));
-    xjs_set_global(vm, "encodeURIComponent", xjs_native_info(vm, xjs_new_native_function(vm, fn_encodeURI_impl, (void *)1), "encodeURIComponent", 1));
-    xjs_set_global(vm, "decodeURI", xjs_native_info(vm, xjs_new_native_function(vm, fn_decodeURI_impl, (void *)0), "decodeURI", 1));
-    xjs_set_global(vm, "decodeURIComponent", xjs_native_info(vm, xjs_new_native_function(vm, fn_decodeURI_impl, (void *)1), "decodeURIComponent", 1));
+    xjs_set_builtin_global(vm, "Boolean", bool_ctor);
+    xjs_set_builtin_global(vm, "BigInt", xjs_native_info(vm, xjs_bigint_builtin(), "BigInt", 1));
+    xjs_set_builtin_global(vm, "parseInt", xjs_native_info(vm, xjs_new_native_function(vm, fn_parseInt, NULL), "parseInt", 2));
+    xjs_set_builtin_global(vm, "parseFloat", xjs_native_info(vm, xjs_new_native_function(vm, fn_parseFloat, NULL), "parseFloat", 1));
+    xjs_set_builtin_global(vm, "isNaN", xjs_native_info(vm, xjs_new_native_function(vm, fn_global_isNaN, NULL), "isNaN", 1));
+    xjs_set_builtin_global(vm, "isFinite", xjs_native_info(vm, xjs_new_native_function(vm, fn_global_isFinite, NULL), "isFinite", 1));
+    xjs_set_builtin_global(vm, "NaN", xjs_f64(NAN));
+    xjs_set_builtin_global(vm, "Infinity", xjs_f64(INFINITY));
+    xjs_set_builtin_global(vm, "undefined", xjs_undefined());
+    xjs_set_builtin_global(vm, "encodeURI", xjs_native_info(vm, xjs_new_native_function(vm, fn_encodeURI_impl, (void *)0), "encodeURI", 1));
+    xjs_set_builtin_global(vm, "encodeURIComponent", xjs_native_info(vm, xjs_new_native_function(vm, fn_encodeURI_impl, (void *)1), "encodeURIComponent", 1));
+    xjs_set_builtin_global(vm, "decodeURI", xjs_native_info(vm, xjs_new_native_function(vm, fn_decodeURI_impl, (void *)0), "decodeURI", 1));
+    xjs_set_builtin_global(vm, "decodeURIComponent", xjs_native_info(vm, xjs_new_native_function(vm, fn_decodeURI_impl, (void *)1), "decodeURIComponent", 1));
 
     /* Math */
     XjsVal math_obj = xjs_new_object_proto(vm, obj_proto);
@@ -2482,8 +2545,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, math_obj, "max", 2, fn_Math_minmax, (void *)1);
     def_fn(vm, math_obj, "hypot", 2, fn_Math_hypot, NULL);
     def_fn(vm, math_obj, "random", 0, fn_Math_random, NULL);
-    xjs_set_global(vm, "Math", math_obj);
-    def_val(vm, G, "Math", math_obj, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_set_builtin_global(vm, "Math", math_obj);
     xjs_obj_define_prop(vm, math_obj, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
                         mk_str(vm, "Math"), xjs_undefined(), xjs_undefined());
 
@@ -2518,10 +2580,11 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, date_proto, "getUTCMinutes", 0, fn_DateProto_part, (void *)15);
     def_fn(vm, date_proto, "getUTCSeconds", 0, fn_DateProto_part, (void *)16);
     def_fn(vm, date_proto, "getUTCMilliseconds", 0, fn_DateProto_part, (void *)17);
-    xjs_set_global(vm, "Date", date_ctor);
+    xjs_set_builtin_global(vm, "Date", date_ctor);
 
     /* Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry */
     XjsVal map_ctor = xjs_stdlib_ctor(vm, "Map", 0, fn_Map_ctor, NULL);
+    def_fn(vm, map_ctor, "groupBy", 2, fn_groupBy, (void *)1);
     XjsVal map_proto = xjs_class_get_proto(vm, map_ctor);
     xjs_set_proto(vm, map_proto, obj_proto);
     xjs_set_builtin_proto(vm, XJS_PROTO_MAP, map_proto);
@@ -2537,7 +2600,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_obj_define_prop(vm, map_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_native_info(vm, xjs_iterator_builtin(XJS_MAP_ENTRIES), "entries", 0), xjs_undefined(), xjs_undefined());
     def_fn(vm, map_proto, "forEach", 1, fn_MapProto_forEach, NULL);
-    xjs_set_global(vm, "Map", map_ctor);
+    xjs_set_builtin_global(vm, "Map", map_ctor);
 
     XjsVal set_ctor = xjs_stdlib_ctor(vm, "Set", 0, fn_Set_ctor, NULL);
     XjsVal set_proto = xjs_class_get_proto(vm, set_ctor);
@@ -2554,7 +2617,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_obj_define_prop(vm, set_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_native_info(vm, xjs_iterator_builtin(XJS_SET_VALUES), "values", 0), xjs_undefined(), xjs_undefined());
     def_fn(vm, set_proto, "forEach", 1, fn_MapProto_forEach, NULL);
-    xjs_set_global(vm, "Set", set_ctor);
+    xjs_set_builtin_global(vm, "Set", set_ctor);
 
     XjsVal wm_ctor = xjs_stdlib_ctor(vm, "WeakMap", 0, fn_WeakMap_ctor, NULL);
     XjsVal wm_proto = xjs_class_get_proto(vm, wm_ctor);
@@ -2563,7 +2626,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, wm_proto, "set", 2, fn_MapProto_set, NULL);
     def_fn(vm, wm_proto, "has", 1, fn_MapProto_has, NULL);
     def_fn(vm, wm_proto, "delete", 1, fn_MapProto_delete, NULL);
-    xjs_set_global(vm, "WeakMap", wm_ctor);
+    xjs_set_builtin_global(vm, "WeakMap", wm_ctor);
 
     XjsVal ws_ctor = xjs_stdlib_ctor(vm, "WeakSet", 0, fn_WeakSet_ctor, NULL);
     XjsVal ws_proto = xjs_class_get_proto(vm, ws_ctor);
@@ -2571,37 +2634,37 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, ws_proto, "add", 1, fn_SetProto_add, NULL);
     def_fn(vm, ws_proto, "has", 1, fn_MapProto_has, NULL);
     def_fn(vm, ws_proto, "delete", 1, fn_MapProto_delete, NULL);
-    xjs_set_global(vm, "WeakSet", ws_ctor);
+    xjs_set_builtin_global(vm, "WeakSet", ws_ctor);
 
     XjsVal wr_ctor = xjs_stdlib_ctor(vm, "WeakRef", 1, fn_WeakRef_ctor, NULL);
     XjsVal wr_proto = xjs_class_get_proto(vm, wr_ctor);
     xjs_set_proto(vm, wr_proto, obj_proto);
     def_fn(vm, wr_proto, "deref", 0, fn_WeakRef_deref, NULL);
-    xjs_set_global(vm, "WeakRef", wr_ctor);
+    xjs_set_builtin_global(vm, "WeakRef", wr_ctor);
 
     XjsVal fr_ctor = xjs_stdlib_ctor(vm, "FinalizationRegistry", 1, fn_FinReg_ctor, NULL);
     XjsVal fr_proto = xjs_class_get_proto(vm, fr_ctor);
     xjs_set_proto(vm, fr_proto, obj_proto);
     def_fn(vm, fr_proto, "register", 2, fn_FinReg_noop, NULL);
     def_fn(vm, fr_proto, "unregister", 1, fn_FinReg_noop, NULL);
-    xjs_set_global(vm, "FinalizationRegistry", fr_ctor);
+    xjs_set_builtin_global(vm, "FinalizationRegistry", fr_ctor);
 
     /* Promise, JSON, queueMicrotask */
     XjsVal prom_ctor = xjs_stdlib_ctor(vm, "Promise", 1, fn_Promise_ctor, NULL);
     XjsVal prom_proto = xjs_class_get_proto(vm, prom_ctor);
     xjs_set_proto(vm, prom_proto, obj_proto);
     xjs_set_builtin_proto(vm, XJS_PROTO_PROMISE, prom_proto);
-    xjs_set_global(vm, "Promise", prom_ctor);
-    def_val(vm, G, "Promise", prom_ctor, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_set_builtin_global(vm, "Promise", prom_ctor);
 
     XjsVal json_obj = xjs_new_object_proto(vm, obj_proto);
+    def_fn(vm, json_obj, "rawJSON", 1, fn_JSON_raw, NULL);
+    def_fn(vm, json_obj, "isRawJSON", 1, fn_JSON_raw, (void *)1);
     def_val(vm, json_obj, "parse", xjs_native_info(vm, xjs_json_builtin(false), "parse", 2), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_val(vm, json_obj, "stringify", xjs_native_info(vm, xjs_json_builtin(true), "stringify", 3), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
-    xjs_set_global(vm, "JSON", json_obj);
-    def_val(vm, G, "JSON", json_obj, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    xjs_set_builtin_global(vm, "JSON", json_obj);
     xjs_obj_define_prop(vm, json_obj, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
                         mk_str(vm, "JSON"), xjs_undefined(), xjs_undefined());
-    xjs_set_global(vm, "queueMicrotask", xjs_native_info(vm, xjs_new_native_function(vm, fn_queueMicrotask, NULL), "queueMicrotask", 1));
+    xjs_set_builtin_global(vm, "queueMicrotask", xjs_native_info(vm, xjs_new_native_function(vm, fn_queueMicrotask, NULL), "queueMicrotask", 1));
 
     /* Error subclasses */
     static const char *const err_names[] = {
@@ -2616,8 +2679,7 @@ void xjs_install_stdlib(XjsVm *vm) {
         if (i == 0) {
             base_err_proto = ep;
         }
-        xjs_set_global(vm, err_names[i], ec);
-        def_val(vm, G, err_names[i], ec, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+        xjs_set_builtin_global(vm, err_names[i], ec);
     }
 
     /* Promise operations share the VM reaction queue. Capture the intrinsics
@@ -2816,10 +2878,10 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, con, "error", 1, fn_console_log, NULL);
     def_fn(vm, con, "info", 1, fn_console_log, NULL);
     def_fn(vm, con, "debug", 1, fn_console_log, NULL);
-    xjs_set_global(vm, "console", con);
+    xjs_set_builtin_global(vm, "console", con);
 
     /* globalThis */
-    xjs_set_global(vm, "globalThis", G);
+    xjs_set_builtin_global(vm, "globalThis", G);
 
     /* Install RegExp + ArrayBuffer + DataView + TypedArrays */
     xjs_install_stdlib_extra(vm, G, obj_proto);

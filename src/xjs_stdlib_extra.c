@@ -296,7 +296,7 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
 
     XjsVal re_ctor = xjs_install_regexp_driver(vm, xjs_rx_default());
     xjs_set_proto(vm, xjs_class_get_proto(vm, re_ctor), obj_proto);
-    xjs_set_global(vm, "RegExp", re_ctor);
+    xjs_set_builtin_global(vm, "RegExp", re_ctor);
 
     /* ArrayBuffer & SharedArrayBuffer */
     XjsVal ab_ctor = xjs_stdlib_ctor(vm, "ArrayBuffer", 1, fn_ArrayBuffer_ctor, NULL);
@@ -307,8 +307,8 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     xjs_install_species(vm, ab_ctor);
 
     def_fn(vm, ab_ctor, "isView", 1, fn_ArrayBuffer_isView, NULL);
-    xjs_set_global(vm, "ArrayBuffer", ab_ctor);
-    xjs_set_global(vm, "SharedArrayBuffer", ab_ctor);
+    xjs_set_builtin_global(vm, "ArrayBuffer", ab_ctor);
+    xjs_set_builtin_global(vm, "SharedArrayBuffer", ab_ctor);
 
     /* Each concrete array prototype inherits the common methods. */
     XjsVal ta_ctor = xjs_stdlib_ctor(vm, "TypedArray", 0, typed_abstract_ctor, NULL);
@@ -350,7 +350,7 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
             xjs_obj_define_prop(vm, c, key, 0, bytes, xjs_undefined(), xjs_undefined());
             xjs_obj_define_prop(vm, proto, key, 0, bytes, xjs_undefined(), xjs_undefined());
         }
-        xjs_set_global(vm, typed_names[i], c);
+        xjs_set_builtin_global(vm, typed_names[i], c);
         xjs_obj_define_prop(vm, global_obj, mk_str(vm, typed_names[i]), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                             c, xjs_undefined(), xjs_undefined());
     }

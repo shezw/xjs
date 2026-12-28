@@ -505,6 +505,50 @@ static void test_gc_mark_oom(void) {
     puts("[c_host_test] Incomplete GC marking preserved the pinned graph.");
 }
 
+static void test_object_integrity(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 0);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    XjsVal o = xjs_new_object(vm), undef = xjs_undefined();
+    xjs_pin(vm, o);
+    XjsVal key = xjs_string(vm, "x", 1);
+    xjs_pin(vm, key);
+    assert(xjs_obj_set(vm, o, "x", xjs_i32(1)));
+    xjs_obj_seal(vm, o);
+    assert(!xjs_obj_is_extensible(vm, o) && xjs_obj_is_sealed(vm, o) && !xjs_obj_is_frozen(vm, o));
+    assert(!xjs_obj_delete(vm, o, key));
+    assert(!xjs_obj_define_prop(vm, o, key, XJS_PROP_DEFAULT, xjs_i32(2), undef, undef));
+    assert(xjs_obj_set_val(vm, o, key, xjs_i32(2)));
+    assert(xjs_as_i32(xjs_obj_get(vm, o, "x")) == 2);
+    xjs_obj_freeze(vm, o);
+    xjs_obj_seal(vm, o);
+    xjs_obj_prevent_extensions(vm, o);
+    assert(xjs_obj_is_frozen(vm, o));
+    assert(!xjs_obj_define_prop(vm, o, key, XJS_PROP_ENUMERABLE, xjs_i32(3), undef, undef));
+    assert(xjs_as_i32(xjs_obj_get_val(vm, o, key)) == 2);
+    xjs_unpin(vm, key);
+    xjs_unpin(vm, o);
+
+    XjsVal array = xjs_new_array(vm);
+    xjs_pin(vm, array);
+    assert(xjs_arr_push(vm, array, xjs_i32(1)));
+    assert(xjs_arr_set_len(vm, array, 8));
+    xjs_obj_seal(vm, array);
+    assert(xjs_arr_set(vm, array, 0, xjs_i32(2)));
+    assert(!xjs_arr_set(vm, array, 1, xjs_i32(3)));
+    assert(!xjs_arr_set_len(vm, array, 0) && xjs_arr_len(vm, array) == 1);
+    xjs_obj_freeze(vm, array);
+    assert(!xjs_arr_push(vm, array, xjs_i32(4)));
+    assert(!xjs_arr_set_len(vm, array, 2));
+    assert(!xjs_obj_set_val(vm, array, xjs_i32(0), xjs_i32(5)));
+    assert(xjs_as_i32(xjs_arr_get(vm, array, 0)) == 2 && xjs_arr_len(vm, array) == 1);
+    assert(!xjs_has_exception(vm));
+    xjs_unpin(vm, array);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+}
+
 static void test_object_churn(void) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 256 * 1024);
@@ -1303,6 +1347,7 @@ int main(int argc, char **argv) {
     test_hot_reentry();
     test_weak_target_order();
     test_gc_mark_oom();
+    test_object_integrity();
     test_object_churn();
     for (int interpreter = 0; interpreter <= 1; ++interpreter) {
         test_persistent_declarations(interpreter);

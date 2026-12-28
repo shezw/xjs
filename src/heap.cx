@@ -61,6 +61,7 @@ pub let u8 OBJ_KIND_BOXED_STRING = 15;
 pub let u8 OBJ_KIND_BOXED_PRIMITIVE = 16;
 pub let u8 OBJ_KIND_REVOKER = 17;
 pub let u8 OBJ_KIND_NAMESPACE = 18;
+pub let u8 OBJ_KIND_RAW_JSON = 19;
 
 pub let u8 PROP_WRITABLE     = 1;
 pub let u8 PROP_ENUMERABLE   = 2;
@@ -130,7 +131,7 @@ pub struct JsPropDesc {
     u32   atom_id = 0;
     u8    flags = 7;
     u8    pad0 = 0;
-    u16   pad1 = 0;
+    u16   position = 0; // 1-based enumeration position after re-insertion
     JsVal getter = 0;
     JsVal setter = 0;
 }
@@ -139,9 +140,8 @@ pub struct JsObjectAux {
     JsPropDesc*? descs = null;
     u32          descs_len = 0;
     u32          descs_cap = 0;
-    u8           extensible = 1;
     u8           has_accessor = 0;
-    u8           has_deleted = 0;
+    u8           reordered = 0;
     u8           null_proto = 0;
     u32          weak_next = FREE_NONE; // Only used while tracing a WeakRef.
     JsVal        aux_val0 = 0;   // Proxy target / Bound fn / WeakRef target / RegExp pattern
@@ -174,6 +174,12 @@ pub fn hidden_slot_bit(i32 slot) -> u8 {
     return slot >= 0 && slot < 8 ? (1u << (slot as <u32>)) as <u8> : 0;
 }
 
+// Monotonic integrity levels share the original byte checked by both JITs.
+pub let u8 INTEGRITY_OPEN = 0;
+pub let u8 INTEGRITY_FIXED = 1;
+pub let u8 INTEGRITY_SEALED = 2;
+pub let u8 INTEGRITY_FROZEN = 3;
+
 pub struct JsObject {
     u32           shape_id = 0;
     u32           proto_obj = NO_PROTO; // Free slots use this index for the free list.
@@ -181,7 +187,7 @@ pub struct JsObject {
     u16           native_class_id = 0;   // 0 = ordinary JS object; >=1 = host external class
     u8            gc_state = SLOT_FREE;
     u8            hidden_slots = 0;    // non-enumerable, writable, configurable data slots
-    u8            frozen = 0;
+    u8            integrity = INTEGRITY_OPEN;
     u8            special_kind = 0;      // 0=normal, 1=Map, 2=Set, 3=Proxy, ...
     void*?        native_ptr = null;     // Opaque C host pointer (e.g. Aster ScriptNode*)
     JsVal[8]      inline_slots;
@@ -1336,7 +1342,7 @@ pub struct IsolateHeap {
         o->native_class_id = 0;
         o->gc_state = SLOT_LIVE;
         o->hidden_slots = 0;
-        o->frozen = 0;
+        o->integrity = INTEGRITY_OPEN;
         o->special_kind = OBJ_KIND_NORMAL;
         o->native_ptr = null;
         o->overflow = null;
@@ -1351,7 +1357,6 @@ pub struct IsolateHeap {
         if o->aux == null {
             if let p = self.mem.zalloc(sizeof<JsObjectAux>()) {
                 JsObjectAux* ax = p as <JsObjectAux*>;
-                ax->extensible = 1;
                 ax->aux_val0 = JS_UNDEFINED;
                 ax->aux_val1 = JS_UNDEFINED;
                 ax->aux_val2 = JS_UNDEFINED;
@@ -1383,12 +1388,54 @@ pub struct IsolateHeap {
         return null;
     }
 
+    // Shapes fix the physical slot for the lifetime of the object. Keep
+    // that slot, but move a deleted/recreated key to the logical end. Only
+    // recreated keys need an explicit position. Untouched ones keep their
+    // relative order in the gaps between the explicit positions.
+    fn reinsert_key(u32 oid, JsPropDesc* d) {
+        JsObjectAux* ax = self.objs[oid].aux as <JsObjectAux*>;
+        u32 shape = self.objs[oid].shape_id;
+        i32 slot = self.shape_lookup(shape, d->atom_id);
+        if slot < 0 { return; }
+        u32 count = self.shapes[shape].prop_count as <u32>;
+        u32 old = d->position as <u32>;
+        if old == 0 {
+            u32 rank = (slot as <u32>) + 1;
+            for (u32 i = 0; i < ax->descs_len; i++) {
+                JsPropDesc* other = &ax->descs[i];
+                if other->position != 0 && self.shape_lookup(shape, other->atom_id) < slot { rank -= 1; }
+            }
+            // Find the rank-th unoccupied position.
+            u32 lo = rank; u32 hi = count;
+            while lo < hi {
+                u32 mid = (lo + hi) / 2;
+                u32 free_slots = mid;
+                for (u32 i = 0; i < ax->descs_len; i++) {
+                    u16 pos = ax->descs[i].position;
+                    if pos != 0 && pos <= mid { free_slots -= 1; }
+                }
+                if free_slots < rank { lo = mid + 1; }
+                else { hi = mid; }
+            }
+            old = lo;
+        }
+        for (u32 i = 0; i < ax->descs_len; i++) {
+            if ax->descs[i].position > old { ax->descs[i].position -= 1; }
+        }
+        d->position = count as <u16>;
+        ax->reordered = 1;
+    }
+
     fn obj_upsert_desc(u32 obj_id, u32 atom_id) -> JsPropDesc*? {
         JsObjectAux*? ax_opt = self.ensure_obj_aux(obj_id);
         if ax_opt == null { return null; }
         JsObjectAux* ax = ax_opt as <JsObjectAux*>;
         for (u32 i = 0; i < ax->descs_len; i++) {
-            if ax->descs[i].atom_id == atom_id { return &ax->descs[i]; }
+            if ax->descs[i].atom_id == atom_id {
+                JsPropDesc* entry = &ax->descs[i];
+                if (entry->flags & PROP_DELETED) != 0 { self.reinsert_key(obj_id, entry); }
+                return entry;
+            }
         }
         if ax->descs_len + 1 > ax->descs_cap {
             u32 ncap = ax->descs_cap == 0 ? 4 : ax->descs_cap * 2;
@@ -1463,13 +1510,13 @@ pub struct IsolateHeap {
     fn obj_delete_prop(u32 obj_id, u32 atom_id) -> bool {
         if obj_id >= self.objs_len { return true; }
         JsObject* o = &self.objs[obj_id];
-        if o->frozen != 0 { return !self.obj_has_own_prop(obj_id, atom_id); }
+        if o->integrity >= INTEGRITY_SEALED { return !self.obj_has_own_prop(obj_id, atom_id); }
         if let d = self.obj_find_desc(obj_id, atom_id) {
+            if (d->flags & PROP_DELETED) != 0 { return true; }
             if (d->flags & PROP_CONFIGURABLE) == 0 { return false; }
             d->flags = (d->flags | PROP_DELETED) & (~PROP_ACCESSOR);
             d->getter = JS_UNDEFINED;
             d->setter = JS_UNDEFINED;
-            if let ax = self.objs[obj_id].aux { ax->has_deleted = 1; }
             i32 sl = self.shape_lookup(o->shape_id, atom_id);
             if sl >= 0 { self.obj_write_slot(o, sl as <u16>, JS_UNDEFINED); }
             return true;
@@ -1479,7 +1526,6 @@ pub struct IsolateHeap {
         self.obj_write_slot(o, sl as <u16>, JS_UNDEFINED);
         if let d = self.obj_upsert_desc(obj_id, atom_id) {
             d->flags = PROP_DELETED;
-            if let ax = self.objs[obj_id].aux { ax->has_deleted = 1; }
         }
         return true;
     }
@@ -2548,10 +2594,30 @@ pub struct IsolateHeap {
         // Reverse the shape chain into insertion order, then compact in
         // place. The common case of named keys needs no sorting.
         u32 pos = cap;
-        while sh != 0 {
-            pos -= 1;
-            out->ids[pos] = sh;
-            sh = self.shapes[sh].parent_id;
+        if self.objs[oid].aux != null && self.objs[oid].aux->reordered != 0 {
+            memset(out->ids, 0, (cap as <usize>) * sizeof<u32>());
+            for (u32 id = sh; id != 0; id = self.shapes[id].parent_id) {
+                if let d = self.obj_find_desc(oid, self.shapes[id].atom_id) {
+                    if d->position != 0 { out->ids[d->position - 1] = id; }
+                }
+            }
+            while sh != 0 {
+                u32 id = sh;
+                sh = self.shapes[sh].parent_id;
+                if let d = self.obj_find_desc(oid, self.shapes[id].atom_id) {
+                    if d->position != 0 { continue; }
+                }
+                while pos > 0 && out->ids[pos - 1] != 0 { pos -= 1; }
+                if pos == 0 { break; }
+                pos -= 1;
+                out->ids[pos] = id;
+            }
+        } else {
+            while sh != 0 {
+                pos -= 1;
+                out->ids[pos] = sh;
+                sh = self.shapes[sh].parent_id;
+            }
         }
         u32 indexes = 0;
         u32 strings = 0;
@@ -2734,10 +2800,12 @@ pub struct IsolateHeap {
     fn store_data_slot(u32 obj_id, u32 atom_id, JsVal v) -> i32 {
         if self.mem.oom || obj_id >= self.objs_len { return -1; }
         JsObject* o = &self.objs[obj_id];
-        if o->frozen != 0 { return -1; }
+        if o->integrity == INTEGRITY_FROZEN { return -1; }
         if o->aux != null {
             if let d = self.obj_find_desc(obj_id, atom_id) {
                 if (d->flags & PROP_DELETED) != 0 {
+                    if o->integrity != INTEGRITY_OPEN { return -1; }
+                    self.reinsert_key(obj_id, d);
                     d->flags = PROP_DEFAULT;
                 } else if (d->flags & PROP_WRITABLE) == 0 && (d->flags & PROP_ACCESSOR) == 0 {
                     return -1;
@@ -2746,7 +2814,7 @@ pub struct IsolateHeap {
         }
         i32 slot = self.shape_lookup(o->shape_id, atom_id);
         if slot >= 0 { self.obj_write_slot(o, slot as <u16>, v); return slot; }
-        if o->aux != null && o->aux->extensible == 0 { return -1; }
+        if o->integrity != INTEGRITY_OPEN { return -1; }
         let (new_shape, new_slot) = self.shape_transition(o->shape_id, atom_id);
         if self.mem.oom { return -1; }
         o = &self.objs[obj_id];
@@ -2830,12 +2898,15 @@ pub struct IsolateHeap {
     fn obj_set_prop_slow(u32 obj_id, u32 atom_id, JsVal v, IcEntry* ic) {
         if self.mem.oom || obj_id >= self.objs_len { return; }
         JsObject* o = &self.objs[obj_id];
-        if o->frozen != 0 { return; }
+        if o->integrity == INTEGRITY_FROZEN { return; }
         bool can_ic = (o->aux == null);
         if o->aux != null {
             if let d = self.obj_find_desc(obj_id, atom_id) {
-                if (d->flags & PROP_DELETED) != 0 { d->flags = PROP_DEFAULT; }
-                else if (d->flags & PROP_WRITABLE) == 0 && (d->flags & PROP_ACCESSOR) == 0 { return; }
+                if (d->flags & PROP_DELETED) != 0 {
+                    if o->integrity != INTEGRITY_OPEN { return; }
+                    self.reinsert_key(obj_id, d);
+                    d->flags = PROP_DEFAULT;
+                } else if (d->flags & PROP_WRITABLE) == 0 && (d->flags & PROP_ACCESSOR) == 0 { return; }
             }
         }
         u32 cur_shape = o->shape_id;
@@ -2849,7 +2920,7 @@ pub struct IsolateHeap {
             self.obj_write_slot(o, slot as <u16>, v);
             return;
         }
-        if o->aux != null && o->aux->extensible == 0 { return; }
+        if o->integrity != INTEGRITY_OPEN { return; }
         let (new_shape, new_slot) = self.shape_transition(cur_shape, atom_id);
         if self.mem.oom { return; }
         o = &self.objs[obj_id];

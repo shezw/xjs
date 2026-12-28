@@ -109,7 +109,8 @@ let u32 NATIVE_SYMBOL_PRIMITIVE = 245;
 pub let u32 NATIVE_MAP_ITER = 246;
 let u32 NATIVE_SET_ITER = 249;
 let u32 NATIVE_TYPED_ITER = 252;
-let u32 NATIVE_SET_PROTO = 255;
+let u32 NATIVE_OBJ_SEAL = 320;
+let u32 NATIVE_OBJ_IS_SEALED = 321;
 
 pub fn string_builtin(const u8* name, u32 n) -> JsVal {
     if n == 7 && memcmp(name, "replace", 7) == 0 { return val_native_func(NATIVE_STR_REPLACE); }
@@ -1880,7 +1881,10 @@ pub struct VmIsolate {
 
     fn property_object(JsVal obj, bool create) -> u32 {
         if val_is_obj(obj) { return val_as_u32(obj); }
-        if val_is_func(obj) { return self.heap.func_prop_obj(obj, create, self.function_parent(obj)); }
+        if val_is_func(obj) {
+            if create { return self.function_props(obj, FREE_NONE); }
+            return self.heap.func_prop_obj(obj, false, self.function_parent(obj));
+        }
         if val_is_typed(obj) {
             u32 tid = val_as_u32(obj);
             if create && self.heap.typeds[tid].props_or_next == NO_PROTO {
@@ -1912,25 +1916,54 @@ pub struct VmIsolate {
         return NO_PROTO;
     }
 
-    // Array elements live outside their ordinary property object. Use the
-    // same integrity state for both stores without a descriptor per index.
     fn module_namespace(JsVal obj) -> bool {
         return val_is_obj(obj) && self.heap.objs[val_as_u32(obj)].special_kind == OBJ_KIND_NAMESPACE &&
-               self.heap.objs[val_as_u32(obj)].frozen != 0;
+               self.heap.objs[val_as_u32(obj)].integrity == INTEGRITY_FROZEN;
     }
 
-    pub fn restrict_object(JsVal obj, bool freeze) {
+    fn restrict_proxy(JsVal obj, bool freeze, bool seal) {
+        if !self.proxy_extensible(obj, true) {
+            if !self.has_exception { self.throw_type_error("Cannot prevent extensions"); }
+            return;
+        }
+        if !freeze && !seal { return; }
+        JsVal keys = self.own_property_names(obj, NATIVE_OWN_KEYS);
+        if self.has_exception || self.heap.mem.oom { return; }
+        self.heap.pin_val(keys);
+        defer self.heap.unpin_val(keys);
+        u32 id = val_as_u32(keys);
+        for (u32 i = 0; i < self.heap.arrs[id].len && !self.has_exception && !self.heap.mem.oom; i++) {
+            u32 atom = self.val_to_key_atom(self.heap.arrs[id].get(i));
+            JsVal[6] fields;
+            fields[1] = JS_FALSE;
+            u32 present = 2;
+            if freeze {
+                JsPropDesc desc; JsVal value = JS_UNDEFINED;
+                if !self.proxy_descriptor(obj, atom, &desc, &value) { continue; }
+                if (desc.flags & PROP_ACCESSOR) == 0 { fields[3] = JS_FALSE; present |= 8u; }
+            }
+            _ = self.define_fields(obj, atom, present, &fields[0], false);
+        }
+    }
+
+    // Dense and sparse elements share their property object's integrity
+    // level. Sealing a large array does not allocate a descriptor per index.
+    pub fn restrict_object(JsVal obj, bool freeze, bool seal = false) {
+        if !self.object_like(obj) { return; }
+        if self.is_proxy(obj) { self.restrict_proxy(obj, freeze, seal); return; }
         if freeze && self.module_namespace(obj) && !self.is_frozen(obj) {
             self.throw_type_error("Cannot freeze module exports"); return;
         }
-        if val_is_typed(obj) && freeze && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW &&
-           self.heap.typeds[val_as_u32(obj)].len > 0 {
-            self.throw_type_error("Cannot freeze typed array elements"); return;
-        }
         u32 oid = self.property_object(obj, true);
         if oid >= self.heap.objs_len || self.heap.mem.oom { return; }
-        if freeze { self.heap.objs[oid].frozen = 1; }
-        else if let ax = self.heap.ensure_obj_aux(oid) { ax->extensible = 0; }
+        JsObject* props = &self.heap.objs[oid];
+        if props->integrity == INTEGRITY_OPEN { props->integrity = INTEGRITY_FIXED; }
+        if val_is_typed(obj) && (freeze || seal) && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW &&
+           self.heap.typeds[val_as_u32(obj)].len > 0 {
+            self.throw_type_error("Cannot restrict typed array elements"); return;
+        }
+        if freeze { props->integrity = INTEGRITY_FROZEN; }
+        else if seal && props->integrity < INTEGRITY_SEALED { props->integrity = INTEGRITY_SEALED; }
         if val_is_arr(obj) {
             u32 aid = val_as_u32(obj);
             self.heap.arrs[aid].indexed_props = 1;
@@ -1942,32 +1975,43 @@ pub struct VmIsolate {
         if self.is_proxy(obj) { return self.proxy_extensible(obj, false); }
         if !self.object_like(obj) { return false; }
         u32 oid = self.property_object(obj, false);
-        if oid >= self.heap.objs_len { return true; }
-        if self.heap.objs[oid].frozen != 0 { return false; }
-        if let ax = self.heap.objs[oid].aux { return ax->extensible != 0; }
-        return true;
+        return oid >= self.heap.objs_len || self.heap.objs[oid].integrity == INTEGRITY_OPEN;
     }
 
-    pub fn is_frozen(JsVal obj) -> bool {
+    pub fn is_frozen(JsVal obj, bool seal_only = false) -> bool {
         if !self.object_like(obj) { return true; }
         u32 oid = self.property_object(obj, false);
         if oid >= self.heap.objs_len { return false; }
-        if self.heap.objs[oid].frozen != 0 {
-            // The only own key of an empty namespace is @@toStringTag.
-            return !self.module_namespace(obj) || self.heap.shapes[self.heap.objs[oid].shape_id].prop_count <= 1;
+        if !self.is_proxy(obj) {
+            u8 level = self.heap.objs[oid].integrity;
+            if seal_only && level >= INTEGRITY_SEALED { return true; }
+            if level == INTEGRITY_FROZEN {
+                // The only own key of an empty namespace is @@toStringTag.
+                return !self.module_namespace(obj) || self.heap.shapes[self.heap.objs[oid].shape_id].prop_count <= 1;
+            }
         }
-        if self.is_extensible(obj) { return false; }
+        if self.is_extensible(obj) || self.has_exception { return false; }
         JsVal keys = self.own_property_names(obj, NATIVE_OWN_KEYS);
         if self.has_exception || self.heap.mem.oom { return false; }
+        self.heap.pin_val(keys);
+        defer self.heap.unpin_val(keys);
         u32 id = val_as_u32(keys);
         for (u32 i = 0; i < self.heap.arrs[id].len; i++) {
             u32 atom = self.val_to_key_atom(self.heap.arrs[id].get(i));
             JsPropDesc d; JsVal value = JS_UNDEFINED;
             if self.read_own_descriptor(obj, oid, atom, &d, &value) &&
                ((d.flags & PROP_CONFIGURABLE) != 0 ||
-                (d.flags & (PROP_WRITABLE | PROP_ACCESSOR)) == PROP_WRITABLE) { return false; }
+                (!seal_only && (d.flags & (PROP_WRITABLE | PROP_ACCESSOR)) == PROP_WRITABLE)) { return false; }
+            if self.has_exception || self.heap.mem.oom { return false; }
         }
         return true;
+    }
+
+    fn apply_integrity(u32 oid, JsPropDesc* attr) {
+        if oid >= self.heap.objs_len { return; }
+        u8 level = self.heap.objs[oid].integrity;
+        if level >= INTEGRITY_SEALED { attr->flags &= ~PROP_CONFIGURABLE; }
+        if level == INTEGRITY_FROZEN { attr->flags &= ~PROP_WRITABLE; }
     }
 
     // Ordinary objects and boxed primitives have a spare GC-traced slot
@@ -2226,8 +2270,7 @@ pub struct VmIsolate {
             v[4] = JS_UNDEFINED; v[5] = JS_UNDEFINED;
             return self.proxy_define(receiver, atom, exists ? 4 : 15, &v[0]);
         }
-        if !exists && (self.heap.objs[oid].frozen != 0 ||
-            (self.heap.objs[oid].aux != null && self.heap.objs[oid].aux->extensible == 0)) { return false; }
+        if !exists && self.heap.objs[oid].integrity != INTEGRITY_OPEN { return false; }
         if val_is_arr(receiver) {
             u32 aid = val_as_u32(receiver);
             if atom == self.intern_key_bytes("length".ptr as <const u8*>, 6) { return self.set_array_length(aid, value); }
@@ -2800,7 +2843,7 @@ pub struct VmIsolate {
         }
         if arr->indexed_props != 0 {
             JsObject* props = &self.heap.objs[arr->prop_obj];
-            if props->frozen != 0 || (!arr->has(idx) && props->aux != null && props->aux->extensible == 0) {
+            if props->integrity == INTEGRITY_FROZEN || (!arr->has(idx) && props->integrity != INTEGRITY_OPEN) {
                 if strict { self.throw_type_error("Cannot write array element"); }
                 return;
             }
@@ -2839,6 +2882,20 @@ pub struct VmIsolate {
         }
         u32 limit = requested;
         if arr->indexed_props != 0 {
+            if self.heap.objs[arr->prop_obj].integrity >= INTEGRITY_SEALED {
+                if arr->sparse != 0 {
+                    u32 count = arr->data[0] as <u32>;
+                    if count > 0 {
+                        u32 last = arr->data[count * 2 - 1] as <u32>;
+                        if last >= requested { limit = last + 1; }
+                    }
+                } else {
+                    limit = arr->len;
+                    while limit > requested && !arr->has(limit - 1) { limit -= 1; }
+                }
+                arr->truncate(limit);
+                return limit == requested;
+            }
             if let ax = self.heap.objs[arr->prop_obj].aux {
                 // Shrinking stops at the highest non-configurable index.
                 for (u32 i = 0; i < ax->descs_len; i++) {
@@ -2868,6 +2925,20 @@ pub struct VmIsolate {
         attr->setter = JS_UNDEFINED;
         *value = JS_UNDEFINED;
         if self.is_proxy(obj) { return self.proxy_descriptor(obj, atom, attr, value); }
+        if val_is_str(obj) {
+            const u8*? p = null; u32 size = 0;
+            self.get_str_slice(obj, &p, &size);
+            if atom == self.intern_key_bytes("length".ptr as <const u8*>, 6) {
+                attr->flags = 0;
+                *value = val_u32(utf16_length(p as <const u8*>, size)); return true;
+            }
+            u32 index = self.index_atom(atom);
+            if index == UTF_END { return false; }
+            u32 ch = utf16_at(p as <const u8*>, size, index, false);
+            if ch == UTF_END { return false; }
+            attr->flags = PROP_ENUMERABLE;
+            *value = self.unit_string(ch); return true;
+        }
         u32 unit = self.string_index(obj, atom);
         if unit != UTF_END {
             attr->flags = PROP_ENUMERABLE;
@@ -2895,9 +2966,7 @@ pub struct VmIsolate {
                 if !arr->has(index) { return false; }
                 if let d = self.heap.obj_find_desc(oid, atom) { *attr = *d; }
                 *value = arr->get(index);
-                if oid < self.heap.objs_len && self.heap.objs[oid].frozen != 0 {
-                    attr->flags &= ~(PROP_WRITABLE | PROP_CONFIGURABLE);
-                }
+                self.apply_integrity(oid, attr);
                 return true;
             }
         }
@@ -2920,7 +2989,7 @@ pub struct VmIsolate {
             return !self.has_exception;
         }
         if (attr->flags & PROP_ACCESSOR) == 0 { *value = self.heap.obj_get_prop_no_ic(oid, atom); }
-        if self.heap.objs[oid].frozen != 0 { attr->flags &= ~(PROP_WRITABLE | PROP_CONFIGURABLE); }
+        self.apply_integrity(oid, attr);
         return true;
     }
 
@@ -3047,7 +3116,7 @@ pub struct VmIsolate {
         JsVal old_set = attr.setter;
         if !exists && ok {
             JsObject* target = &self.heap.objs[oid];
-            ok = target->frozen == 0 && (target->aux == null || target->aux->extensible != 0);
+            ok = target->integrity == INTEGRITY_OPEN;
         }
         u8 flags = old;
         if (present & 1u) != 0 { flags = self.truthy(v[0]) ? flags | PROP_ENUMERABLE : flags & (~PROP_ENUMERABLE); }
@@ -3527,12 +3596,12 @@ pub struct VmIsolate {
                     return JS_UNDEFINED;
                 }
                 return self.collect_keys(args[0], false);
-            case NATIVE_OBJ_FREEZE, NATIVE_OBJ_PREVENT:
+            case NATIVE_OBJ_FREEZE, NATIVE_OBJ_PREVENT, NATIVE_OBJ_SEAL:
                 if argc == 0 { return JS_UNDEFINED; }
-                self.restrict_object(args[0], native_id == NATIVE_OBJ_FREEZE);
+                self.restrict_object(args[0], native_id == NATIVE_OBJ_FREEZE, native_id == NATIVE_OBJ_SEAL);
                 return args[0];
-            case NATIVE_OBJ_IS_FROZEN:
-                return val_bool(argc == 0 || self.is_frozen(args[0]));
+            case NATIVE_OBJ_IS_FROZEN, NATIVE_OBJ_IS_SEALED:
+                return val_bool(argc == 0 || self.is_frozen(args[0], native_id == NATIVE_OBJ_IS_SEALED));
             case NATIVE_OBJ_EXTENSIBLE:
                 return val_bool(argc != 0 && self.is_extensible(args[0]));
             case NATIVE_MATH_SQRT:
@@ -5674,14 +5743,14 @@ pub struct VmIsolate {
     // active path and callbacks in the VM register stack, never in pool pointers.
     fn json_window(JsVal input, JsVal callback) -> bool {
         u32 base = self.reg_sp;
-        if base + 70 + 16 + 256 >= VM_REG_STACK_SIZE {
+        if base + 73 + 16 + 256 >= VM_REG_STACK_SIZE {
             self.has_error = true;
             return false;
         }
-        for (u32 i = 0; i < 70; i++) { self.regs[base+i] = JS_UNDEFINED; }
+        for (u32 i = 0; i < 73; i++) { self.regs[base+i] = JS_UNDEFINED; }
         self.regs[base+66] = input;
         self.regs[base+67] = callback;
-        self.reg_sp = base + 70;
+        self.reg_sp = base + 73;
         return true;
     }
 
@@ -5690,40 +5759,99 @@ pub struct VmIsolate {
         return self.key_atom_to_val(atom);
     }
 
-    fn json_revive(JsVal* roots, JsVal holder, u32 atom, u32 idx, JsVal v, u32 depth) -> JsVal {
+    fn json_length(JsVal array) -> u32 {
+        if val_is_arr(array) { return self.heap.arrs[val_as_u32(array)].len; }
+        u32 length = self.intern_key_bytes("length".ptr as <const u8*>, 6);
+        JsVal raw = self.get_prop_full(array, length, self.reg_sp + 16);
+        if self.has_exception { return 0; }
+        f64 len = self.coerce_number(raw);
+        if self.has_exception || !(len > 0.0) { return 0; }
+        if len > 4294967295.0 {
+            self.exception_val = self.named_error("RangeError", "JSON array too large");
+            self.has_exception = true; return 0;
+        }
+        return len as <u32>;
+    }
+
+    fn json_record(u32 trace, u32 parent, u32* cursor, u32 key) -> u32 {
+        if parent == FREE_NONE { return FREE_NONE; }
+        JsArray* a = &self.heap.arrs[trace];
+        u32 stop = val_as_u32(a->data[parent+4]);
+        // Usually the keys are visited in parse order. Integer keys and
+        // keys inserted by an earlier reviver can break that ordering.
+        u32 pos = *cursor;
+        JsVal k = val_i32(key as <i32>);
+        if pos >= stop || a->data[pos] != k {
+            pos = parent + 5;
+            while pos < stop && a->data[pos] != k { pos = val_as_u32(a->data[pos+4]); }
+            if pos >= stop { return FREE_NONE; }
+        }
+        *cursor = val_as_u32(a->data[pos+4]);
+        return pos;
+    }
+
+    fn json_revive(JsVal* roots, JsVal holder, u32 atom, u32 idx, JsVal v, u32 depth, u32 pos) -> JsVal {
         if depth > 64 { self.throw_type_error("JSON nesting limit"); return JS_UNDEFINED; }
         roots[depth] = v;
-        u32 id = val_as_u32(v);
-        if val_is_arr(v) {
-            u32 n = self.heap.arrs[id].len;
-            for (u32 i = 0; i < n; i++) {
-                JsVal child = self.heap.arrs[id].get(i);
-                JsVal next = self.json_revive(roots, v, 0, i, child, depth+1);
-                if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
-                if next != JS_UNDEFINED { self.heap.arr_set(id, i, next); }
-                else if i < self.heap.arrs[id].len { self.heap.arr_set(id, i, JS_HOLE_V); }
-            }
-        } else if val_is_obj(v) {
-            OwnKeys keys;
-            self.heap.own_keys(self.mod as <const SharedModule*>, id, false, 0, &keys);
-            defer keys.release(&self.heap.mem);
-            for (u32 i = 0; i < keys.count; i++) {
-                u32 key = self.heap.shapes[keys.ids[i]].atom_id;
+        u32 trace = val_as_u32(roots[72]);
+        if pos != FREE_NONE && !self.same_value(v, self.heap.arrs[trace].data[pos+1]) { pos = FREE_NONE; }
+        if self.object_like(v) {
+            bool array = self.is_array(v);
+            if self.has_exception { return JS_UNDEFINED; }
+            JsVal keys = array ? JS_UNDEFINED : self.collect_keys(v, false);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            self.heap.pin_val(keys);
+            defer self.heap.unpin_val(keys);
+            u32 count = array ? self.json_length(v) : self.heap.arrs[val_as_u32(keys)].len;
+            u32 cursor = pos == FREE_NONE ? FREE_NONE : pos + 5;
+            for (u32 i = 0; i < count; i++) {
+                u32 key = array ? self.val_to_key_atom(val_u32(i)) :
+                    self.val_to_key_atom(self.heap.arrs[val_as_u32(keys)].get(i));
+                u32 child_pos = self.json_record(trace, pos, &cursor, array ? i : key);
                 JsVal child = self.get_prop_full(v, key, self.reg_sp + 16);
                 if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
-                JsVal next = self.json_revive(roots, v, key, FREE_NONE, child, depth+1);
+                JsVal next = self.json_revive(roots, v, key, array ? i : FREE_NONE, child, depth+1, child_pos);
                 if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
-                if next == JS_UNDEFINED { _ = self.heap.obj_delete_prop(id, key); }
-                else { self.heap.obj_set_prop_direct(id, key, next); }
+                // InternalizeJSONProperty ignores a false result, but an
+                // exception from a proxy's delete/define trap propagates.
+                if next == JS_UNDEFINED { _ = self.delete_property(v, key); }
+                else if val_is_arr(v) && self.heap.arrs[val_as_u32(v)].indexed_props == 0 &&
+                        self.heap.arrs[val_as_u32(v)].fixed_length == 0 {
+                    self.heap.arr_set(val_as_u32(v), i, next);
+                } else {
+                    roots[depth+1] = next;
+                    JsVal[6] fields;
+                    fields[0] = JS_TRUE; fields[1] = JS_TRUE; fields[2] = next; fields[3] = JS_TRUE;
+                    _ = self.define_fields(v, key, 15, &fields[0], true);
+                }
+                if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
             }
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
         }
         roots[68] = self.json_key(atom, idx);
         roots[69] = v;
+        u32 ctx = self.heap.new_object_with_proto(self.object_proto_obj);
         if self.heap.mem.oom { return JS_UNDEFINED; }
-        return self.call_value_at(roots[67], holder, &roots[68], 2, self.reg_sp + 16);
+        roots[70] = val_obj(ctx);
+        if pos != FREE_NONE && !self.object_like(v) {
+            const u8*? text = null; u32 len = 0;
+            self.get_str_slice(roots[71], &text, &len);
+            u32 start = val_as_u32(self.heap.arrs[trace].data[pos+2]);
+            u32 end = val_as_u32(self.heap.arrs[trace].data[pos+3]);
+            if end >= start && end <= len {
+                JsVal source = val_local_str(self.heap.new_local_str(&text[start], end - start));
+                self.heap.obj_set_prop_direct(ctx, self.intern_key_bytes("source".ptr as <const u8*>, 6), source);
+            }
+        }
+        if self.heap.mem.oom { return JS_UNDEFINED; }
+        return self.call_value_at(roots[67], holder, &roots[68], 3, self.reg_sp + 16);
     }
 
     pub fn json_parse(JsVal input, JsVal reviver = JS_UNDEFINED) -> JsVal {
+        if !val_is_str(input) { input = self.coerce_string(input); }
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        u32 trace = self.callable(reviver) ? self.heap.new_array(16) : FREE_NONE;
+        if self.heap.mem.oom { return JS_UNDEFINED; }
         char[64] buf;
         const u8*? p = null; u32 n = 0;
         self.val_to_str_buf(input, &buf[0], &p, &n);
@@ -5738,7 +5866,7 @@ pub struct VmIsolate {
                 p = source_buf;
             } else { return JS_UNDEFINED; }
         }
-        JsVal out = xjs_json_parse(&self.heap, m, mm, p as <const u8*>, n);
+        JsVal out = xjs_json_parse(&self.heap, m, mm, p as <const u8*>, n, trace);
         if source_buf != null { self.heap.mem.free_sized(source_buf as <void*>, n as <usize>); }
         if self.heap.mem.oom { return JS_UNDEFINED; }
         if out == JS_EXCEPTION_V {
@@ -5746,20 +5874,57 @@ pub struct VmIsolate {
             self.has_exception = true;
             return JS_UNDEFINED;
         }
-        if !val_is_func(reviver) { return out; }
+        if trace == FREE_NONE { return out; }
         u32 root = self.heap.new_object();
         u32 empty = self.heap.find_or_intern_atom(m, "" as <const u8*>, 0);
         self.heap.obj_set_prop_direct(root, empty, out);
         u32 base = self.reg_sp;
         if self.heap.mem.oom || !self.json_window(val_obj(root), reviver) { return JS_UNDEFINED; }
-        JsVal result = self.json_revive(&self.regs[base], val_obj(root), empty, FREE_NONE, out, 0);
+        self.regs[base+71] = input;
+        self.regs[base+72] = val_arr(trace);
+        JsVal result = self.json_revive(&self.regs[base], val_obj(root), empty, FREE_NONE, out, 0, 0);
         self.reg_sp = base;
         return result;
+    }
+
+    fn json_filter(JsonWriter* w, JsVal replacer) {
+        if self.callable(replacer) { w->replacer = replacer; return; }
+        if !self.is_array(replacer) || self.has_exception { return; }
+        w->filtered = true;
+        u32 count = self.json_length(replacer);
+        if self.has_exception { return; }
+        w->filter.ids = &w->filter.small[0];
+        if count > 16 {
+            usize size = (count as <usize>) * sizeof<u32>();
+            if size / sizeof<u32>() != count { self.heap.mem.oom = true; return; }
+            if let buf = self.heap.mem.alloc(size) {
+                w->filter.ids = buf as <u32*>;
+                w->filter.allocated = size;
+            } else { return; }
+        }
+        for (u32 i = 0; i < count && !self.heap.mem.oom; i++) {
+            JsVal key = val_is_arr(replacer) ? self.array_element(val_as_u32(replacer), i) :
+                self.get_prop_full(replacer, self.val_to_key_atom(val_u32(i)), self.reg_sp + 16);
+            if self.has_exception { return; }
+            if val_is_obj(key) && (val_is_num(self.unbox_primitive(key)) ||
+               self.heap.objs[val_as_u32(key)].special_kind == OBJ_KIND_BOXED_STRING) {
+                w->path[71] = key;
+                key = self.coerce_string(key);
+                if self.has_exception { return; }
+            }
+            if !val_is_num(key) && !val_is_str(key) { continue; }
+            u32 atom = self.val_to_key_atom(key);
+            u32 j = 0;
+            while j < w->filter.count && w->filter.ids[j] != atom { j += 1; }
+            if j == w->filter.count { w->filter.ids[w->filter.count] = atom; w->filter.count += 1; }
+        }
     }
 
     fn json_options(JsonWriter* w, JsVal replacer, JsVal gap) {
         const SharedModule* m = self.mod as <const SharedModule*>;
         w->hook = self.heap.find_or_intern_atom(m, "toJSON" as <const u8*>, 6);
+        self.json_filter(w, replacer);
+        if self.has_exception || self.heap.mem.oom { return; }
         if val_is_obj(gap) {
             if val_is_num(self.unbox_primitive(gap)) { gap = val_num(self.coerce_number(gap)); }
             else if self.heap.objs[val_as_u32(gap)].special_kind == OBJ_KIND_BOXED_STRING { gap = self.coerce_string(gap); }
@@ -5779,31 +5944,6 @@ pub struct VmIsolate {
                 utf8_append(&w->gap[0], &w->gap_size, unit);
             }
         }
-        if val_is_func(replacer) { w->replacer = replacer; }
-        if !val_is_arr(replacer) { return; }
-        w->filtered = true;
-        JsArray* arr = &self.heap.arrs[val_as_u32(replacer)];
-        w->filter.ids = &w->filter.small[0];
-        if arr->len > 16 {
-            usize size = (arr->len as <usize>) * sizeof<u32>();
-            if let buf = self.heap.mem.alloc(size) {
-                w->filter.ids = buf as <u32*>;
-                w->filter.allocated = size;
-            } else { return; }
-        }
-        for (u32 i = 0; i < arr->len && !self.heap.mem.oom; i++) {
-            JsVal key = arr->data[i];
-            if !val_is_num(key) && !val_is_str(key) { continue; }
-            char[64] buf; const u8*? p = null; u32 n = 0;
-            self.val_to_str_buf(key, &buf[0], &p, &n);
-            u32 atom = self.heap.find_or_intern_atom(m, p as <const u8*>, n);
-            u32 j = 0;
-            while j < w->filter.count && w->filter.ids[j] != atom { j += 1; }
-            if j == w->filter.count {
-                w->filter.ids[j] = atom;
-                w->filter.count += 1;
-            }
-        }
     }
 
     fn json_transform(JsonWriter* w, JsVal holder, u32 atom, u32 idx, JsVal v, u32 depth) -> JsVal {
@@ -5814,10 +5954,10 @@ pub struct VmIsolate {
             method = self.get_prop_full(v, w->hook, self.reg_sp + 16);
             if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
         }
-        if !val_is_func(method) && w->replacer == JS_UNDEFINED { return v; }
+        if !self.callable(method) && w->replacer == JS_UNDEFINED { return v; }
         w->path[68] = self.json_key(atom, idx);
         if self.heap.mem.oom { return JS_UNDEFINED; }
-        if val_is_func(method) {
+        if self.callable(method) {
             v = self.call_value_at(method, v, &w->path[68], 1, self.reg_sp + 16);
             if self.has_exception || self.heap.mem.oom || self.has_error { return JS_UNDEFINED; }
         }
@@ -5826,9 +5966,21 @@ pub struct VmIsolate {
         return self.call_value_at(w->replacer, holder, &w->path[68], 2, self.reg_sp + 16);
     }
 
+    fn release_json_keys(JsVal names) {
+        if names != JS_UNDEFINED { self.heap.unpin_val(names); }
+    }
+
     fn json_write(JsonWriter* w, JsVal v, u32 depth) {
         if self.has_exception || self.heap.mem.oom || self.has_error { return; }
+        // A toJSON or replacer result can be reachable only from this frame.
+        w->path[depth] = v;
         if val_is_obj(v) {
+            if self.heap.objs[val_as_u32(v)].special_kind == OBJ_KIND_RAW_JSON {
+                JsVal raw = self.heap.obj_get_prop_no_ic(val_as_u32(v), self.intern_key_bytes("rawJSON".ptr as <const u8*>, 7));
+                const u8*? text = null; u32 n = 0;
+                self.get_str_slice(raw, &text, &n);
+                w->push_bytes(text as <const u8*>, n); return;
+            }
             JsVal inner = self.unbox_primitive(v);
             if val_is_num(inner) { v = val_num(self.coerce_number(v)); }
             else if inner == JS_TRUE || inner == JS_FALSE || val_is_bigint(inner) { v = inner; }
@@ -5839,23 +5991,24 @@ pub struct VmIsolate {
             self.throw_type_error("Cannot serialize BigInt"); return;
         }
         const SharedModule* m = self.mod as <const SharedModule*>;
-        if !val_is_obj(v) && !val_is_arr(v) {
-            w->write_scalar(&self.heap, m, v);
+        if !self.object_like(v) || self.callable(v) {
+            w->write_scalar(&self.heap, m, self.callable(v) ? JS_NULL : v);
             return;
         }
         if depth > 64 { self.throw_type_error("JSON nesting limit"); return; }
         for (u32 i = 0; i < depth; i++) {
             if w->path[i] == v { self.throw_type_error("Circular JSON value"); return; }
         }
-        w->path[depth] = v;
         u32 id = val_as_u32(v);
-        if val_is_arr(v) {
-            u32 n = self.heap.arrs[id].len;
+        if self.is_array(v) {
+            u32 n = self.json_length(v);
+            if self.has_exception { return; }
             w->push_byte(91);
             for (u32 i = 0; i < n && !self.heap.mem.oom && !self.has_exception && !self.has_error; i++) {
                 if i > 0 { w->push_byte(44); }
                 if w->gap_size != 0 { w->indent(depth+1); }
-                JsVal child = self.array_element(id, i);
+                JsVal child = val_is_arr(v) ? self.array_element(id, i) :
+                    self.get_prop_full(v, self.val_to_key_atom(val_u32(i)), self.reg_sp + 16);
                 child = self.json_transform(w, v, 0, i, child, depth+1);
                 self.json_write(w, child, depth+1);
             }
@@ -5863,23 +6016,33 @@ pub struct VmIsolate {
             w->push_byte(93);
             return;
         }
+        if self.has_exception { return; }
         OwnKeys keys;
-        if !w->filtered { self.heap.own_keys(m, id, false, 0, &keys); }
+        bool generic = !val_is_obj(v) || self.is_proxy(v) || self.heap.objs[id].special_kind == OBJ_KIND_NAMESPACE;
+        JsVal names = JS_UNDEFINED;
+        if !w->filtered {
+            if generic { names = self.collect_keys(v, false); }
+            else { self.heap.own_keys(m, id, false, 0, &keys); }
+        }
         defer keys.release(&self.heap.mem);
-        u32 count = w->filtered ? w->filter.count : keys.count;
+        if self.has_exception || self.heap.mem.oom { return; }
+        if names != JS_UNDEFINED { self.heap.pin_val(names); }
+        defer self.release_json_keys(names);
+        u32 count = w->filtered ? w->filter.count : (generic ? self.heap.arrs[val_as_u32(names)].len : keys.count);
         w->push_byte(123);
         bool first = true;
         for (u32 i = 0; i < count && !self.heap.mem.oom && !self.has_exception && !self.has_error; i++) {
             // Snapshot keys once, but re-read the property after each callback.
-            u32 atom = w->filtered ? w->filter.ids[i] : self.heap.shapes[keys.ids[i]].atom_id;
+            u32 atom = w->filtered ? w->filter.ids[i] : (generic ?
+                self.val_to_key_atom(self.heap.arrs[val_as_u32(names)].get(i)) : self.heap.shapes[keys.ids[i]].atom_id);
             JsVal child = JS_UNDEFINED;
-            if w->filtered || self.heap.objs[id].aux != null {
+            if w->filtered || generic || self.heap.objs[id].aux != null {
                 child = self.get_prop_full(v, atom, self.reg_sp + 16);
             } else {
                 child = self.heap.obj_read_slot(&self.heap.objs[id], self.heap.shapes[keys.ids[i]].slot_idx);
             }
             child = self.json_transform(w, v, atom, FREE_NONE, child, depth+1);
-            if child == JS_UNDEFINED || val_is_func(child) || val_is_symbol(child) { continue; }
+            if child == JS_UNDEFINED || self.callable(child) || val_is_symbol(child) { continue; }
             const u8*? p = null; u32 n = 0;
             self.heap.resolve_atom(m, atom, &p, &n);
             if !first { w->push_byte(44); }
@@ -5899,22 +6062,24 @@ pub struct VmIsolate {
         w.init(&self.heap.mem, 256);
         defer w.release();
         if self.heap.mem.oom { return JS_UNDEFINED; }
-        self.json_options(&w, replacer, gap);
         u32 base = self.reg_sp;
-        if self.has_exception || self.heap.mem.oom || !self.json_window(input, replacer) { return JS_UNDEFINED; }
+        if !self.json_window(input, replacer) { return JS_UNDEFINED; }
+        defer self.restore_reg_sp(base);
         w.path = &self.regs[base];
+        w.path[72] = gap;
+        self.json_options(&w, replacer, gap);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
         u32 empty = self.heap.find_or_intern_atom(self.mod as <const SharedModule*>, "" as <const u8*>, 0);
         JsVal holder = JS_UNDEFINED;
-        if val_is_func(replacer) {
+        if w.replacer != JS_UNDEFINED {
             u32 root = self.heap.new_object();
             self.heap.obj_set_prop_direct(root, empty, input);
             holder = val_obj(root);
             w.path[66] = holder;
         }
         JsVal v = self.json_transform(&w, holder, empty, FREE_NONE, input, 0);
-        bool skip = v == JS_UNDEFINED || val_is_func(v) || val_is_symbol(v);
+        bool skip = v == JS_UNDEFINED || self.callable(v) || val_is_symbol(v);
         if !skip { self.json_write(&w, v, 0); }
-        self.reg_sp = base;
         if skip || self.has_exception || self.has_error { return JS_UNDEFINED; }
         return w.finish(&self.heap);
     }
@@ -5996,7 +6161,8 @@ pub struct VmIsolate {
             if !proto && !(size == 4 && memcmp(key, "name", 4) == 0) &&
                 !(size == 6 && (memcmp(key, "length", 6) == 0 || memcmp(key, "caller", 6) == 0)) &&
                 !(size == 9 && memcmp(key, "arguments", 9) == 0) {
-                return self.heap.func_prop_obj(fn_v, create, create ? self.function_parent(fn_v) : self.function_proto_obj);
+                if create { return self.function_props(fn_v, FREE_NONE); }
+                return self.heap.func_prop_obj(fn_v, false, self.function_proto_obj);
             }
         }
         u32 oid = self.heap.func_prop_obj(fn_v, true, self.function_parent(fn_v));
@@ -6211,11 +6377,12 @@ pub struct VmIsolate {
                     return self.heap.obj_read_slot(po, slot as <u16>);
                 }
             }
+            if po->aux != null && po->aux->null_proto != 0 { return JS_UNDEFINED; }
             cur = po->proto_obj;
             guard += 1;
         }
-        if self.object_proto_obj != NO_PROTO {
-            return self.heap.obj_get_prop_no_ic(self.object_proto_obj, atom_id);
+        if self.object_proto_obj != NO_PROTO && oid != self.object_proto_obj {
+            return self.get_prop_with_recv(val_obj(self.object_proto_obj), vo, atom_id, scratch_base);
         }
         return JS_UNDEFINED;
     }
@@ -6261,8 +6428,14 @@ pub struct VmIsolate {
                     }
                 }
             }
+            if self.heap.obj_has_own_prop(cur, atom_id) || (po->aux != null && po->aux->null_proto != 0) {
+                self.set_prop_full(vo, atom_id, vv, scratch_base); return;
+            }
             cur = po->proto_obj;
             guard += 1;
+        }
+        if self.object_proto_obj != NO_PROTO && self.heap.obj_has_own_prop(self.object_proto_obj, atom_id) {
+            self.set_prop_full(vo, atom_id, vv, scratch_base); return;
         }
         self.heap.obj_set_prop_slow(oid, atom_id, vv, ic);
     }
@@ -6357,6 +6530,8 @@ pub struct VmIsolate {
             if n == 21 && memcmp(p, "getOwnPropertySymbols", 21) == 0 { return val_native_func(NATIVE_OBJECT_SYMBOLS); }
             if n == 2 && memcmp(p, "is", 2) == 0 { return val_native_func(NATIVE_OBJECT_IS); }
             if n == 4 && memcmp(p, "keys", 4) == 0 { return val_native_func(NATIVE_OBJ_KEYS); }
+            if n == 4 && memcmp(p, "seal", 4) == 0 { return val_native_func(NATIVE_OBJ_SEAL); }
+            if n == 8 && memcmp(p, "isSealed", 8) == 0 { return val_native_func(NATIVE_OBJ_IS_SEALED); }
             if n == 6 && memcmp(p, "freeze", 6) == 0 { return val_native_func(NATIVE_OBJ_FREEZE); }
             if n == 8 && memcmp(p, "isFrozen", 8) == 0 { return val_native_func(NATIVE_OBJ_IS_FROZEN); }
             if n == 12 && memcmp(p, "isExtensible", 12) == 0 { return val_native_func(NATIVE_OBJ_EXTENSIBLE); }
@@ -6421,8 +6596,8 @@ pub struct VmIsolate {
                 cur = o->proto_obj;
                 guard += 1;
             }
-            if self.object_proto_obj != NO_PROTO {
-                return self.heap.obj_get_prop_no_ic(self.object_proto_obj, atom_id);
+            if self.object_proto_obj != NO_PROTO && oid != self.object_proto_obj {
+                return self.get_prop_with_recv(val_obj(self.object_proto_obj), recv_v, atom_id, scratch_base);
             }
             return JS_UNDEFINED;
         }
@@ -6628,17 +6803,18 @@ pub struct VmIsolate {
                     }
                 }
                 if !deleted && self.heap.shape_lookup(o->shape_id, atom_id) >= 0 {
-                    if o->frozen != 0 {
+                    if o->integrity == INTEGRITY_FROZEN {
                         if strict { self.throw_type_error("Property is frozen"); }
                         return;
                     }
                     own = cur == oid;
                     break;
                 }
-                cur = o->proto_obj;
+                if o->aux != null && o->aux->null_proto != 0 { break; }
+                cur = o->proto_obj == NO_PROTO && cur != self.object_proto_obj ? self.object_proto_obj : o->proto_obj;
                 guard += 1;
             }
-            if !own && (recv->frozen != 0 || (recv->aux != null && recv->aux->extensible == 0)) {
+            if !own && recv->integrity != INTEGRITY_OPEN {
                 if strict { self.throw_type_error("Object is not extensible"); }
                 return;
             }
@@ -6749,13 +6925,11 @@ pub struct VmIsolate {
             return;
         }
         u32 oid = self.property_object(recv, true);
-        if oid >= self.heap.objs_len || self.heap.objs[oid].frozen != 0 {
+        if oid >= self.heap.objs_len || self.heap.objs[oid].integrity >= INTEGRITY_SEALED ||
+           (self.heap.objs[oid].integrity != INTEGRITY_OPEN && !self.heap.obj_has_own_prop(oid, atom)) {
             self.throw_type_error("Cannot define class field"); return;
         }
-        if let ax = self.heap.objs[oid].aux {
-            if ax->extensible == 0 && !self.heap.obj_has_own_prop(oid, atom) {
-                self.throw_type_error("Object is not extensible"); return;
-            }
+        if self.heap.objs[oid].aux != null {
             if let d = self.heap.obj_find_desc(oid, atom) {
                 if (d->flags & (PROP_CONFIGURABLE | PROP_DELETED)) == 0 {
                     self.throw_type_error("Cannot redefine property"); return;
@@ -6840,7 +7014,7 @@ pub struct VmIsolate {
             if idx != UTF_END {
                 if self.heap.arrs[aid].has(idx) {
                     u32 oid = self.heap.arrs[aid].prop_obj;
-                    if oid < self.heap.objs_len && self.heap.objs[oid].frozen != 0 { return false; }
+                    if oid < self.heap.objs_len && self.heap.objs[oid].integrity >= INTEGRITY_SEALED { return false; }
                     if let d = self.heap.obj_find_desc(self.heap.arrs[aid].prop_obj, atom) {
                         if (d->flags & PROP_CONFIGURABLE) == 0 { return false; }
                         d->flags = PROP_DEFAULT; d->getter = JS_UNDEFINED; d->setter = JS_UNDEFINED;
@@ -7104,7 +7278,7 @@ pub struct VmIsolate {
                     if val_is_obj(vo) {
                         u32 oid = val_as_u32(vo);
                         JsObject* o = &self.heap.objs[oid];
-                        if o->aux == null && o->special_kind != OBJ_KIND_PROXY && o->special_kind != OBJ_KIND_EXOTIC && o->frozen == 0 && oid != self.global_obj {
+                        if o->aux == null && o->special_kind != OBJ_KIND_PROXY && o->special_kind != OBJ_KIND_EXOTIC && o->integrity == INTEGRITY_OPEN && oid != self.global_obj {
                             IcEntry* ic = &self.ic_cache[cache_start + ic_idx];
                             if o->shape_id == ic->shape_id && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
                                 o->inline_slots[ic->slot_idx] = vv;

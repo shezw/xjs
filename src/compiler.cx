@@ -501,6 +501,7 @@ pub struct Compiler {
     u32 atom_Float32Array = 0;
     u32 atom_Float64Array = 0;
     u32 atom_Object = 0;
+    bool inherited_object_properties = false;
     u32 atom_keys = 0;
     u32 atom_freeze = 0;
     u32 atom_Math = 0;
@@ -5089,6 +5090,39 @@ pub struct Compiler {
         self.free_regs_to(mark);
     }
 
+    // The prototype setter in an object initializer ignores primitives.
+    // Call the intrinsic directly even if the user replaced Object or its
+    // prototype accessor. This uses the existing bytecode instruction set.
+    fn literal_prototype(u8 obj, u8 value) {
+        u8 mark = self.fs()->reg_top;
+        u8 base = self.alloc_reg();
+        u8 first = self.alloc_reg();
+        u8 second = self.alloc_reg();
+        _ = self.emit(enc_abc(OP_TYPEOF, base, value, 0));
+        _ = self.emit(enc_abx(OP_LOADK, first, self.mod->add_const(val_shared_str(self.mod->intern_cstr("object")))));
+        _ = self.emit(enc_abc(OP_EQ, second, base, first));
+        u32 apply = self.emit(enc_asbx(OP_JMP_TRUE, second, 0));
+        _ = self.emit(enc_abx(OP_LOADK, first, self.mod->add_const(val_shared_str(self.mod->intern_cstr("function")))));
+        _ = self.emit(enc_abc(OP_EQ, second, base, first));
+        u32 skip = self.emit(enc_asbx(OP_JMP_FALSE, second, 0));
+        self.patch_jmp(apply, self.cur_code_len());
+        _ = self.emit(enc_abx(OP_LOADK, base, self.mod->add_const(val_native_func(NATIVE_SET_PROTO))));
+        _ = self.emit(enc_abc(OP_MOV, first, obj, 0));
+        _ = self.emit(enc_abc(OP_MOV, second, value, 0));
+        _ = self.emit(enc_abc(OP_CALL, base, 2, 0));
+        self.patch_jmp(skip, self.cur_code_len());
+        self.free_regs_to(mark);
+    }
+
+    fn literal_data(u8 obj, u8 value, u32 atom, bool explicit_proto) {
+        if !self.inherited_object_properties && !explicit_proto && !self.match_atom(atom, "__proto__") {
+            self.emit_set_prop_atom(obj, value, atom); return;
+        }
+        u8 key = self.alloc_reg();
+        _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(atom))));
+        _ = self.emit(enc_abc(OP_DEF_FIELD, obj, value, key));
+    }
+
     fn compile_primary_into(u8 dst) {
         switch self.cur.kind {
             case TK_REGEX, TK_SLASH, TK_SLASH_EQ:
@@ -5206,6 +5240,7 @@ pub struct Compiler {
             case TK_LBRACE:
                 u32 slot = self.fs()->module_slot;
                 bool ns = slot != 0 && self.modules[slot - 1].namespace_pos == self.cur.start;
+                bool proto_seen = false;
                 self.next_token();
                 _ = self.emit(enc_abc(OP_NEW_OBJ, dst, ns ? 1 : 0, 0));
                 u8 mark = self.fs()->reg_top;
@@ -5258,6 +5293,7 @@ pub struct Compiler {
                         kreg = self.alloc_reg();
                         self.compile_expr_into(kreg);
                         self.expect(TK_RBRACK, "expected ']' in computed property key");
+                        _ = self.emit(enc_abc(OP_TO_KEY, kreg, kreg, 0));
                     } else if self.cur.kind == TK_STR {
                         katom = self.intern_escaped_str(self.cur.start, self.cur.len);
                         self.next_token();
@@ -5286,7 +5322,7 @@ pub struct Compiler {
                         if is_comp {
                             if acc_kind == 1      { _ = self.emit(enc_abc(OP_DEF_COMP_GET, dst, kreg, vreg)); }
                             else if acc_kind == 2 { _ = self.emit(enc_abc(OP_DEF_COMP_SET, dst, kreg, vreg)); }
-                            else                  { _ = self.emit(enc_abc(OP_SET_ELEM, dst, kreg, vreg)); }
+                            else                  { _ = self.emit(enc_abc(OP_DEF_FIELD, dst, vreg, kreg)); }
                         } else {
                             if acc_kind == 1 {
                                 u8 ic = self.alloc_ic(katom);
@@ -5307,21 +5343,25 @@ pub struct Compiler {
                                     _ = self.emit(enc_abc(OP_DEF_COMP_SET, dst, kreg, vreg));
                                 }
                             } else {
-                                self.emit_set_prop_atom(dst, vreg, katom);
+                                self.literal_data(dst, vreg, katom, proto_seen);
                             }
                         }
                     } else if self.cur.kind == TK_COLON {
                         self.next_token();
-                        if is_comp { self.compile_assign_into(vreg); }
+                        if is_comp || self.match_atom(katom, "__proto__") { self.compile_assign_into(vreg); }
                         else { self.compile_named_assign(vreg, katom); }
                         if is_comp {
-                            _ = self.emit(enc_abc(OP_SET_ELEM, dst, kreg, vreg));
+                            _ = self.emit(enc_abc(OP_DEF_FIELD, dst, vreg, kreg));
+                        } else if self.match_atom(katom, "__proto__") {
+                            if proto_seen { self.fail("duplicate prototype setter"); return; }
+                            proto_seen = true;
+                            self.literal_prototype(dst, vreg);
                         } else {
-                            self.emit_set_prop_atom(dst, vreg, katom);
+                            self.literal_data(dst, vreg, katom, proto_seen);
                         }
                     } else if is_ident_key && !is_comp {
                         self.emit_load_var(katom, vreg);
-                        self.emit_set_prop_atom(dst, vreg, katom);
+                        self.literal_data(dst, vreg, katom, proto_seen);
                     } else {
                         self.fail("expected ':' or '(' in object literal"); return;
                     }
@@ -6590,6 +6630,9 @@ pub struct Compiler {
         self.atom_Float32Array = m->intern_cstr("Float32Array");
         self.atom_Float64Array = m->intern_cstr("Float64Array");
         self.atom_Object       = m->intern_cstr("Object");
+        // Standalone bundles start without an Object.prototype. Hosts that
+        // install Object must bypass inherited setters in every initializer.
+        self.inherited_object_properties = m->find_global(self.atom_Object) >= 0;
         self.atom_keys         = m->intern_cstr("keys");
         self.atom_freeze       = m->intern_cstr("freeze");
         self.atom_Math         = m->intern_cstr("Math");

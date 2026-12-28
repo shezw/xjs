@@ -130,6 +130,49 @@ CASES = {
         console.log(JSON.stringify([1/0,0/0,-1/0,-0,undefined,function(){}]));
         console.log(JSON.stringify({a:undefined,b:function(){},c:null}));
     """, 'undefined\n[null,null,null,0,null,null]\n{"c":null}'),
+    "object-integrity": ("""
+        const a=[1,,3];a.length=100;
+        Object.seal(a);
+        a[0]=5;a[1]=2;a.length=0;
+        console.log(Object.isSealed(a),Object.isFrozen(a),a.length,a[0],1 in a,delete a[2]);
+        Object.freeze(a);Object.seal(a);Object.preventExtensions(a);a[0]=9;
+        console.log(Object.isFrozen(a),a[0],Object.isSealed(Object.preventExtensions({})));
+    """, "true false 3 5 false false\ntrue 5 true"),
+    "object-integrity-sparse": ("""
+        const a=[]; a[1000000]=10;a.length=1100000;
+        Object.seal(a);a[1000000]=20;a.length=12;
+        console.log(a.length,a[1000000],delete a[1000000],Object.isSealed(a));
+        Object.freeze(a);a[1000000]=30;
+        console.log(a[1000000],Object.isFrozen(a),Object.keys(a).join());
+    """, "1000001 20 false true\n20 true 1000000"),
+    "object-reinsert": ("""
+        const o={a:1,2:2,b:3,c:4,1:5,d:6};
+        for(let i=0;i<1000;i++){delete o.b;o.b=i;delete o.a;o.a=i+1;}
+        console.log(Object.keys(o).join(),JSON.stringify(o));
+        delete o.c; o.c=7;
+        console.log(Object.keys(o).join());
+    """, "1,2,c,d,b,a {\"1\":5,\"2\":2,\"c\":4,\"d\":6,\"b\":999,\"a\":1000}\n1,2,d,b,a,c"),
+    "object-proto-literal": ("""
+        const p={x:5};const o={__proto__:p, ['__proto__']:42, y:8};
+        console.log(o.x,o.__proto__,Object.keys(o).join());
+        const q={__proto__:17,z:1};console.log(Object.keys(q).join(),Object.hasOwn(q,'__proto__'));
+    """, "5 42 __proto__,y\nz false"),
+    "json-duplicate-source": ("""
+        const result=JSON.parse('{"x":0,"x":1.000}',(k,v,c)=>{
+            if (k==='x') console.log(v,c.source);
+            return v;
+        });
+    """, "1 1.000"),
+    "json-callback-source": ("""
+        const s='{"x":1.000,"y":1e0,"z":[1234567890123456789,-0,null]}';
+        const out=JSON.parse(s,function(k,v,c){
+            if(k==='x') this.y=2;
+            console.log(k||'root',c.source);
+            return v;
+        });
+        console.log(out.y);
+    """, "x 1.000\ny undefined\n0 1234567890123456789\n1 -0\n2 null\nz undefined\nroot undefined\n2"),
+    "object-duplicate-proto": ("({__proto__:0, '__proto__':null});", None),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));
@@ -1630,6 +1673,12 @@ def main(cases=CASES, formats=FORMATS, description=__doc__):
                             actual = run([d/"xjs-rt", bc], mode)
                     else:
                         actual = f"compilation failed {actual!r}"
+                # CreateJSONParseRecord uses the last definition for duplicate
+                # keys. QuickJS 2026-06-04 loses its source. Keep this visible
+                # and require the specified result on every XJS path and Node.
+                if name == "json-duplicate-source" and mode == "quickjs" and actual == "1 undefined":
+                    print(f"{name} {mode}: known reference difference {actual!r}")
+                    continue
                 total += 1
                 if actual != expected:
                     failed += 1

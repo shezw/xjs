@@ -119,6 +119,69 @@ int main(void) {
         "Object.hasOwn(Proxy,'prototype')].join('|');})()",
         "true|true|ok|ffff|[3,false,\"x\"]|false");
 
+    run_check(vm, "Raw JSON validation and branding",
+        "(function(){const s='1234567890123456789',r=JSON.rawJSON(s);let n=0;"
+        "for(const invalid of ['{}','[]',' 1','1 ','','1,2']){"
+        "try{JSON.rawJSON(invalid);}catch(e){if(e instanceof SyntaxError)n++;}"
+        "}"
+        "return [n,Object.isFrozen(r),Object.getPrototypeOf(r)===null,JSON.isRawJSON(r),"
+        "JSON.isRawJSON(new Proxy(r,{})),JSON.isRawJSON({rawJSON:s}),JSON.stringify({n:r})].join('|');})()",
+        "6|true|true|true|false|false|{\"n\":1234567890123456789}");
+
+    run_check(vm, "JSON proxies and replacer keys",
+        "(function(){const a=new Proxy([1,2],{get(t,k){if(k==='1')return 8;return t[k];}});"
+        "let err=0;"
+        "try{JSON.stringify(new Proxy({},{ownKeys(){throw 47;}}));}catch(e){err=e;}"
+        "return [JSON.stringify(a),err,JSON.stringify({x:1,2:4},[Object(2),Object('x')])].join('|');})()",
+        "[1,8]|47|{\"2\":4,\"x\":1}");
+
+    run_check(vm, "Reviver redefining subsequent fields",
+        "(function(){const a=JSON.parse('{\"a\":1,\"b\":2,\"c\":3}',function(k,v){"
+        "if(k==='a') Object.defineProperty(this,'b',{configurable:false,writable:false});"
+        "if(k==='b') return 42;"
+        "if(k==='c') return undefined;"
+        "return v;"
+        "});return JSON.stringify(a);})()",
+        "{\"a\":1,\"b\":2}");
+
+    run_check(vm, "Group keys and entry iterator close",
+        "(function(){const key={},parts=Object.groupBy([1,2,3],v=>v%2?'__proto__':'even');"
+        "const map=Map.groupBy([1,2,3],v=>v%2?key:1);let closed=0;"
+        "function* it(){try{yield ['x',1];yield 2;}finally{closed++;}}"
+        "try{Object.fromEntries(it());}catch(e){if(e instanceof TypeError)closed++;}"
+        "return [Object.getPrototypeOf(parts)===null,parts.__proto__,map.get(key),closed,"
+        "Object.fromEntries([['__proto__',34]]).__proto__].join('|');})()",
+        "true|1,3|1,3|2|34");
+
+    run_check(vm, "Descriptor staging and enumeration",
+        "(function(){const o={},p={get a(){delete this.b;return 1;},b:2};let caught=0;"
+        "try{Object.defineProperties(o,{x:{value:1},y:{get:1}});}catch(e){if(e instanceof TypeError)caught++;}"
+        "const src={get a(){delete this.b;return 4;},b:5};"
+        "return [caught,Object.hasOwn(o,'x'),Object.entries(p),JSON.stringify(Object.assign({},src))].join('|');})()",
+        "1|false|a,1|{\"a\":4}");
+
+    run_check(vm, "Prototype properties and literal fields",
+        "(function(){let seen=0;const get=function(){return this.x;};"
+        "Object.prototype.__defineSetter__('xx',function(v){seen+=v;});"
+        "try{const a={xx:3,x:5},p={};p.__defineGetter__('y',get);"
+        "const b={__proto__:p,x:7};b.xx=4;"
+        "return [a.xx,seen,b.y,b.__lookupGetter__('y')===get].join('|');"
+        "}finally{delete Object.prototype.xx;}})()",
+        "3|4|7|true");
+
+    run_check(vm, "Seal a proxy and freeze a non-empty view",
+        "(function(){const ops=[],target={x:1},p=new Proxy(target,{"
+        "preventExtensions(o){ops.push(1);return Reflect.preventExtensions(o);},"
+        "ownKeys(o){ops.push(2);return Reflect.ownKeys(o);},"
+        "defineProperty(o,k,d){ops.push(3);return Reflect.defineProperty(o,k,d);}"
+        "});"
+        "Object.seal(p);"
+        "const a=new Uint8Array(1);let err=false;"
+        "try{Object.freeze(a);}catch(e){err=e instanceof TypeError;}"
+        "return [ops.join(''),Object.isSealed(target),Object.isFrozen(target),"
+        "Reflect.defineProperty(p,'x',{configurable:true}),err,Object.isExtensible(a)].join('|');})()",
+        "123|true|false|false|true|false");
+
     /* ECMA-262 IteratorDestructuringAssignmentEvaluation calls IteratorStep
        for an elision without reading value. The vendored QuickJS reads it. */
     run_check(vm, "Elision skips IteratorValue but closes unfinished iterators",
