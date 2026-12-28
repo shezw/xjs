@@ -18,13 +18,15 @@ XJS is an embeddable JavaScript engine written in **CX** for Aster and the Spica
 Run JavaScript source with the interpreter or ARM64 JIT, ship precompiled `.xjb` files
 with a **147.7 KiB runtime on macOS ARM64**, or embed the engine through its [C11 API](include/xjs.h).
 
-[JavaScript support](#javascript-support) · [Binary size](#binary-size) · [Performance](#performance) · [Memory budget](#memory-budget) · [Build and test](#building-and-verifying)
+[JavaScript support](#javascript-support) · [Test262](docs/test262.md) · [Binary size](#binary-size) · [Performance](#performance) · [Memory budget](#memory-budget) · [Build and test](#building-and-verifying)
 
 ## JavaScript support
 
 XJS targets a **modern ECMAScript subset**. Its [optional standard library](include/xjs_stdlib.h)
 targets ES2022 and selected newer APIs. The examples link to tests for each execution environment.
-Full ECMAScript conformance has yet to be measured with Test262.
+The [Test262 results and runner](docs/test262.md) cover a pinned TC39 snapshot.
+The 77-variant smoke suite passes on the C host. The full suite still has
+substantial gaps, including built-ins, property descriptors and early errors.
 
 | Area | Examples | Where to check |
 |---|---|---|
@@ -86,15 +88,15 @@ include Mach-O headers and data. `__text` counts native instructions. One KiB is
 
 | Artifact | Contents | Build | File | `__text` |
 |---|---|---|---:|---:|
-| `xjs-rt` | Bytecode interpreter, no parser or JIT | `-Oz` | 147.7 KiB | 115.3 KiB |
-| `xjs_sz` | Source compiler, VM and ARM64 JIT | `-Oz` | 278.4 KiB | 229.0 KiB |
-| `xjs` | Compact CLI | `-O3` | 587.6 KiB | 473.4 KiB |
-| `xjs-rt` + RegExp | Bytecode interpreter with libregexp | `-Oz` | 230.8 KiB | 149.2 KiB |
-| `xjs_sz` + RegExp | CLI with libregexp | `-Oz` | 361.3 KiB | 258.0 KiB |
-| `xjs` + RegExp | CLI used for the timings below | `-O3` | 710.7 KiB | 536.5 KiB |
-| Minimal C host | Create VM, evaluate source, drain tasks, destroy VM | `-Oz` | 293.9 KiB | 215.5 KiB |
-| C host with standard library | Same host plus built-ins and RegExp dependencies | `-Oz` | 416.5 KiB | 286.0 KiB |
-| `libxjs.a` | Engine and C API before linking host or optional library | `-O3` | 866.3 KiB | 520.2 KiB |
+| `xjs-rt` | Bytecode interpreter, no parser or JIT | `-Oz` | 147.7 KiB | 119.0 KiB |
+| `xjs_sz` | Source compiler, VM and ARM64 JIT | `-Oz` | 278.4 KiB | 229.3 KiB |
+| `xjs` | Compact CLI | `-O3` | 604.1 KiB | 474.6 KiB |
+| `xjs-rt` + RegExp | Bytecode interpreter with libregexp | `-Oz` | 230.8 KiB | 152.9 KiB |
+| `xjs_sz` + RegExp | CLI with libregexp | `-Oz` | 361.3 KiB | 258.3 KiB |
+| `xjs` + RegExp | CLI used for the timings below | `-O3` | 711.0 KiB | 537.7 KiB |
+| Minimal C host | Create VM, evaluate source, drain tasks, destroy VM | `-Oz` | 294.2 KiB | 217.9 KiB |
+| C host with standard library | Same host plus built-ins and RegExp dependencies | `-Oz` | 433.0 KiB | 290.1 KiB |
+| `libxjs.a` | Engine and C API before linking host or optional library | `-O3` | 874.4 KiB | 525.7 KiB |
 
 The `-Oz` builds use `-Wl,-dead_strip -Wl,-x`. Only the standalone `xjs-rt`
 build sets `-DXJS_RUNTIME_ONLY` to omit JIT dispatch and host callbacks.
@@ -105,8 +107,9 @@ ARM32 builds still need on-device measurements.
 
 ## Performance
 
-For the effect of the semantic fixes on XJS, see the
-[alternating runs against `f997238`](docs/arm64-hot-paths.md#semantic-regressions-and-performance).
+For the cost of the changes within XJS, see the
+[semantic regression measurements](docs/arm64-hot-paths.md#semantic-regressions-and-performance)
+and the [interpreter dispatch comparison](docs/arm64-hot-paths.md#dispatch-after-nested-compilation).
 The table below compares engines on the same M4.
 
 [15 scripts](bench/cases/) · QuickJS 2026-06-04 · Node.js 26.3.0 (V8 14.6).
@@ -116,21 +119,21 @@ The last column divides QuickJS time by XJS JIT time before rounding. Above 1× 
 
 | Workload | XJS interpreter | XJS ARM64 JIT | QuickJS | V8 JIT | QJS / XJS |
 |---|---:|---:|---:|---:|---:|
-| [Integer loop](bench/cases/01_tight_loop.js) | 53.22 | 14.75 | 78.23 | 8.24 | 5.30× |
-| [Recursive Fibonacci (32)](bench/cases/02_fib32.js) | 117.63 | 14.75 | 93.51 | 14.95 | 6.34× |
-| [Object property updates](bench/cases/03_obj_ic_prop.js) | 41.89 | 8.81 | 30.67 | 6.55 | 3.48× |
-| [Sieve (200,000)](bench/cases/04_sieve200k.js) | 7.62 | 3.10 | 9.57 | 7.56 | 3.09× |
-| [Floating-point physics](bench/cases/05_physics_f64.js) | 172.78 | 54.34 | 137.69 | 18.84 | 2.53× |
-| [VDOM build and diff](bench/cases/06_aster_vdom.js) | 15.17 | 15.01 | 22.81 | 9.81 | 1.52× |
-| [JSON round trips](bench/cases/07_aster_json.js) | 14.36 | 14.59 | 37.48 | 15.33 | 2.57× |
-| [2D transforms](bench/cases/08_aster_numeric.js) | 12.66 | 4.19 | 11.85 | 4.80 | 2.83× |
-| [Closures and callbacks](bench/cases/09_closures_hof.js) | 10.68 | 6.84 | 7.93 | 7.07 | 1.16× |
-| [Class-based DOM tree](bench/cases/10_class_dom_tree.js) | 9.13 | 8.79 | 10.46 | 5.63 | 1.19× |
-| [Exceptions](bench/cases/11_try_catch_error.js) | 2.99 | 3.32 | 13.20 | 28.73 | 3.98× |
-| [Typed array DSP](bench/cases/12_typed_array_dsp.js) | 4.94 | 1.37 | 6.04 | 6.08 | 4.40× |
-| [Array and string methods](bench/cases/13_array_str_hof.js) | 1.12 | 1.13 | 1.73 | 4.43 | 1.53× |
-| [Async and Promises](bench/cases/14_async_promise.js) | 0.57 | 0.61 | 2.42 | 5.76 | 3.98× |
-| [Modern syntax, Map and Set](bench/cases/15_modern_es_collections.js) | 0.75 | 0.94 | 0.76 | 4.26 | 0.80× |
+| [Integer loop](bench/cases/01_tight_loop.js) | 54.51 | 15.59 | 81.45 | 8.88 | 5.22× |
+| [Recursive Fibonacci (32)](bench/cases/02_fib32.js) | 124.62 | 15.58 | 94.56 | 15.78 | 6.07× |
+| [Object property updates](bench/cases/03_obj_ic_prop.js) | 44.88 | 9.16 | 31.31 | 6.83 | 3.42× |
+| [Sieve (200,000)](bench/cases/04_sieve200k.js) | 7.99 | 3.14 | 9.68 | 8.71 | 3.08× |
+| [Floating-point physics](bench/cases/05_physics_f64.js) | 182.64 | 64.97 | 140.04 | 20.67 | 2.16× |
+| [VDOM build and diff](bench/cases/06_aster_vdom.js) | 16.37 | 18.00 | 26.54 | 11.90 | 1.47× |
+| [JSON round trips](bench/cases/07_aster_json.js) | 14.35 | 16.12 | 37.48 | 15.78 | 2.33× |
+| [2D transforms](bench/cases/08_aster_numeric.js) | 13.45 | 4.21 | 12.05 | 4.96 | 2.86× |
+| [Closures and callbacks](bench/cases/09_closures_hof.js) | 10.83 | 7.17 | 8.38 | 7.39 | 1.17× |
+| [Class-based DOM tree](bench/cases/10_class_dom_tree.js) | 9.56 | 9.12 | 10.29 | 5.16 | 1.13× |
+| [Exceptions](bench/cases/11_try_catch_error.js) | 3.05 | 3.00 | 12.42 | 30.45 | 4.15× |
+| [Typed array DSP](bench/cases/12_typed_array_dsp.js) | 5.20 | 1.36 | 6.06 | 7.58 | 4.45× |
+| [Array and string methods](bench/cases/13_array_str_hof.js) | 1.16 | 1.21 | 2.06 | 5.18 | 1.70× |
+| [Async and Promises](bench/cases/14_async_promise.js) | 0.56 | 0.65 | 2.75 | 5.59 | 4.22× |
+| [Modern syntax, Map and Set](bench/cases/15_modern_es_collections.js) | 0.78 | 0.81 | 0.71 | 4.61 | 0.88× |
 
 [`bench/compare.sh`](bench/compare.sh) times the script body inside each engine.
 XJS includes JIT compilation and the microtask drain. The timers exclude process
@@ -173,10 +176,10 @@ allocator, JIT pages and any temporary storage used by `realloc`.
 
 | [C host test](tests/c_host_test.c) with an 8 MiB limit | Peak tracked heap | Result |
 |---|---:|---|
-| 4,000 VDOM rows, five diffs in a fresh VM | 6.411 MiB | Pass |
-| 3,000 JSON items, five round trips in a fresh VM | 6.959 MiB | Pass |
-| JSON → VDOM → JSON → VDOM on one VM | 6.963 MiB | Pass |
-| VDOM → JSON → VDOM → JSON on one VM | 6.963 MiB | Pass |
+| 4,000 VDOM rows, five diffs in a fresh VM | 6.421 MiB | Pass |
+| 3,000 JSON items, five round trips in a fresh VM | 6.969 MiB | Pass |
+| JSON → VDOM → JSON → VDOM on one VM | 6.972 MiB | Pass |
+| VDOM → JSON → VDOM → JSON on one VM | 6.973 MiB | Pass |
 
 The reused VM calls `xjs_gc_collect(vm)` between scripts. When the VM is idle,
 this can release unused tails of the object, array and string pools while
@@ -185,7 +188,7 @@ disabled. See the [shared VM measurements](docs/arm64-hot-paths.md#reusing-one-v
 for the effect of allocator behavior and retained objects. For repeated work,
 pin the functions with `xjs_pin`, invoke them with `xjs_call`, and release them
 with `xjs_unpin` when done. In 32 alternating calls the tracked peak stayed at
-7,300,284 bytes after warmup.
+7,310,078 bytes after warmup.
 
 ## Building and verifying
 
@@ -290,6 +293,26 @@ allocator count. The [ARM64 performance review](docs/arm64-hot-paths.md)
 covers whole scripts, closure calls, object allocation, deep property reads
 and [the 8 MiB host tests](docs/arm64-hot-paths.md#large-graphs-under-an-8-mib-budget).
 
+### Test262
+
+The official suite is an optional, pinned submodule. To run the default
+[44-file smoke set](tests/test262-smoke.txt), use the CX toolchain and
+QuickJS sources above, Python 3.9 or later and PyYAML.
+
+```bash
+git submodule update --init --depth 1 -- tests/test262
+python3 -m pip install PyYAML
+bash tests/build_test262.sh
+python3 -B tests/test262_runner_test.py
+python3 -B tests/run_test262.py
+python3 -B tests/run_test262.py --no-jit
+```
+
+The test executable installs the standard library and links the module
+loader. Ordinary builds have no Test262 dependency. See the [full results,
+filters and regression comparison](docs/test262.md) for `--all`, `--feature`,
+`--shard`, JSON reports and separate CLI and bytecode measurements.
+
 ### Enabling RegExp
 
 Reuse the generated C files, Bash arrays and C host test from the previous
@@ -332,7 +355,7 @@ xjs/
 ├── include/                  # C11 embedding headers (xjs.h, xjs_stdlib.h, xjs_jit_mem.h)
 ├── src/                      # CX engine core (compiler, VM, GC, JSON, modules, ARM64/ARM32 JIT) + C stdlib
 ├── bridge/qjs_compat/        # QuickJS C API compatibility shim for Aster / Spica
-├── tests/                    # C host and stdlib tests, cross-engine scripts, RegExp and module graphs
+├── tests/                    # C host and stdlib tests, cross-engine scripts, module graphs and optional Test262
 ├── bench/                    # Cross-engine benchmark cases & comparison runner
 └── docs/xjs-spec.md          # Architecture spec & phased roadmap
 ```

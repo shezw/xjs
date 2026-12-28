@@ -1,0 +1,38 @@
+// XJS Engine
+// tests/test262_module.cx    2026-12-28
+//  ______     __  __     ______     ______     __     __
+// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+//
+// @link    : https://github.com/shezw/xjs
+// @author  : shezw
+// @email   : hello@shezw.com
+
+// Link the normal C API and CLI module loader for the test binary only.
+// The public archive stays independent of the file loader.
+extern "C" include "xjs.h";
+extern "C" include "string.h";
+
+import capi;
+import module_loader;
+
+pub fn test262_module(XjsVm* handle, const char* path, bool check_only) -> i32 {
+    XjsVmImpl* vm = (handle as <void*>) as <XjsVmImpl*>;
+    ModuleLoader loader;
+    loader.regexp_driver = vm->iso.regexp_driver;
+    if !loader.compile_entry(&vm->mod, path) {
+        memcpy(&vm->last_err[0], &loader.err_msg[0], 256);
+        return loader.resolution_error ? 6 : 1;
+    }
+    if check_only { return 0; }
+    vm->iso.sync_module(&vm->mod);
+    if vm->iso.heap.mem.oom { return 3; }
+    _ = vm->iso.run();
+    if vm->iso.heap.mem.oom { return 3; }
+    if vm->iso.has_exception { return 2; }
+    if vm->iso.module_pending { return 13; }
+    if vm->iso.has_error { return 5; }
+    return 0;
+}

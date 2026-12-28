@@ -136,8 +136,8 @@ dispatch and produce the same peaks as the default ARM64 runs.
 
 | Evaluation order | First peak | Peak over four evaluations | Remaining budget |
 |---|---:|---:|---:|
-| JSON → VDOM → JSON → VDOM | 7,297,441 B | 7,300,788 B | 1,087,820 B |
-| VDOM → JSON → VDOM → JSON | 6,722,686 B | 7,301,580 B | 1,087,028 B |
+| JSON → VDOM → JSON → VDOM | 7,307,235 B | 7,310,582 B | 1,078,026 B |
+| VDOM → JSON → VDOM → JSON | 6,732,398 B | 7,311,374 B | 1,077,234 B |
 
 Every VDOM evaluation returned 40,000 and every JSON evaluation returned
 3,302,120 through the log callback. The host and VM agreed on peak bytes.
@@ -162,8 +162,8 @@ orders with and without JIT dispatch, giving 256 verified results.
 
 | First fixture | Eval peak at 4 | Eval peak at 32 | Pinned peak at 4 | Pinned peak at 32 |
 |---|---:|---:|---:|---:|
-| VDOM | 7,301,580 B | 7,319,052 B | 7,300,284 B | 7,300,284 B |
-| JSON | 7,300,788 B | 7,318,260 B | 7,300,284 B | 7,300,284 B |
+| VDOM | 7,311,374 B | 7,328,846 B | 7,310,078 B | 7,310,078 B |
+| JSON | 7,310,582 B | 7,328,054 B | 7,310,078 B | 7,310,078 B |
 
 Each new evaluation appends compiled code to the shared module and grows
 the [VM's inline cache](../src/vm.cx). Across 14 additional pairs of scripts
@@ -230,7 +230,7 @@ from the [README comparison](../README.md#performance).
 The baseline is [`f997238`](https://github.com/shezw/xjs/commit/f9972384cb464e6e2828df1b32eceac263672e8f).
 Each cell is the median time in milliseconds for 21 fresh `bench-file` runs
 on the same M4 at `-O3`. The middle build includes the UTF-16, JSON, BigInt,
-binding, class, module and Promise changes through XJB6. The current build
+binding, class, module and Promise changes through XJB6. The last build (`4dc7048`)
 adds generator support, error options, iterators and the [optional RegExp
 engine](../README.md#enabling-regexp). Each round shuffles the script and
 mode pairs and rotates the three builds for each pair. All 1,890 outputs
@@ -238,7 +238,7 @@ matched the corresponding Node and QuickJS results. The last row adds
 individual medians. The [cross-engine table](../README.md#performance)
 uses the best of three runs.
 
-| Script | Baseline JIT | XJB6 JIT | Current JIT | Baseline interpreter | XJB6 interpreter | Current interpreter |
+| Script | Baseline JIT | XJB6 JIT | XJB7 JIT | Baseline interpreter | XJB6 interpreter | XJB7 interpreter |
 |---|---:|---:|---:|---:|---:|---:|
 | 01_tight_loop | 16.686 | 15.536 | 15.379 | 67.649 | 63.823 | 57.644 |
 | 02_fib32 | 15.524 | 15.468 | 15.525 | 116.077 | 116.803 | 124.813 |
@@ -264,7 +264,7 @@ In the latter comparison, the JIT took 1.327 ms longer on floating-point
 physics and 0.500 ms longer on JSON. The interpreter saved 6.179 ms on
 the tight loop but took 8.010 ms longer on recursive Fibonacci.
 
-Summing each round separately, the current build ran faster than the
+Summing each round separately, `4dc7048` ran faster than the
 baseline in 19 of 21 rounds in each mode. It ran faster than the XJB6
 build in 14 rounds with JIT and 13 with the interpreter. The middle half of
 the paired differences against XJB6 ranged from −2.8% to +0.9% with JIT
@@ -315,9 +315,9 @@ build ran faster in 20 rounds. The preceding XJB6 build measured 3.054 ms
 in this comparison.
 
 The compact standalone runtime grew from 101,128 bytes at `f997238` to
-118,024 bytes at XJB6 and 151,256 bytes now. Its `__text` measured 68,612,
+118,024 bytes at XJB6 and 151,256 bytes at `4dc7048`. Its `__text` measured 68,612,
 91,312 and 118,080 bytes respectively. Linking the [RegExp backend](../include/xjs_regex.h)
-brings the current executable to 236,312 bytes with 152,784 bytes of native
+brings that executable to 236,312 bytes with 152,784 bytes of native
 instructions. Only the standalone runtime sets `XJS_RUNTIME_ONLY`. The CLI
 and C library retain JIT dispatch and embedding hooks.
 
@@ -329,13 +329,67 @@ allocation failure. The host tests cover a 1 MiB budget and inject failures
 at 35 allocation or resize positions. The allocator returns to zero live
 blocks on VM destruction.
 
+## Dispatch after nested compilation
+
+Test262 harness scripts exercise repeated global evaluation and dynamic
+compilation inside a running function. A call to `eval` or `new Function`
+can move the module's code, constants, prototypes and inline cache tables.
+[`2a5c2d6`](https://github.com/shezw/xjs/commit/2a5c2d6106826c380d349d2ea27fe9fd32c10d1f)
+removed stale pointer accesses. Reloading this state on each instruction
+also slowed down arithmetic and loops in the interpreter.
+
+[`31009dd`](https://github.com/shezw/xjs/commit/31009ddd43e25f538f1112643e7579095adc352e)
+keeps the code pointer and a numeric cache offset through fast instructions.
+The VM refreshes the state after slow instructions, frame changes, host
+interrupts and collection. The [C test](../tests/c_host_test.c) compiles an
+8 KiB script from a loop interrupt and checks the resumed loop's result.
+The [Test262 runs](test262.md#measured-baseline) show the same outcome for
+each variant before and after this optimization.
+
+The following builds use the same M4, Clang flags and RegExp sources.
+The columns show median milliseconds for 21 fresh processes per script
+and mode, with the same rotation as the preceding comparison. All 1,890
+outputs agreed with Node and QuickJS.
+
+| Script | `4dc7048` JIT | `2a5c2d6` JIT | `31009dd` JIT | `4dc7048` interpreter | `2a5c2d6` interpreter | `31009dd` interpreter |
+|---|---:|---:|---:|---:|---:|---:|
+| 01_tight_loop | 16.284 | 16.232 | 16.157 | 59.612 | 64.791 | 58.236 |
+| 02_fib32 | 15.989 | 16.352 | 16.152 | 129.247 | 132.363 | 128.256 |
+| 03_obj_ic_prop | 9.506 | 9.543 | 9.585 | 44.614 | 46.748 | 45.633 |
+| 04_sieve200k | 3.397 | 3.609 | 3.437 | 8.309 | 9.564 | 8.370 |
+| 05_physics_f64 | 60.256 | 59.706 | 59.538 | 183.714 | 211.235 | 189.248 |
+| 06_aster_vdom | 16.431 | 17.431 | 16.587 | 17.863 | 18.266 | 17.543 |
+| 07_aster_json | 15.361 | 15.712 | 15.754 | 15.689 | 16.199 | 15.771 |
+| 08_aster_numeric | 4.436 | 4.464 | 4.459 | 14.320 | 16.923 | 13.985 |
+| 09_closures_hof | 7.441 | 8.068 | 7.306 | 11.574 | 12.038 | 11.427 |
+| 10_class_dom_tree | 8.954 | 9.571 | 9.714 | 9.941 | 10.552 | 9.969 |
+| 11_try_catch_error | 3.272 | 3.400 | 3.353 | 3.319 | 3.340 | 3.250 |
+| 12_typed_array_dsp | 1.494 | 1.462 | 1.475 | 5.403 | 6.130 | 5.469 |
+| 13_array_str_hof | 1.291 | 1.282 | 1.274 | 1.249 | 1.256 | 1.224 |
+| 14_async_promise | 0.650 | 0.640 | 0.636 | 0.658 | 0.643 | 0.634 |
+| 15_modern_es_collections | 0.898 | 0.930 | 0.921 | 0.845 | 0.890 | 0.890 |
+| **Sum** | **165.660** | **168.402** | **166.348** | **506.357** | **550.938** | **509.905** |
+
+Relative to `4dc7048`, the sum of the 15 medians increased by **0.42% with
+the JIT** and **0.70% with the interpreter**. The largest JIT slowdown was
+the class-based DOM tree, from 8.954 to 9.714 ms (+8.5%). The interpreter's
+floating-point physics case moved from 183.714 to 189.248 ms (+3.0%).
+Compared to `2a5c2d6`, the dispatch change reduced the interpreter sum by
+7.45% and the JIT sum by 1.22%. Small differences varied across rounds.
+
+The compact runtime measured 151,240 bytes, including 121,904 bytes of
+`__text`. The linked C host with the standard library grew from 416.5 KiB
+to 433.0 KiB. The extra Test262 host and module bridge are test-only builds.
+The [8 MiB measurements](#reusing-one-vm) use the production C archive.
+
 ## Verification
 
-- [166 scripts](../tests/semantics.py) passed 664 XJS checks across the CLI, interpreter, C host with the standard library and compile/runtime path. [22 RegExp cases](../tests/regexp.py) passed another 88 checks with libregexp enabled. Node and QuickJS matched all 188 expectations.
-- [58 module graphs](../tests/modules.py) passed 224 XJS checks, including rejection, pending evaluation and running bytecode after hiding the source tree. Node matched all 58 expectations. QuickJS matched the 55 enabled cases. The runner lists the three exceptions. Test262 coverage remains unmeasured.
-- The compact build passed the script and module suites. Both builds read XJB3 through XJB7 fixtures with the CLI and standalone runtime. All four readers matched all 15 benchmark results for bundles from four compiler versions. Older readers rejected unsupported headers. Upgrade readers first and recompile to pick up compiler fixes.
-- The CLI self-tests, C11 and standard library tests, all 976 XJS checks and 15 benchmark scripts passed with AddressSanitizer and UndefinedBehaviorSanitizer. The sanitizers cover generated C and host code. They cannot instrument native instructions emitted by the JIT.
-- The ARM32 CLI and library entry points passed CX translation and host C compilation. With JIT disabled, the CLI produced byte-for-byte identical bundles to the compact ARM64 CLI for 120 scripts and modules, rejected six invalid scripts and read all 60 benchmark bundles. This checks the entry point on the M4. ARM32 execution and device memory use remain unmeasured.
+- The [Test262 baseline](test262.md#measured-baseline) compares all 103,970 selected variants by file and execution mode. JIT and interpreter statuses agreed for every variant. The separate [smoke set](../tests/test262-smoke.txt) passed 77/77 in both modes with the C standard library. The CLI and runtime results are listed separately.
+- [172 scripts](../tests/semantics.py) passed 688 XJS checks across the CLI, interpreter, C host with the standard library and compile/runtime path. [22 RegExp cases](../tests/regexp.py) passed another 88 checks with libregexp enabled. Node and QuickJS matched all 194 expectations.
+- [58 module graphs](../tests/modules.py) passed 224 XJS checks, including rejection, pending evaluation and running bytecode after hiding the source tree. Node matched all 58 expectations. QuickJS matched the 55 enabled cases. The runner lists the three exceptions.
+- The compact build passed the script and module suites. Both builds read XJB3 through XJB7 fixtures with the CLI and standalone runtime. All four readers matched all 15 benchmark results for bundles from five compiler versions. Older readers rejected unsupported headers. Upgrade readers first and recompile to pick up compiler fixes.
+- The CLI self-tests, C11 and standard library tests, all 1,000 XJS checks and 15 benchmark scripts passed with AddressSanitizer and UndefinedBehaviorSanitizer. The sanitizers cover generated C and host code. They cannot instrument native instructions emitted by the JIT.
+- The ARM32 CLI and library entry points passed CX translation and host C compilation. With JIT disabled, the CLI produced byte-for-byte identical bundles to the compact ARM64 CLI for 120 scripts and modules, rejected six invalid scripts and read all 75 benchmark bundles. This checks the entry point on the M4. ARM32 execution and device memory use remain unmeasured.
 
 ### Checking the ARM32 CLI on the host
 

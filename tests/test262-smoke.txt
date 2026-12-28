@@ -1,0 +1,60 @@
+# XJS Engine
+# tests/test262-smoke.txt    2026-12-28
+#  ______     __  __     ______     ______     __     __
+# /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+# \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+#  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+#   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+#
+# @link    : https://github.com/shezw/xjs
+# @author  : shezw
+# @email   : hello@shezw.com
+
+# Paths are relative to the pinned Test262 test directory. Keep this list
+# runnable on the standard-library host, including both script variants.
+harness/assert-notsamevalue-zeros.js
+harness/assert-samevalue-nan.js
+harness/propertyhelper-verifyenumerable-enumerable-symbol.js
+harness/wellKnownIntrinsicObjects.js
+language/comments/hashbang/not-empty.js
+language/global-code/script-decl-func-dups.js
+language/arguments-object/10.6-12-1.js
+language/future-reserved-words/let-strict.js
+language/line-terminators/comment-single-lf.js
+language/statements/const/block-local-closure-get-before-initialization.js
+language/statements/switch/S12.11_A1_T4.js
+language/statements/while/S12.6.2_A4_T2.js
+language/statements/for/12.6.3_2-3-a-ii-18.js
+language/statements/for/12.6.3_2-3-a-ii-7.js
+language/expressions/class/private-getter-brand-check-multiple-evaluations-of-class-factory.js
+language/expressions/class/elements/static-private-method-and-instance-method-brand-check.js
+language/expressions/await/async-await-interleaved.js
+language/expressions/yield/star-rhs-iter-nrml-res-value-final.js
+built-ins/GeneratorPrototype/next/return-yield-expr.js
+built-ins/Array/prototype/at/prop-desc.js
+built-ins/BigInt/constructor-from-binary-string.js
+built-ins/BigInt/asIntN/arithmetic.js
+built-ins/DataView/prototype/getFloat32/negative-byteoffset-throws.js
+built-ins/DataView/prototype/getInt16/to-boolean-littleendian.js
+built-ins/DataView/prototype/getFloat64/minus-zero.js
+built-ins/Error/cause_property.js
+built-ins/JSON/parse/duplicate-proto.js
+built-ins/JSON/parse/reviver-call-order.js
+built-ins/JSON/parse/text-negative-zero.js
+built-ins/JSON/stringify/replacer-array-order.js
+built-ins/Object/hasOwn/hasown.js
+built-ins/Promise/resolve/resolve-thenable.js
+built-ins/RegExp/prototype/exec/u-lastindex-adv.js
+built-ins/String/prototype/at/returns-code-unit.js
+built-ins/TypedArray/prototype/buffer/invoked-as-accessor.js
+staging/sm/Math/acosh-exact.js
+
+# Includes modules that must fail during parsing, linking or execution.
+language/module-code/early-dup-export-decl.js
+language/module-code/ambiguous-export-bindings/error-import-named.js
+language/module-code/instn-resolve-err-syntax-1.js
+language/module-code/eval-self-abrupt.js
+language/module-code/instn-named-bndng-const.js
+language/module-code/instn-iee-bndng-fun.js
+language/module-code/top-level-await/await-awaits-thenables.js
+language/module-code/top-level-await/async-module-does-not-block-sibling-modules.js
