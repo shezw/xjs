@@ -73,7 +73,49 @@ static XjsVal collect_now(XjsVm *vm, void *data, XjsVal receiver, int argc, cons
     return xjs_undefined();
 }
 
+/* Keep the full Unicode workload within the default embedding budget.
+   The C string stays valid while pinned, including across an explicit collection. */
+static void test_long_strings(void) {
+    XjsConfig cfg = { .memory_limit = 8 * 1024 * 1024 };
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    const char code[] =
+        "(function(){const block=String.fromCodePoint(...Array(10000).fill(0x1F600));"
+        "let s='';for(let i=0;i<105;i++)s+=block;"
+        "if(s.length!==2100000||s.codePointAt(0)!==128512||!/^\\p{Emoji}+$/u.test(s))throw 1;"
+        "return s;})()";
+    XjsVal out;
+    if (xjs_eval(vm, code, sizeof code - 1, &out) != XJS_OK || !xjs_is_string(out)) {
+        fprintf(stderr, "[FAIL] Large UTF-16 construction or match\n");
+        exit(1);
+    }
+    xjs_pin(vm, out);
+    xjs_gc_collect(vm);
+    size_t len = 0;
+    const char *p = xjs_as_cstr(vm, out, &len);
+    if (!p || len != 4200000 || p[len] != 0) {
+        fprintf(stderr, "[FAIL] UTF-16 to UTF-8 conversion under budget\n");
+        exit(1);
+    }
+    for (size_t i = 0; i < len; i += 4) {
+        if (memcmp(p + i, "\xF0\x9F\x98\x80", 4)) {
+            fprintf(stderr, "[FAIL] UTF-8 bytes at %zu\n", i);
+            exit(1);
+        }
+    }
+    xjs_gc_collect(vm);
+    XjsStats st;
+    xjs_stats(vm, &st);
+    assert(st.peak_bytes <= cfg.memory_limit && !st.oom_triggered);
+    assert(xjs_as_cstr(vm, out, &len) == p && len == 4200000);
+    printf("[stdlib] UTF-16 to UTF-8 peak=%zu B collections=%u\n", st.peak_bytes, st.gc_runs);
+    xjs_unpin(vm, out);
+    xjs_vm_destroy(vm);
+}
+
 int main(void) {
+    test_long_strings();
     XjsConfig cfg = {0};
     cfg.quiet_print = true;
     XjsVm *vm = xjs_vm_create(&cfg);
@@ -541,6 +583,23 @@ int main(void) {
         "s.adopt(4,async x=>{disposalLog.push(x);collectNow();await 0;disposalLog.push(5);});"
         "})().then(()=>disposalLog.push('done'),e=>disposalLog.push(e));disposalLog.join();", "4");
     run_check(vm, "Async disposal after drain", "disposalLog.join()", "4,5,s,a,b,done");
+
+    run_check(vm, "Character builder gets all arguments before conversion",
+        "(function(){const values=Array(10000).fill(65);let log='';"
+        "values[0]={valueOf(){log+='v';collectNow();return 66}};"
+        "Object.defineProperty(values,'9999',{get(){log+='g';collectNow();return 67}});"
+        "const s=Reflect.apply(String.fromCodePoint,null,values);"
+        "values[0]=0x110000;try{String.fromCodePoint.apply(null,values)}catch(e){log+=e.name}"
+        "return [log,s.length,s[0],s[9999],s.charAt({valueOf(){collectNow();return 1}})].join('|');})()",
+        "gvgRangeError|10000|B|C|A");
+
+    run_check(vm, "UTF-16 prefixes, hash keys and GC",
+        "(function(){const a=Array(1023).fill(0x4e2d);a.push(0xd83d);"
+        "const s=String.fromCharCode(...a),t=s+'\\ude00',u=s+'\\ude03';collectNow();"
+        "const m=new Map([[s,1],[t,2],[u,3]]),prefix='中'.repeat(1023);"
+        "const o={[t]:7};collectNow();return [s.length,t.codePointAt(1023),u.codePointAt(1023),"
+        "m.get(prefix+'\\ud83d'),m.get(prefix+'😀'),m.get(prefix+'😃'),o[prefix+'😀'],t.endsWith('😀')].join('|');})()",
+        "1024|128512|128515|1|2|3|7|true");
 
     run_check(vm, "URI octets, delimiters and surrogate handling",
         "(function(){const s=unescape('%uD83D%uDE00'),raw='%2f%3F%23';"

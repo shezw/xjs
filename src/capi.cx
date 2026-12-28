@@ -280,6 +280,7 @@ pub fn xjs_as_cstr(XjsVm*? vm_opt, XjsVal v, usize*? out_len) -> const char*? {
     const u8*? p = null; u32 sl = 0;
     vm->iso.get_str_slice(v, &p, &sl);
     if let ol = out_len { *ol = sl as <usize>; }
+    if vm->iso.heap.mem.oom && vm->iso.wide_text(v) != null { return null; }
     return p as <const char*>;
 }
 

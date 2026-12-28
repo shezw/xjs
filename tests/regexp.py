@@ -26,6 +26,14 @@ CASES = {
         console.log(Object.keys(m).join(),Object.keys(m.indices).join());
     """, "dgu (?<face>😀)(.) true 4 1 中😀好🙂\n😀 好 😀 [[1,4],[1,3],[3,4]]\ntrue\n"
          "0,1,2,index,input,groups,indices 0,1,2,groups"),
+    "bounded-character-repeat": (r"""
+        const face='😀', text='a'.repeat(4095)+face+'a'.repeat(4101);
+        const full=/^[a😀]+$/dgu;
+        const m=full.exec(text);
+        console.log(m[0].length,m.indices[0].join(),full.lastIndex,full.test(text),full.lastIndex);
+        console.log(/^\p{ASCII}+$/u.test(text),/^.+$/u.test(text),/^[a😀]+$/u.test(text+'x'));
+        console.log(/^a+$/m.test('b\n'+'a'.repeat(9000)),/^(a|😀)+$/u.test(text));
+    """, "8198 0,8198 8198 false 0\nfalse true false\ntrue true"),
     "optional-capture": (r"""
         const m=/(a)(?<c>c)?(?<a>d)(?<b>e)/d.exec("xade");
         console.log(m.groups.a,m.groups.c,JSON.stringify(m.indices));

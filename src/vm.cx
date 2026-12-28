@@ -110,6 +110,7 @@ pub let u32 NATIVE_MAP_ITER = 246;
 let u32 NATIVE_SET_ITER = 249;
 let u32 NATIVE_TYPED_ITER = 252;
 let u32 NATIVE_ASYNC_ITER_SELF = 325;
+let u32 NATIVE_APPLY = 326;
 let u32 NATIVE_MAP_NEXT = 322;
 let u32 NATIVE_SET_NEXT = 323;
 let u32 NATIVE_STRING_NEXT = 324;
@@ -593,6 +594,9 @@ pub struct VmIsolate {
             *out_len = m->atom_len(aid);
         } else {
             LocalStr* ls = &self.heap.strs[raw];
+            if ls->wide != 0 && !ls->flatten(&self.heap.mem) {
+                *out_ptr = "".ptr as <const u8*>; *out_len = 0; return;
+            }
             *out_ptr = ls->data as <const u8*>;
             *out_len = ls->len;
         }
@@ -600,6 +604,7 @@ pub struct VmIsolate {
 
     fn truthy(JsVal v) -> bool {
         if !val_is_str(v) { return val_truthy(v); }
+        if self.wide_text(v) != null { return self.heap.strs[val_as_u32(v)].len != 0; }
         const u8*? p = null; u32 len = 0;
         self.get_str_slice(v, &p, &len);
         return len != 0;
@@ -870,7 +875,86 @@ pub struct VmIsolate {
         }
     }
 
+    fn wide_text(JsVal v) -> WideText*? {
+        if !val_is_str(v) { return null; }
+        u32 id = val_as_u32(v);
+        if (id & STR_SHARED_BIT) != 0 || self.heap.strs[id].wide == 0 { return null; }
+        return self.heap.strs[id].data as <WideText*>;
+    }
+
+    fn text_units(JsVal v) -> u32 {
+        if self.wide_text(v) != null { return self.heap.strs[val_as_u32(v)].len; }
+        const u8*? p = null; u32 len = 0;
+        self.get_str_slice(v, &p, &len);
+        return utf16_length(p as <const u8*>, len);
+    }
+
+    fn text_at(JsVal v, u32 index, bool point) -> u32 {
+        if let w = self.wide_text(v) {
+            u32 len = self.heap.strs[val_as_u32(v)].len;
+            if index >= len { return UTF_END; }
+            u32 first = w->units[index] as <u32>;
+            if point && first >= 0xD800u && first <= 0xDBFFu && index + 1 < len {
+                u32 low = w->units[index+1] as <u32>;
+                if low >= 0xDC00u && low <= 0xDFFFu { return 65536u + ((first - 0xD800u) << 10) + low - 0xDC00u; }
+            }
+            return first;
+        }
+        const u8*? p = null; u32 n = 0;
+        self.get_str_slice(v, &p, &n);
+        return utf16_at(p as <const u8*>, n, index, point);
+    }
+
+    fn copy_units(u16* dst, JsVal v, u32 n) {
+        if let w = self.wide_text(v) {
+            memcpy(dst as <void*>, w->units as <const void*>, (n as <usize>) * 2);
+            return;
+        }
+        const u8*? p = null; u32 len = 0;
+        self.get_str_slice(v, &p, &len);
+        Utf16Cursor cursor;
+        cursor.init(p as <const u8*>, len);
+        for (u32 i = 0; i < n; i++) { dst[i] = cursor.next() as <u16>; }
+    }
+
+    fn new_text(u32 count) -> WideText*? {
+        if let p = self.heap.mem.zalloc(sizeof<WideText>()) {
+            WideText* w = p as <WideText*>;
+            if w->grow(&self.heap.mem, count) { return w; }
+            w->release(&self.heap.mem);
+        }
+        return null;
+    }
+
+    // Extend only the end of the current backing store. Appending to an
+    // earlier prefix creates a new branch. Existing strings keep their length.
+    fn append_text(JsVal a, JsVal b) -> JsVal {
+        u32 na = self.text_units(a); u32 nb = self.text_units(b);
+        if na == 0 { return b; }
+        if nb == 0 { return a; }
+        if na > 0x3FFFFFFFu || nb > 0x3FFFFFFFu - na {
+            self.exception_val = self.named_error("RangeError", "Invalid string length");
+            self.has_exception = true; return JS_UNDEFINED;
+        }
+        if let w = self.wide_text(a) {
+            if w->used == na {
+                if !w->grow(&self.heap.mem, na + nb) { return JS_UNDEFINED; }
+                self.copy_units(&w->units[na], b, nb);
+                return self.heap.wide_prefix(w, na + nb, nb);
+            }
+        }
+        if let w = self.new_text(na + nb) {
+            self.copy_units(w->units as <u16*>, a, na);
+            self.copy_units(&w->units[na], b, nb);
+            return self.heap.wide_prefix(w, na + nb, na + nb);
+        }
+        return JS_UNDEFINED;
+    }
+
     fn concat_strings(JsVal a, JsVal b) -> JsVal {
+        if val_is_str(a) && val_is_str(b) && (self.wide_text(a) != null || self.wide_text(b) != null) {
+            return self.append_text(a, b);
+        }
         char[64] abuf = { 0 };
         char[64] bbuf = { 0 };
         const u8*? ap = null; u32 alen = 0;
@@ -1350,7 +1434,17 @@ pub struct VmIsolate {
         if !update { pos = 0; }
         RegexInput subject;
         defer subject.release(&self.heap.mem);
-        if !self.prepare_input(&subject, code, input) { return JS_UNDEFINED; }
+        // test() uses no capture strings and makes no JS calls while
+        // matching. Borrow UTF-16 instead of allocating a second full copy.
+        if test && self.wide_text(input) != null {
+            WideText* w = self.wide_text(input) as <WideText*>;
+            subject.bytes = w->units as <const u8*>;
+            subject.len = self.heap.strs[val_as_u32(input)].len;
+            subject.wide = 1;
+            subject.cap_bytes = xjs_rx_bytes(code);
+            subject.caps = self.heap.mem.alloc(subject.cap_bytes);
+            if subject.caps == null { return JS_UNDEFINED; }
+        } else if !self.prepare_input(&subject, code, input) { return JS_UNDEFINED; }
         i32 rc = subject.run(code, pos);
         if rc < 0 {
             if rc == -1 { self.heap.mem.oom = true; } else { self.throw_type_error("RegExp execution interrupted"); }
@@ -2771,9 +2865,7 @@ pub struct VmIsolate {
         if box->special_kind != OBJ_KIND_BOXED_STRING || box->aux == null { return UTF_END; }
         u32 idx = self.index_atom(atom);
         if idx == UTF_END { return UTF_END; }
-        const u8*? p = null; u32 n = 0;
-        self.get_str_slice(box->aux->aux_val0, &p, &n);
-        return utf16_at(p as <const u8*>, n, idx, false);
+        return self.text_at(box->aux->aux_val0, idx, false);
     }
 
     fn index_atom(u32 atom) -> u32 {
@@ -2963,15 +3055,13 @@ pub struct VmIsolate {
         *value = JS_UNDEFINED;
         if self.is_proxy(obj) { return self.proxy_descriptor(obj, atom, attr, value); }
         if val_is_str(obj) {
-            const u8*? p = null; u32 size = 0;
-            self.get_str_slice(obj, &p, &size);
             if atom == self.intern_key_bytes("length".ptr as <const u8*>, 6) {
                 attr->flags = 0;
-                *value = val_u32(utf16_length(p as <const u8*>, size)); return true;
+                *value = val_u32(self.text_units(obj)); return true;
             }
             u32 index = self.index_atom(atom);
             if index == UTF_END { return false; }
-            u32 ch = utf16_at(p as <const u8*>, size, index, false);
+            u32 ch = self.text_at(obj, index, false);
             if ch == UTF_END { return false; }
             attr->flags = PROP_ENUMERABLE;
             *value = self.unit_string(ch); return true;
@@ -3363,6 +3453,63 @@ pub struct VmIsolate {
 
     fn restore_reg_sp(u32 top) { self.reg_sp = top; }
 
+    fn code_builder(JsVal fn_v) -> bool {
+        return fn_v == val_native_func(NATIVE_FROM_CHAR_CODE) || fn_v == val_native_func(NATIVE_FROM_CODE_POINT);
+    }
+
+    // Native character builders consume a list without an 8-bit bytecode
+    // argument count. Get every argument before running ToNumber callbacks.
+    fn build_characters(JsVal fn_v, JsVal src, u32 count, bool spread) -> JsVal {
+        u32 mark = self.reg_sp;
+        if mark + 272 >= VM_REG_STACK_SIZE { self.has_error = true; return JS_UNDEFINED; }
+        defer self.restore_reg_sp(mark);
+        self.regs[mark] = src; self.reg_sp = mark + 1;
+        u32 aid = val_as_u32(src);
+        if !spread {
+            aid = self.heap.new_array(count);
+            if self.heap.mem.oom { return JS_UNDEFINED; }
+            self.regs[mark+1] = val_arr(aid);
+            self.reg_sp = mark + 2;
+            for (u32 i = 0; i < count; i++) {
+                if (i & 255u) == 0 && !self.iteration_poll() { return JS_UNDEFINED; }
+                JsVal value = self.list_element(src, i);
+                if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+                self.heap.arr_push(aid, value);
+            }
+        }
+        bool units = fn_v == val_native_func(NATIVE_FROM_CHAR_CODE);
+        WideText*? owner = self.new_text(units ? count : count * 2);
+        if owner == null { return JS_UNDEFINED; }
+        WideText* w = owner as <WideText*>;
+        u32 n = 0;
+        for (u32 i = 0; i < count; i++) {
+            if (i & 255u) == 0 && !self.iteration_poll() {
+                w->release(&self.heap.mem); return JS_UNDEFINED;
+            }
+            JsVal v = self.heap.arrs[aid].get(i);
+            f64 x = self.coerce_number(v);
+            if self.has_exception || self.heap.mem.oom || self.has_error {
+                w->release(&self.heap.mem); return JS_UNDEFINED;
+            }
+            if units {
+                w->units[n] = (val_to_i32(val_num(x)) as <u32>) as <u16>; n += 1;
+            } else if !(x >= 0.0 && x <= 1114111.0 && trunc(x) == x) {
+                w->release(&self.heap.mem);
+                self.exception_val = self.named_error("RangeError", "Invalid code point");
+                self.has_exception = true; return JS_UNDEFINED;
+            } else {
+                u32 cp = x as <u32>;
+                if cp > 65535 {
+                    cp -= 65536;
+                    w->units[n] = (0xD800u | (cp >> 10)) as <u16>; n += 1;
+                    cp = 0xDC00u | (cp & 1023u);
+                }
+                w->units[n] = cp as <u16>; n += 1;
+            }
+        }
+        return self.heap.wide_prefix(w, n, n);
+    }
+
     fn apply_list(JsVal fn_v, JsVal recv, JsVal src, bool construct) -> JsVal {
         if construct {
             if !self.is_constructor(fn_v) || !self.is_constructor(recv) {
@@ -3380,6 +3527,9 @@ pub struct VmIsolate {
         f64 size = floor(self.coerce_number(len));
         if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
         if size > 255.0 {
+            if !construct && self.code_builder(fn_v) && size <= 536870911.0 {
+                return self.build_characters(fn_v, src, size as <u32>, false);
+            }
             self.exception_val = self.named_error("RangeError", "Too many arguments");
             self.has_exception = true; return JS_UNDEFINED;
         }
@@ -3614,10 +3764,12 @@ pub struct VmIsolate {
             }
             JsVal recv = this_v;
             if !val_is_str(recv) {
-                char[64] buf; const u8*? p = null; u32 n = 0;
-                self.val_to_str_buf(recv, &buf[0], &p, &n);
-                recv = val_local_str(self.heap.new_local_str(p as <const u8*>, n));
-                if self.heap.mem.oom { return JS_UNDEFINED; }
+                recv = self.coerce_string(recv);
+                if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+                self.heap.pin_val(recv);
+                JsVal result = self.call_builtin_method(recv, (native_id - STR_METHOD_BASE) as <u8>, args, argc, self.reg_sp + 16);
+                self.heap.unpin_val(recv);
+                return result;
             }
             return self.call_builtin_method(recv, (native_id - STR_METHOD_BASE) as <u8>, args, argc, self.reg_sp + 16);
         }
@@ -3785,6 +3937,13 @@ pub struct VmIsolate {
                 return JS_UNDEFINED;
             }
             return self.heap.big_string(this_v, radix as <u32>);
+        }
+        if native_id == NATIVE_APPLY {
+            JsVal recv = argc > 0 ? args[0] : JS_UNDEFINED;
+            if argc > 1 && args[1] != JS_NULL && args[1] != JS_UNDEFINED {
+                return self.apply_list(this_v, recv, args[1], false);
+            }
+            return self.call_value_at(this_v, recv, args, 0, self.reg_sp + 16);
         }
         if native_id == NATIVE_CALL {
             if argc == 0 { return self.call_value_at(this_v, JS_UNDEFINED, args, 0, self.reg_sp + 16); }
@@ -5558,21 +5717,23 @@ pub struct VmIsolate {
                ((range || from_key) && argc > 1 && (val_is_bigint(args[1]) || val_is_symbol(args[1]))) {
                 self.throw_type_error("Invalid index"); return JS_UNDEFINED;
             }
+            if bm_id == BM_CHAR_CODE || bm_id == BM_CODE_POINT || bm_id == BM_AT || bm_id == BM_CHAR_AT {
+                i32 idx = argc == 0 ? 0 : self.str_index(val_num(self.coerce_number(args[0])));
+                if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+                if idx < 0 && bm_id == BM_AT { idx += self.text_units(recv) as <i32>; }
+                u32 c = self.text_at(recv, idx as <u32>, bm_id == BM_CODE_POINT);
+                if c == UTF_END {
+                    if bm_id == BM_CHAR_AT { return val_local_str(self.heap.new_local_str("".ptr as <const u8*>, 0)); }
+                    return bm_id == BM_CHAR_CODE ? VAL_CANON_NAN : JS_UNDEFINED;
+                }
+                if bm_id == BM_AT || bm_id == BM_CHAR_AT { return self.unit_string(c); }
+                return val_i32(c as <i32>);
+            }
             const u8*? sp = null; u32 sl = 0;
             self.get_str_slice(recv, &sp, &sl);
             switch bm_id {
                 case BM_PAD_START, BM_PAD_END, BM_REPEAT:
                     return self.string_fill(recv, bm_id, args, argc);
-                case BM_CHAR_CODE, BM_CODE_POINT, BM_AT, BM_CHAR_AT:
-                    i32 idx = argc >= 1 ? self.str_index(args[0]) : 0;
-                    if idx < 0 && bm_id == BM_AT { idx += utf16_length(sp as <const u8*>, sl) as <i32>; }
-                    u32 c = utf16_at(sp as <const u8*>, sl, idx as <u32>, bm_id == BM_CODE_POINT);
-                    if c == UTF_END {
-                        if bm_id == BM_CHAR_AT { return val_local_str(self.heap.new_local_str(sp as <const u8*>, 0)); }
-                        return bm_id == BM_CHAR_CODE ? VAL_CANON_NAN : JS_UNDEFINED;
-                    }
-                    if bm_id == BM_AT || bm_id == BM_CHAR_AT { return self.unit_string(c); }
-                    return val_i32(c as <i32>);
                 case BM_INDEX_OF, BM_INCLUDES, BM_STARTS_WITH, BM_ENDS_WITH, BM_LAST_INDEX:
                     char[64] sb; const u8*? np = null; u32 nl = 0;
                     self.val_to_str_buf(argc > 0 ? args[0] : JS_UNDEFINED, &sb[0], &np, &nl);
@@ -5900,6 +6061,7 @@ pub struct VmIsolate {
                 return raw & (~STR_SHARED_BIT);
             }
             LocalStr* ls = &self.heap.strs[raw];
+            if ls->wide != 0 && !ls->flatten(&self.heap.mem) { return 0; }
             return self.intern_key_bytes(ls->data as <const u8*>, ls->len);
         }
         char[64] sb = { 0 };
@@ -6908,6 +7070,7 @@ pub struct VmIsolate {
                 const u8*? p = null; u32 l = 0;
                 self.heap.resolve_atom(m, atom_id, &p, &l);
                 if l == 4 && memcmp(p, "call", 4) == 0 { return val_native_func(NATIVE_CALL); }
+                if l == 5 && memcmp(p, "apply", 5) == 0 { return val_native_func(NATIVE_APPLY); }
             } else {
                 return self.get_prop_with_recv(val_obj(self.function_parent(obj_v)), recv_v, atom_id, scratch_base);
             }
@@ -6946,16 +7109,12 @@ pub struct VmIsolate {
             const u8*? kp = null; u32 kl = 0;
             self.heap.resolve_atom(m, atom_id, &kp, &kl);
             if kl == 6 && kp != null && memcmp(kp as <const void*>, "length".ptr as <const void*>, 6) == 0 {
-                const u8*? sp = null; u32 sl = 0;
-                self.get_str_slice(obj_v, &sp, &sl);
-                return val_i32(utf16_length(sp as <const u8*>, sl) as <i32>);
+                return val_u32(self.text_units(obj_v));
             }
             if kp != null {
                 u32 idx = array_index(kp as <const u8*>, kl);
                 if idx != UTF_END {
-                    const u8*? bytes = null; u32 n = 0;
-                    self.get_str_slice(obj_v, &bytes, &n);
-                    return self.unit_string(utf16_at(bytes as <const u8*>, n, idx, false));
+                    return self.unit_string(self.text_at(obj_v, idx, false));
                 }
                 if self.string_proto_obj == NO_PROTO { return string_builtin(kp as <const u8*>, kl); }
             }
@@ -7354,8 +7513,7 @@ pub struct VmIsolate {
                 }
                 return self.heap.obj_has_own_prop(self.property_object(obj, false), ka);
             }
-            self.get_str_slice(obj, &p, &n);
-            return idx < utf16_length(p as <const u8*>, n);
+            return idx < self.text_units(obj);
         }
         if val_is_obj(obj) {
             u32 oid = val_as_u32(obj);
@@ -8001,9 +8159,7 @@ pub struct VmIsolate {
                             else { R[a] = self.heap.typed_get(val_as_u32(va), idx as <u32>); }
                             continue;
                         } else {
-                            const u8*? sp = null; u32 sl = 0;
-                            self.get_str_slice(va, &sp, &sl);
-                            R[a] = self.unit_string(utf16_at(sp as <const u8*>, sl, idx as <u32>, false));
+                            R[a] = self.unit_string(self.text_at(va, idx as <u32>, false));
                         }
                     } else {
                         u32 ka = self.property_key(vi);
@@ -8560,9 +8716,7 @@ pub struct VmIsolate {
                               self.heap.typeds[val_as_u32(va)].kind < TYPED_DATAVIEW {
                         R[a] = val_u32(self.heap.typeds[val_as_u32(va)].len);
                     } else if val_is_str(va) {
-                        const u8*? sp = null; u32 sl = 0;
-                        self.get_str_slice(va, &sp, &sl);
-                        R[a] = val_i32(utf16_length(sp as <const u8*>, sl) as <i32>);
+                        R[a] = val_u32(self.text_units(va));
                     } else {
                         u32 latom = self.intern_key_bytes("length".ptr as <const u8*>, 6);
                         R[a] = self.get_prop_full(va, latom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
@@ -9077,6 +9231,14 @@ pub struct VmIsolate {
 
                 case OP_CALL_SPREAD, OP_CONSTRUCT_SPREAD:
                     u32 first = base + (a as <u32>) + 1;
+                    if op == OP_CALL_SPREAD && self.code_builder(R[a]) && val_is_arr(R[dec_b(ins)]) {
+                        JsVal list = R[dec_b(ins)];
+                        u32 count = self.heap.arrs[val_as_u32(list)].len;
+                        if count > 255 && count <= 0x1FFFFFFFu {
+                            R[a] = self.build_characters(R[a], list, count, true);
+                            break;
+                        }
+                    }
                     u8 argc = self.unpack_arguments(first, R[dec_b(ins)]);
                     if !self.has_exception {
                         u32 root = self.reg_sp;

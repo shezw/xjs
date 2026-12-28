@@ -11,6 +11,7 @@ import value;
 import bigint;
 import bytecode;
 import mem;
+import utf16;
 
 pub let u32 OBJ_INLINE_SLOTS = 8;
 pub let u32 CLO_INLINE_UPVALS = 4;
@@ -267,14 +268,100 @@ pub struct JsTypedArray {
     u32      byte_offset = 0;
 }
 
+// Long sequences built from code units can be shared by immutable
+// prefixes. No host pointer is exposed until that prefix is flattened.
+pub struct WideText {
+    u16*?    units = null;
+    u32      used = 0;
+    u32      capacity = 0;
+    u32      refs = 0;
+
+    fn grow(XjsMem* mem, u32 count) -> bool {
+        if count > 0x3FFFFFFFu { mem->oom = true; return false; }
+        if count <= self.capacity { return true; }
+        u32 extra = count < 524288u ? count / 8 : 65536u;
+        u32 cap = count + extra;
+        if mem->limit != 0 && ((cap - self.capacity) as <usize>) * 2 > mem->limit - mem->live_bytes {
+            cap = count;
+        }
+        if let ptr = mem->realloc_sized(self.units as <void*>, (self.capacity as <usize>) * 2, (cap as <usize>) * 2) {
+            self.units = ptr as <u16*>;
+            self.capacity = cap;
+            return true;
+        }
+        return false;
+    }
+
+    fn release(XjsMem* mem) {
+        if self.refs != 0 { self.refs -= 1; }
+        if self.refs == 0 {
+            mem->free_sized(self.units as <void*>, (self.capacity as <usize>) * 2);
+            mem->free_sized((&self) as <void*>, sizeof<WideText>());
+        }
+    }
+}
+
 pub struct LocalStr {
     u8*?     data = null;
     u32      len = 0;
-    u32      cap = 0;               // Exact allocated byte size for XjsMem.free_sized
+    u32      cap = 0;               // Allocated byte size, or zero for a shared UTF-16 prefix.
     u32      hash_or_next = 0;      // Lazy map hash while live, free-list link otherwise.
     u8       gc_mark = 0;
     u8       gc_alive = 0;
-    u16      pad = 0;
+    u16      wide = 0;
+
+    fn release(XjsMem* mem) {
+        if let d = self.data {
+            if self.wide != 0 { (d as <WideText*>)->release(mem); }
+            else { mem->free_sized(d as <void*>, self.cap as <usize>); }
+            self.data = null;
+        }
+    }
+
+    // Convert the last live prefix in place. Move the source far enough
+    // forward that UTF-8 output never overwrites an unread UTF-16 unit.
+    fn flatten(XjsMem* mem) -> bool {
+        WideText* w = self.data as <WideText*>;
+        const u16* src = w->units as <const u16*>;
+        u32 n = 0; u32 ahead = 0;
+        for (u32 i = 0; i < self.len; i++) {
+            u32 c = src[i] as <u32>;
+            if c < 128 { n += 1; }
+            else if c < 2048 { n += 2; }
+            else if c >= 0xDC00u && c <= 0xDFFFu && i != 0 &&
+                    src[i-1] >= 0xD800u && src[i-1] <= 0xDBFFu { n += 1; }
+            else { n += 3; }
+            u32 read = (i+1) * 2;
+            if n > read && n - read > ahead { ahead = n - read; }
+        }
+        u32 cap = n + 1;
+        u8*? dst = null;
+        if w->refs == 1 {
+            ahead = (ahead + 1) & (~1u);
+            u32 size = self.len * 2 + ahead;
+            if cap < size { cap = size; }
+            u32 old = w->capacity * 2;
+            if cap > old {
+                dst = mem->realloc_sized(w->units as <void*>, old as <usize>, cap as <usize>) as <u8*>;
+                if dst == null { return false; }
+            } else { dst = w->units as <u8*>; cap = old; }
+            if ahead != 0 { memmove(&dst[ahead], dst as <const void*>, (self.len as <usize>) * 2); }
+            src = (&dst[ahead]) as <const u16*>;
+            w->units = null; w->capacity = 0;
+        } else {
+            dst = mem->alloc(cap as <usize>) as <u8*>;
+            if dst == null { return false; }
+        }
+        u32 pos = 0;
+        for (u32 i = 0; i < self.len; i++) { utf8_append(dst as <u8*>, &pos, src[i] as <u32>); }
+        dst[pos] = 0;
+        w->release(mem);
+        self.data = dst;
+        self.len = pos;
+        self.cap = cap;
+        self.wide = 0;
+        return true;
+    }
 }
 
 pub struct JsUpval {
@@ -836,9 +923,7 @@ pub struct IsolateHeap {
         }
         if let strs = self.strs {
             for (u32 i = 0; i < self.strs_len; i++) {
-                if let d = strs[i].data {
-                    self.mem.free_sized(d as <void*>, strs[i].cap as <usize>);
-                }
+                strs[i].release(&self.mem);
             }
             self.mem.free_sized(strs as <void*>, (self.strs_cap as <usize>) * sizeof<LocalStr>());
             self.strs = null; self.strs_cap = 0;
@@ -2061,10 +2146,7 @@ pub struct IsolateHeap {
         return self.adopt_local_str(buf, len, cap);
     }
 
-    fn adopt_local_str(u8* buf, u32 len, u32 cap) -> u32 {
-        // Charge external string bytes in value slots. A large
-        // serialization can consume more space than thousands of values.
-        self.alloc_since_gc += 1 + (cap >> 3);
+    fn reserve_str() -> u32 {
         u32 id = 0;
         if self.free_str != FREE_NONE {
             id = self.free_str;
@@ -2072,20 +2154,41 @@ pub struct IsolateHeap {
         } else {
             if self.strs_len + 1 > self.strs_cap {
                 u32 ncap = self.next_pool_cap(self.strs_cap, 32, sizeof<LocalStr>());
-                if ncap == 0 {
-                    self.mem.free_sized(buf as <void*>, cap as <usize>);
-                    return 0;
-                }
+                if ncap == 0 { return FREE_NONE; }
                 if let np = self.mem.realloc_sized(self.strs as <void*>, (self.strs_cap as <usize>) * sizeof<LocalStr>(), (ncap as <usize>) * sizeof<LocalStr>()) {
                     self.strs = np as <LocalStr*>;
                     self.strs_cap = ncap;
-                } else {
-                    self.mem.free_sized(buf as <void*>, cap as <usize>);
-                    return 0;
-                }
+                } else { return FREE_NONE; }
             }
             id = self.strs_len;
             self.strs_len += 1;
+        }
+        return id;
+    }
+
+    fn wide_prefix(WideText* w, u32 len, u32 appended) -> JsVal {
+        w->refs += 1;
+        u32 id = self.reserve_str();
+        if id == FREE_NONE { w->release(&self.mem); return JS_UNDEFINED; }
+        self.alloc_since_gc += 1 + (appended >> 2);
+        LocalStr prefix;
+        prefix.data = w as <u8*>;
+        prefix.len = len;
+        prefix.wide = 1;
+        prefix.gc_alive = 1;
+        self.strs[id] = prefix;
+        w->used = len;
+        return val_local_str(id);
+    }
+
+    fn adopt_local_str(u8* buf, u32 len, u32 cap) -> u32 {
+        // Charge external string bytes in value slots. A large
+        // serialization can consume more space than thousands of values.
+        self.alloc_since_gc += 1 + (cap >> 3);
+        u32 id = self.reserve_str();
+        if id == FREE_NONE {
+            self.mem.free_sized(buf as <void*>, cap as <usize>);
+            return 0;
         }
         LocalStr strEntry;
         strEntry.data = buf;
@@ -2392,6 +2495,7 @@ pub struct IsolateHeap {
             }
             LocalStr* s = &self.strs[raw];
             if s->hash_or_next == 0 {
+                if s->wide != 0 && !s->flatten(&self.mem) { return 0; }
                 s->hash_or_next = fnv1a_32(s->data as <const u8*>, s->len);
             }
             return s->hash_or_next;
@@ -2432,8 +2536,10 @@ pub struct IsolateHeap {
             const u8*? ap = null; u32 alen = 0;
             const u8*? bp = null; u32 blen = 0;
             if (ra & STR_SHARED_BIT) != 0 { ap = m->atom_ptr(ra & (~STR_SHARED_BIT)); alen = m->atom_len(ra & (~STR_SHARED_BIT)); }
+            else if self.strs[ra].wide != 0 { return false; } // key hashing flattens wide strings
             else { ap = self.strs[ra].data as <const u8*>; alen = self.strs[ra].len; }
             if (rb & STR_SHARED_BIT) != 0 { bp = m->atom_ptr(rb & (~STR_SHARED_BIT)); blen = m->atom_len(rb & (~STR_SHARED_BIT)); }
+            else if self.strs[rb].wide != 0 { return false; }
             else { bp = self.strs[rb].data as <const u8*>; blen = self.strs[rb].len; }
             if alen != blen { return false; }
             return alen == 0 || memcmp(ap as <const void*>, bp as <const void*>, alen as <usize>) == 0;
@@ -3384,10 +3490,7 @@ pub struct IsolateHeap {
             if s->gc_alive != 0 {
                 if s->gc_mark != 0 { s->gc_mark = 0; live += 1; }
                 else {
-                    if let d = s->data {
-                        self.mem.free_sized(d as <void*>, s->cap as <usize>);
-                        s->data = null;
-                    }
+                    s->release(&self.mem);
                     s->len = 0; s->cap = 0; s->gc_alive = 0;
                     s->hash_or_next = self.free_str; self.free_str = i;
                 }

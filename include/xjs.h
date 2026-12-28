@@ -88,7 +88,8 @@ XjsVal    xjs_bool(bool b);
 XjsVal    xjs_i32(int32_t n);
 XjsVal    xjs_f64(double d);
 /* Lengths here and in xjs_as_cstr are bytes. Lone UTF-16 surrogates
-   round-trip as WTF-8, normal scalar values use UTF-8. */
+   round-trip as WTF-8, normal scalar values use UTF-8. xjs_as_cstr may
+   materialize UTF-8 on first access. It returns NULL if allocation fails. */
 XjsVal    xjs_string(XjsVm *vm, const char *utf8, size_t len);
 /* Core String methods and unit/code-point iteration for the optional library. */
 XjsVal    xjs_json_builtin(bool stringify);

@@ -225,6 +225,12 @@ CASES = {
     "power-unary-early-error": ("""
         let a=-2 ** 2;
     """, None),
+    "wide-prefix": ("""
+        const points=[];for(let i=0;i<10000;i++)points.push(0x1F600);
+        const s=String.fromCodePoint.apply(null,points),t=s+'A',u=s+'B',w=t+s;
+        console.log(s.length,s[0].charCodeAt(0),s.codePointAt(0),s.charCodeAt(1),t[20000],u[20000],w.length,w[20000]);
+        console.log(w.slice(19998,20003),s===String.fromCodePoint(...points),s===t.slice(0,20000));
+    """, "20000 55357 128512 56832 A B 40001 A\n😀A😀 true true"),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));

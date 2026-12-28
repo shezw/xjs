@@ -39,6 +39,7 @@ struct XjsReCode {
     int count;
     int slots;
     int name_skip;
+    int repeat;
 };
 
 /* Bit positions follow libregexp except for the separate v flag. */
@@ -165,7 +166,31 @@ static uint8_t *xjs_re_parse(XjsReScope *scope, const uint8_t *p, size_t n, int 
                        XJS_LRE_OPAQUE(scope));
 }
 
+/* A full match of one character class repeated with * or + is the
+ * conjunction of the same full match over non-empty chunks. Only accept
+ * a single atomic predicate, no multiline anchors or Unicode string sets.
+ * This keeps libregexp's backtracking stack bounded on long inputs. */
+static int xjs_re_repeat(const uint8_t *p, size_t len, int flags) {
+    if ((flags & 4) || len < 4 || p[0] != '^' || p[len-1] != '$' ||
+        (p[len-2] != '+' && p[len-2] != '*')) return 0;
+    size_t n = len - 3;
+    ++p;
+    int mode = flags & (16 | 128) ? 2 : 1;
+    if (n == 1 && *p == '.') return mode;
+    if (n == 2 && *p == '\\' && p[1] && strchr("dDsSwW", p[1])) return mode;
+    if (flags & 128) return 0; /* v classes and properties can include strings */
+    if (n >= 5 && mode == 2 && *p == '\\' && (p[1] == 'p' || p[1] == 'P') &&
+        p[2] == '{' && p[n-1] == '}' && !memchr(p+3, '}', n-4)) return mode;
+    if (n < 2 || p[0] != '[' || p[n-1] != ']') return 0;
+    for (size_t i = 1; i+1 < n; ++i) {
+        if (p[i] == ']') return 0;
+        if (p[i] == '\\' && ++i == n-1) return 0;
+    }
+    return mode;
+}
+
 static int xjs_lre_compile(XjsReCode *out, const uint8_t *p, size_t n, int flags) {
+    out->repeat = xjs_re_repeat(p, n, flags);
     if (flags & 128) {
 #ifdef LRE_FLAG_UNICODE_SETS
         flags = (flags & ~128) | LRE_FLAG_UNICODE_SETS;
@@ -192,6 +217,26 @@ static int xjs_lre_compile(XjsReCode *out, const uint8_t *p, size_t n, int flags
 static int xjs_lre_run(const XjsReCode *code, uint8_t **caps, const uint8_t *data,
                        int pos, int len, int wide) {
     XjsReScope scope = {code, NULL, NULL};
+    const int chunk = 4096;
+    if (code->repeat && len > chunk) {
+        if (pos) return 0;
+        int start = 0;
+        while (start < len) {
+            int end = len - start <= chunk ? len : start + chunk;
+            if (wide && code->repeat == 2 && end < len) {
+                const uint16_t *units = (const uint16_t *)data;
+                if ((units[end-1] & 0xfc00) == 0xd800 && (units[end] & 0xfc00) == 0xdc00) --end;
+            }
+            int rc = lre_exec(caps, code->program, data + ((size_t)start << wide),
+                              0, end - start, wide, XJS_LRE_OPAQUE(&scope));
+            xjs_re_finish(&scope, NULL);
+            if (rc != 1) return rc;
+            start = end;
+        }
+        caps[0] = (uint8_t *)data;
+        caps[1] = (uint8_t *)data + ((size_t)len << wide);
+        return 1;
+    }
     int status = lre_exec(caps, code->program, data, pos, len, wide, XJS_LRE_OPAQUE(&scope));
     xjs_re_finish(&scope, NULL);
     return status;
