@@ -320,10 +320,17 @@ struct FuncScope {
     u32           anonymous_start = 0;
     u32           anonymous_end = 0;
     u32           anonymous_proto = 0;
+    // Only a final member read is a deletable reference. Parentheses
+    // preserve it, while a comma, conditional or logical operator does not.
+    u32           member_end = 0;
+    u32           optional_end = 0;
+    bool          deleting = false;
+    u8            delete_target = 255;
 
     fn reset(u32 pidx, u32 satom, u32 sup_atom, u8 ar) {
         self.proto_idx = pidx;
         self.anonymous_end = 0;
+        self.member_end = 0; self.optional_end = 0; self.deleting = false; self.delete_target = 255;
         self.self_atom = satom;
         self.self_referenced = false;
         self.super_atom = sup_atom;
@@ -483,7 +490,8 @@ pub struct Compiler {
     u32            class_priv_depth = 0;
     u32            pending_label = 0xFFFFFFFFu;
     bool           prev_can_end_expr = false;
-    bool           is_eval_mode = false;
+    bool           is_eval_mode = false;  // persistent host script
+    bool           eval_code = false;     // JavaScript eval, not the embedding API
     void*?         regexp_driver = null;
     bool           script_strict = false;
     bool           inherited_strict = false;
@@ -616,7 +624,7 @@ pub struct Compiler {
         u32 end = self.pos - 1;
         u32 first = start + prefix;
         if end == first || (prefix == 0 && self.src[first] == 48 && end > first + 1) ||
-           (self.pos < self.src_len && self.is_ident_part(self.src[self.pos])) {
+           self.adjacent_identifier(self.pos) {
             self.fail("Invalid BigInt literal");
             return;
         }
@@ -796,8 +804,8 @@ pub struct Compiler {
                 *out_pat_len = p - (start + 1);
                 p += 1;
                 u32 fs = p;
-                while p < self.src_len && self.is_ident_part(self.src[p]) { p += 1; }
-                if p < self.src_len && self.src[p] == 92 { self.fail("escaped regular expression flag"); return false; }
+                while p < self.src_len && self.src[p] < 128 && self.is_ident_part(self.src[p]) { p += 1; }
+                if self.adjacent_identifier(p) { self.fail("invalid regular expression flag"); return false; }
                 *out_flags_start = fs;
                 *out_flags_len = p - fs;
                 self.pos = p;
@@ -816,6 +824,123 @@ pub struct Compiler {
             || k == TK_PLUSPLUS || k == TK_MINUSMINUS || k == TK_BACKTICK);
     }
 
+    fn adjacent_identifier(u32 pos) -> bool {
+        if pos >= self.src_len { return false; }
+        u8 c = self.src[pos];
+        if c < 128 { return self.is_ident_part(c) || c == 92; }
+        u32 next = pos;
+        u32 cp = utf8_next(self.src as <const u8*>, self.src_len, &next);
+        return !js_whitespace(cp);
+    }
+
+    // Each component has its own digit run. A separator must be between
+    // two digits of that run, never next to a prefix, point or exponent.
+    fn scan_digits(u32 base, bool separators) -> bool {
+        u32 first = self.pos;
+        bool after_digit = false;
+        while self.pos < self.src_len {
+            u8 c = self.src[self.pos];
+            if c == 95 {
+                if !separators || !after_digit { self.fail("Invalid numeric separator"); }
+                after_digit = false;
+            } else {
+                i32 digit = self.hex_val(c);
+                if digit < 0 || (digit as <u32>) >= base { break; }
+                after_digit = true;
+            }
+            self.pos += 1;
+        }
+        if self.pos == first { return false; }
+        if !after_digit { self.fail("Trailing numeric separator"); }
+        return true;
+    }
+
+    fn radix_token(u32 start, u32 prefix, u32 bits, i32 line) {
+        u32 len = self.pos - start;
+        JsVal value = radix_number(&self.src[start + prefix], len - prefix, bits, true);
+        if val_is_i32(value) { self.cur.write(TK_INT, start, len, line, val_as_i32(value) as <i64>); }
+        else { self.cur.write(TK_FLOAT, start, len, line, 0, val_as_f64(value)); }
+    }
+
+    fn numeric_token(u32 start, i32 line) {
+        u8 c = self.src[start];
+        bool legacy = false;
+        if c == 48 && start + 1 < self.src_len {
+            u32 next = (self.src[start+1] as <u32>) | 32u;
+            u32 bits = next == 120 ? 4u : (next == 98 ? 1u : (next == 111 ? 3u : 0u));
+            if bits != 0 {
+                self.pos += 2;
+                if !self.scan_digits(1u << bits, true) { self.fail("Missing digits after numeric prefix"); }
+                if self.pos < self.src_len && self.src[self.pos] == 110 {
+                    self.pos += 1;
+                    self.bigint_token(start, 2, line);
+                } else {
+                    if self.adjacent_identifier(self.pos) { self.fail("Invalid base-prefixed integer"); }
+                    self.radix_token(start, 2, bits, line);
+                }
+                return;
+            }
+            legacy = self.is_digit(self.src[start+1]);
+        }
+        if legacy && (self.in_module_code() || self.class_priv_depth != 0 ||
+                      (self.sp >= 0 ? self.fs()->strict : self.script_strict)) {
+            self.fail("Leading zero in strict mode");
+        }
+        bool octal = legacy;
+        if c != 46 {
+            _ = self.scan_digits(10, c != 48);
+            if legacy {
+                for (u32 i = start + 1; i < self.pos; i++) {
+                    if self.src[i] >= 56 { octal = false; break; }
+                }
+            }
+        }
+        bool is_float = false;
+        if !octal && self.pos < self.src_len && self.src[self.pos] == 46 {
+            is_float = true;
+            self.pos += 1;
+            _ = self.scan_digits(10, true);
+        }
+        if !octal && self.pos < self.src_len && (self.src[self.pos] == 101 || self.src[self.pos] == 69) {
+            is_float = true;
+            self.pos += 1;
+            if self.pos < self.src_len && (self.src[self.pos] == 43 || self.src[self.pos] == 45) { self.pos += 1; }
+            if !self.scan_digits(10, true) { self.fail("Missing exponent digits"); }
+        }
+        if self.pos < self.src_len && self.src[self.pos] == 110 {
+            self.pos += 1;
+            self.bigint_token(start, 0, line);
+            if is_float { self.fail("Invalid BigInt literal"); }
+            return;
+        }
+        if self.adjacent_identifier(self.pos) { self.fail("Invalid character after number"); }
+        if octal { self.radix_token(start, 0, 3, line); return; }
+        u32 nlen = self.pos - start;
+        char[64] local;
+        char* nbuf = &local[0];
+        if nlen >= 64 {
+            void*? p = malloc((nlen as <usize>) + 1);
+            if p == null { self.fail("Number literal out of memory"); return; }
+            nbuf = p as <char*>;
+        }
+        u32 ni = 0;
+        for (u32 pi = start; pi < self.pos; pi++) {
+            if self.src[pi] != '_' as <u8> {
+                nbuf[ni] = self.src[pi] as <char>;
+                ni += 1;
+            }
+        }
+        nbuf[ni] = '\0';
+        if is_float || ni > 10 {
+            self.cur.write(TK_FLOAT, start, nlen, line, 0, strtod(nbuf, null));
+        } else {
+            i64 iv = strtoll(nbuf, null, 10) as <i64>;
+            if iv > 2147483647 { self.cur.write(TK_FLOAT, start, nlen, line, 0, iv as <f64>); }
+            else { self.cur.write(TK_INT, start, nlen, line, iv); }
+        }
+        if nlen >= 64 { free(nbuf as <void*>); }
+    }
+
     fn next_token() {
         self.cur.before = self.line;
         self.skip_ws_and_comments();
@@ -830,84 +955,7 @@ pub struct Compiler {
 
         // Numeric literals (including leading dot `.5`, hex `0x`, bin `0b`, oct `0o`, `_` sep, `n` BigInt)
         if self.is_digit(c) || (c == '.' as <u8> && self.pos + 1 < self.src_len && self.is_digit(self.src[self.pos + 1])) {
-            bool is_float = (c == '.' as <u8>);
-            if c == '0' as <u8> && self.pos + 1 < self.src_len {
-                u8 nx = self.src[self.pos + 1];
-                if nx == 'x' as <u8> || nx == 'X' as <u8> || nx == 'b' as <u8> || nx == 'B' as <u8> || nx == 'o' as <u8> || nx == 'O' as <u8> {
-                    i64 base = (nx == 'x' as <u8> || nx == 'X' as <u8>) ? 16 : ((nx == 'b' as <u8> || nx == 'B' as <u8>) ? 2 : 8);
-                    self.pos += 2;
-                    u64 hv = 0;
-                    while self.pos < self.src_len {
-                        u8 ch = self.src[self.pos];
-                        if ch == '_' as <u8> { self.pos += 1; continue; }
-                        i32 d = self.hex_val(ch);
-                        if d >= 0 && (d as <i64>) < base { hv = hv * (base as <u64>) + (d as <u64>); self.pos += 1; }
-                        else { break; }
-                    }
-                    if self.pos == start + 2 || (self.pos < self.src_len && self.is_digit(self.src[self.pos])) {
-                        self.fail("Invalid base-prefixed integer");
-                    }
-                    bool is_bi = false;
-                    if self.pos < self.src_len && self.src[self.pos] == 'n' as <u8> { is_bi = true; self.pos += 1; }
-                    if is_bi {
-                        self.bigint_token(start, 2, line);
-                    } else if hv > 2147483647ull {
-                        self.cur.write(TK_FLOAT, start, self.pos - start, line, 0, hv as <f64>);
-                    } else {
-                        self.cur.write(TK_INT, start, self.pos - start, line, hv as <i64>);
-                    }
-                    self.prev_can_end_expr = true;
-                    return;
-                }
-            }
-            if is_float {
-                self.pos += 1;
-                while self.pos < self.src_len && (self.is_digit(self.src[self.pos]) || self.src[self.pos] == '_' as <u8>) { self.pos += 1; }
-            } else {
-                while self.pos < self.src_len && (self.is_digit(self.src[self.pos]) || self.src[self.pos] == '_' as <u8>) { self.pos += 1; }
-                if self.pos < self.src_len && self.src[self.pos] == '.' as <u8> {
-                    if self.pos + 1 >= self.src_len || !self.is_ident_start(self.src[self.pos + 1]) {
-                        is_float = true; self.pos += 1;
-                        while self.pos < self.src_len && (self.is_digit(self.src[self.pos]) || self.src[self.pos] == '_' as <u8>) { self.pos += 1; }
-                    }
-                }
-            }
-            if self.pos < self.src_len && (self.src[self.pos] == 'e' as <u8> || self.src[self.pos] == 'E' as <u8>) {
-                is_float = true; self.pos += 1;
-                if self.pos < self.src_len && (self.src[self.pos] == '+' as <u8> || self.src[self.pos] == '-' as <u8>) { self.pos += 1; }
-                while self.pos < self.src_len && (self.is_digit(self.src[self.pos]) || self.src[self.pos] == '_' as <u8>) { self.pos += 1; }
-            }
-            if self.pos < self.src_len && self.src[self.pos] == 'n' as <u8> {
-                self.pos += 1;
-                self.bigint_token(start, 0, line);
-                if is_float { self.fail("Invalid BigInt literal"); }
-                self.prev_can_end_expr = true;
-                return;
-            }
-            u32 nlen = self.pos - start;
-            char[64] local;
-            char* nbuf = &local[0];
-            if nlen >= 64 {
-                void*? p = malloc((nlen as <usize>) + 1);
-                if p == null { self.fail("Number literal out of memory"); return; }
-                nbuf = p as <char*>;
-            }
-            u32 ni = 0;
-            for (u32 pi = start; pi < self.pos; pi++) {
-                if self.src[pi] != '_' as <u8> {
-                    nbuf[ni] = self.src[pi] as <char>;
-                    ni += 1;
-                }
-            }
-            nbuf[ni] = '\0';
-            if is_float || ni > 10 {
-                self.cur.write(TK_FLOAT, start, nlen, line, 0, strtod(nbuf, null));
-            } else {
-                i64 iv = strtoll(nbuf, null, 10) as <i64>;
-                if iv > 2147483647 { self.cur.write(TK_FLOAT, start, nlen, line, 0, iv as <f64>); }
-                else { self.cur.write(TK_INT, start, nlen, line, iv); }
-            }
-            if nlen >= 64 { free(nbuf as <void*>); }
+            self.numeric_token(start, line);
             self.prev_can_end_expr = true;
             return;
         }
@@ -1543,12 +1591,12 @@ pub struct Compiler {
                 u16 idx = self.mod->intern_global(atom);
                 for (u32 i = 0; i < f->code_len; i++) {
                     u32 ins = f->code_buf[i];
-                    if dec_op(ins) == OP_DECLARE_GLOBAL && dec_bx(ins) == idx {
-                        if lexical || dec_a(ins) != BIND_VAR { self.fail("duplicate declaration"); }
+                    if dec_op(ins) == OP_DECLARE_GLOBAL && dec_bx(ins) == idx && dec_a(ins) != BIND_CHECK_FN {
+                        if lexical || (dec_a(ins) != BIND_VAR && dec_a(ins) != BIND_EVAL_VAR) { self.fail("duplicate declaration"); }
                         return;
                     }
                 }
-                _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, kind, idx));
+                _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, self.eval_code && !lexical ? BIND_EVAL_VAR : kind, idx));
                 return;
             }
         }
@@ -2134,6 +2182,7 @@ pub struct Compiler {
             out_params[total] = record;
             total += 1;
             if !is_r { arity += 1; }
+            else if self.cur.kind != TK_RPAREN { return false; }
             if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
         }
         *out_total = total;
@@ -2693,11 +2742,14 @@ pub struct Compiler {
         u32 sup = 0xFFFFFFFFu;
         u8 super_reg = 255;
         if self.cur.kind == TK_EXTENDS {
+            bool outer_strict = f->strict;
+            f->strict = true;
             self.next_token();
             sup = self.mod->intern_cstr("\x01super");
             super_reg = self.add_local(sup, true);
             self.compile_primary_into(super_reg);
             self.compile_postfix_tail(super_reg);
+            f->strict = outer_strict;
         }
         self.expect(TK_LBRACE, "expected '{' in class body");
         self.class_priv_depth += 1;
@@ -2830,6 +2882,7 @@ pub struct Compiler {
         while self.cur.kind == TK_COMMA && !self.has_error {
             self.next_token();
             self.compile_assign_into(dst);
+            self.fs()->member_end = 0;
         }
     }
 
@@ -3116,6 +3169,7 @@ pub struct Compiler {
         u8 obj_r = self.alloc_reg();
         self.compile_primary_into(obj_r);
         while self.cur.kind == TK_LPAREN && !self.has_error {
+            self.next_token();
             self.compile_call_args_or_spread(obj_r, 0xFF, false, false, obj_r);
         }
         while self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK {
@@ -3419,6 +3473,22 @@ pub struct Compiler {
         return name;
     }
 
+    // Parentheses preserve a reference, but a covered identifier does not
+    // supply a name to an anonymous function on the right of an assignment.
+    // Callers restore their saved token if the lookahead is not a target.
+    fn reference_name() -> u32 {
+        u32 depth = 0;
+        while self.cur.kind == TK_LPAREN { self.next_token(); depth += 1; }
+        if self.cur.kind != TK_IDENT { return 0xFFFFFFFFu; }
+        u32 atom = self.current_atom();
+        self.next_token();
+        while depth != 0 {
+            if self.cur.kind != TK_RPAREN { return 0xFFFFFFFFu; }
+            self.next_token(); depth -= 1;
+        }
+        return atom;
+    }
+
     fn compile_assign_into(u8 dst) {
         if self.cur.kind == TK_LET && !self.fs()->strict { self.cur.kind = TK_IDENT; }
         if self.cur.kind == TK_YIELD {
@@ -3452,16 +3522,16 @@ pub struct Compiler {
 
         u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
 
-        if self.cur.kind == TK_IDENT {
-            u32 name_atom = self.current_atom();
-            self.next_token();
+        if self.cur.kind == TK_IDENT || self.cur.kind == TK_LPAREN {
+            u32 name_atom = self.reference_name();
             i32 op = self.cur.kind;
-            if self.is_assign_op(op) {
+            if name_atom != 0xFFFFFFFFu && self.is_assign_op(op) {
                 self.next_token();
                 i32 lidx = self.find_local(name_atom);
                 u8 env = self.with_reference(name_atom);
                 if op == TK_ASSIGN {
-                    self.compile_named_assign(dst, name_atom);
+                    if save_tok.kind == TK_LPAREN { self.compile_assign_into(dst); }
+                    else { self.compile_named_assign(dst, name_atom); }
                     self.store_reference(name_atom, dst, env);
                     if env != 255 { self.free_regs_to(env); }
                     return;
@@ -3469,7 +3539,8 @@ pub struct Compiler {
                     self.load_reference(name_atom, dst, env);
                     u8 jop = op == TK_AND_EQ ? OP_JMP_FALSE : (op == TK_OR_EQ ? OP_JMP_TRUE : OP_JMP_NOT_NULLISH);
                     u32 jskip = self.emit(enc_asbx(jop, dst, 0));
-                    self.compile_named_assign(dst, name_atom);
+                    if save_tok.kind == TK_LPAREN { self.compile_assign_into(dst); }
+                    else { self.compile_named_assign(dst, name_atom); }
                     self.store_reference(name_atom, dst, env);
                     self.patch_jmp(jskip, self.cur_code_len());
                     if env != 255 { self.free_regs_to(env); }
@@ -3491,9 +3562,13 @@ pub struct Compiler {
                             }
                             self.pos = sp_i; self.line = sl_i; self.cur.copy_from(st_i); self.prev_can_end_expr = sce_i;
                         }
+                        // RHS evaluation may reassign the local, including
+                        // through a closure. GetValue precedes that evaluation.
+                        u8 lhs = self.alloc_reg();
+                        _ = self.emit(enc_abc(OP_MOV, lhs, lreg, 0));
                         u8 rhs = self.alloc_reg();
                         self.compile_assign_into(rhs);
-                        _ = self.emit(enc_abc(bop, lreg, lreg, rhs));
+                        _ = self.emit(enc_abc(bop, lreg, lhs, rhs));
                         self.free_regs_to(mark);
                         if dst != lreg { _ = self.emit(enc_abc(OP_MOV, dst, lreg, 0)); }
                     } else {
@@ -3524,6 +3599,7 @@ pub struct Compiler {
             self.patch_jmp(jf, self.cur_code_len());
             self.expect(TK_COLON, "expected ':' in ternary");
             self.compile_assign_into(dst);
+            self.fs()->member_end = 0;
             self.patch_jmp(jend, self.cur_code_len());
         }
     }
@@ -3536,6 +3612,7 @@ pub struct Compiler {
             u32 jskip = self.emit(enc_asbx(tk == TK_OR ? OP_JMP_TRUE : OP_JMP_NOT_NULLISH, dst, 0));
             self.compile_and_into(dst);
             self.patch_jmp(jskip, self.cur_code_len());
+            self.fs()->member_end = 0;
         }
     }
 
@@ -3546,6 +3623,7 @@ pub struct Compiler {
             u32 jf = self.emit(enc_asbx(OP_JMP_FALSE, dst, 0));
             self.compile_bitor_into(dst);
             self.patch_jmp(jf, self.cur_code_len());
+            self.fs()->member_end = 0;
         }
     }
 
@@ -3826,109 +3904,59 @@ pub struct Compiler {
         }
         if self.cur.kind == TK_DELETE {
             self.next_token();
-            if self.fs()->strict {
+            if self.cur.kind == TK_IDENT || self.cur.kind == TK_LPAREN {
                 u32 pos = self.pos; i32 line = self.line; Token tok; tok.copy_from(self.cur); bool ce = self.prev_can_end_expr;
-                i32 parens = 0;
-                while self.cur.kind == TK_LPAREN { parens += 1; self.next_token(); }
-                if self.cur.kind == TK_IDENT {
-                    self.next_token();
-                    while parens > 0 && self.cur.kind == TK_RPAREN { parens -= 1; self.next_token(); }
-                    if parens == 0 && self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK &&
-                       self.cur.kind != TK_LPAREN && self.cur.kind != TK_QUEST_DOT {
-                        self.fail("cannot delete an identifier in strict mode"); return;
-                    }
-                }
-                self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
-            }
-            if self.with_count != 0 && self.cur.kind == TK_IDENT {
-                u32 pos = self.pos; i32 line = self.line; Token tok; tok.copy_from(self.cur); bool ce = self.prev_can_end_expr;
-                u32 name = self.current_atom();
-                self.next_token();
-                if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN &&
-                   self.cur.kind != TK_QUEST_DOT {
+                u32 name = self.reference_name();
+                i32 k = self.cur.kind;
+                if name != 0xFFFFFFFFu && k != TK_DOT && k != TK_LBRACK && k != TK_LPAREN &&
+                   k != TK_QUEST_DOT && k != TK_BACKTICK && k != TK_PLUSPLUS && k != TK_MINUSMINUS {
+                    if self.fs()->strict { self.fail("cannot delete an identifier in strict mode"); return; }
                     u8 env = self.with_reference(name);
+                    u32 done = 0;
                     if env != 255 {
                         u32 fallback = self.emit(enc_asbx(OP_JMP_FALSE, env, 0));
                         self.with_operation(OP_DEL_ELEM, dst, env, name);
-                        u32 done = self.emit(enc_asbx(OP_JMP, 0, 0));
+                        done = self.emit(enc_asbx(OP_JMP, 0, 0));
                         self.patch_jmp(fallback, self.cur_code_len());
-                        bool declared = self.binding_flags(name) != 0 || self.mod->find_global(name) >= 0;
-                        _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, declared ? 2 : 3, 0));
-                        self.patch_jmp(done, self.cur_code_len());
                         self.free_regs_to(env);
-                        return;
                     }
+                    if self.binding_flags(name) != 0 || self.find_hoisted_fn(name) >= 0 ||
+                       (name == self.atom_arguments && self.arguments_owner() > 0) {
+                        _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, 2, 0));
+                    } else {
+                        _ = self.emit(enc_abx(OP_DEL_GLOBAL, dst, self.mod->intern_global(name)));
+                    }
+                    if env != 255 { self.patch_jmp(done, self.cur_code_len()); }
+                    return;
                 }
                 self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
             }
-            // A nested unary expression produces a value, never a reference.
-            i32 k = self.cur.kind;
-            if k == TK_VOID || k == TK_TYPEOF || k == TK_DELETE || k == TK_BIT_NOT || k == TK_NOT ||
-               k == TK_PLUS || k == TK_MINUS || k == TK_PLUSPLUS || k == TK_MINUSMINUS || k == TK_AWAIT {
-                self.compile_unary_into(dst);
-                _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, 3, 0));
-                return;
-            }
-            // Evaluate target object + final property/element cleanly
-            u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
-            u8 mark = self.fs()->reg_top;
-            u8 obj_r = self.alloc_reg();
-            self.compile_primary_into(obj_r);
-            bool deleted = false;
-            while self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK || self.cur.kind == TK_LPAREN {
-                if self.cur.kind == TK_DOT {
-                    self.next_token();
-                    if !self.is_prop_name_tok(self.cur.kind) { self.fail("expected property name after '.'"); return; }
-                    u32 patom = self.current_atom();
-                    self.next_token();
-                    if self.cur.kind == TK_LPAREN {
-                        self.next_token();
-                        u8 cmark = self.fs()->reg_top;
-                        u8 call_base = self.alloc_reg();
-                        self.emit_get_prop_atom(call_base, obj_r, patom);
-                        self.compile_call_args_or_spread(call_base, obj_r, true, false, obj_r);
-                        self.free_regs_to(cmark);
-                        continue;
+            // Compile the normal chain once, including calls and optional
+            // branches. Replace the final read so no getter runs for delete.
+            FuncScope* f = self.fs();
+            bool outer = f->deleting;
+            u8 prior = f->delete_target; f->delete_target = dst;
+            f->deleting = true;
+            u32 start = f->code_len;
+            self.compile_unary_into(dst);
+            f->deleting = outer;
+            f->delete_target = prior;
+            if self.has_error { return; }
+            if f->member_end == f->code_len && f->code_len > start {
+                f->member_end = 0;
+                u32 ins = f->code_buf[f->code_len - 1];
+                u8 op = dec_op(ins);
+                if op == OP_PRIV_READ { self.fail("cannot delete private member"); return; }
+                if op == OP_GET_PROP || op == OP_GET_ELEM {
+                    f->code_buf[f->code_len - 1] = enc_abc(op == OP_GET_PROP ? OP_DEL_PROP : OP_DEL_ELEM, dst, dec_b(ins), dec_c(ins));
+                    if f->optional_end == f->code_len {
+                        _ = self.emit(enc_asbx(OP_JMP_NOT_NULLISH, dst, 1));
+                        _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, 3, 0));
                     }
-                    if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN {
-                        u8 ic = self.alloc_ic(patom);
-                        if ic < 255 {
-                            _ = self.emit(enc_abc(OP_DEL_PROP, dst, obj_r, ic));
-                        } else {
-                            u8 kr = self.alloc_reg();
-                            u32 k = self.constant(val_shared_str(patom));
-                            self.emit_constant(OP_LOADK, kr, k);
-                            _ = self.emit(enc_abc(OP_DEL_ELEM, dst, obj_r, kr));
-                        }
-                        deleted = true;
-                        break;
-                    }
-                    self.emit_get_prop_atom(obj_r, obj_r, patom);
-                } else if self.cur.kind == TK_LPAREN {
-                    self.next_token();
-                    u8 cmark = self.fs()->reg_top;
-                    u8 call_base = self.alloc_reg();
-                    _ = self.emit(enc_abc(OP_MOV, call_base, obj_r, 0));
-                    self.compile_call_args_or_spread(call_base, 0xFF, false, false, obj_r);
-                    self.free_regs_to(cmark);
-                } else {
-                    self.next_token();
-                    u8 kr = self.alloc_reg();
-                    self.compile_expr_into(kr);
-                    self.expect(TK_RBRACK, "expected ']'");
-                    if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN {
-                        _ = self.emit(enc_abc(OP_DEL_ELEM, dst, obj_r, kr));
-                        deleted = true;
-                        break;
-                    }
-                    _ = self.emit(enc_abc(OP_GET_ELEM, obj_r, obj_r, kr));
+                    return;
                 }
             }
-            self.free_regs_to(mark);
-            if !deleted {
-                _ = sp; _ = sl; _ = st; _ = sce;
-                _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, 3, 0)); // delete non-member => true
-            }
+            _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, 3, 0));
             return;
         }
         if self.cur.kind == TK_TYPEOF {
@@ -4136,11 +4164,10 @@ pub struct Compiler {
             i8 delta = self.cur.kind == TK_PLUSPLUS ? 1 : -1;
             self.next_token();
             // Fast path for plain identifier `++i`, plus full member support `++state.index`, `++a[i]`, `++this.#n`
-            if self.cur.kind == TK_IDENT {
+            if self.cur.kind == TK_IDENT || self.cur.kind == TK_LPAREN {
                 u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
-                u32 atom = self.current_atom();
-                self.next_token();
-                if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
+                u32 atom = self.reference_name();
+                if atom != 0xFFFFFFFFu && self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN {
                     self.emit_update_ident(atom, dst, delta, true);
                     return;
                 }
@@ -4302,6 +4329,18 @@ pub struct Compiler {
     }
 
     fn compile_postfix_into(u8 dst) {
+        if self.cur.kind == TK_LPAREN {
+            u32 pos = self.pos; i32 line = self.line; Token tok; tok.copy_from(self.cur); bool ce = self.prev_can_end_expr;
+            u32 atom = self.reference_name();
+            if atom != 0xFFFFFFFFu && (self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS) && self.cur.before == self.cur.line {
+                i8 delta = self.cur.kind == TK_PLUSPLUS ? 1 : -1;
+                self.next_token();
+                self.emit_update_ident(atom, dst, delta, false);
+                return;
+            }
+            self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
+        }
+
         // Handle `super(args...)`, `super.method(args...)`, and `super[expr]`
         if self.cur.kind == TK_SUPER {
             self.next_token();
@@ -4311,6 +4350,9 @@ pub struct Compiler {
                 return;
             }
             if self.cur.kind == TK_LPAREN {
+                if !self.scopes[self.arguments_owner() as <u32>].ptr->is_derived_ctor {
+                    self.fail("super() outside derived constructor"); return;
+                }
                 self.next_token();
                 u8 mark = self.fs()->reg_top;
                 u8 sup_reg = self.alloc_reg();
@@ -4620,7 +4662,7 @@ pub struct Compiler {
                         return;
                     }
                     i32 aop = self.cur.kind;
-                    if self.is_assign_op(aop) {
+                    if self.is_assign_op(aop) && self.fs()->delete_target != dst {
                         self.next_token();
                         u8 mark = self.fs()->reg_top;
                         if aop == TK_ASSIGN {
@@ -4649,6 +4691,7 @@ pub struct Compiler {
                         return;
                     }
                     self.emit_private(OP_PRIV_READ, dst, dst, patom);
+                    self.fs()->member_end = self.cur_code_len();
                     continue;
                 }
 
@@ -4659,7 +4702,7 @@ pub struct Compiler {
                 u32 prop_atom = self.current_atom();
                 self.next_token();
 
-                if (prop_atom == self.atom_length || prop_atom == self.atom_byteLength || prop_atom == self.atom_size)
+                if !self.fs()->deleting && (prop_atom == self.atom_length || prop_atom == self.atom_byteLength || prop_atom == self.atom_size)
                     && !self.is_assign_op(self.cur.kind) && self.cur.kind != TK_PLUSPLUS && self.cur.kind != TK_MINUSMINUS {
                     u8 mode = 0;
                     if prop_atom == self.atom_byteLength { mode = 1; }
@@ -4728,7 +4771,7 @@ pub struct Compiler {
                 }
 
                 i32 aop = self.cur.kind;
-                if self.is_assign_op(aop) {
+                if self.is_assign_op(aop) && self.fs()->delete_target != dst {
                     self.next_token();
                     u8 mark = self.fs()->reg_top;
                     if aop == TK_ASSIGN {
@@ -4764,6 +4807,7 @@ pub struct Compiler {
                 }
 
                 self.emit_get_prop_atom(dst, dst, prop_atom);
+                self.fs()->member_end = self.cur_code_len();
                 continue;
             }
 
@@ -4799,7 +4843,7 @@ pub struct Compiler {
                 }
 
                 i32 aop = self.cur.kind;
-                if self.is_assign_op(aop) {
+                if self.is_assign_op(aop) && self.fs()->delete_target != dst {
                     self.next_token();
                     if aop == TK_ASSIGN {
                         u8 vreg = self.alloc_reg();
@@ -4829,6 +4873,7 @@ pub struct Compiler {
                 }
 
                 _ = self.emit(enc_abc(OP_GET_ELEM, dst, dst, idx_reg));
+                self.fs()->member_end = self.cur_code_len();
                 self.free_regs_to(mark);
                 continue;
             }
@@ -4850,6 +4895,7 @@ pub struct Compiler {
 
             break;
         }
+        if opt_cnt != 0 { self.fs()->optional_end = self.cur_code_len(); }
         for (u32 oi = 0; oi < opt_cnt; oi++) {
             self.patch_jmp(opt_jumps[oi], self.cur_code_len());
         }
@@ -5324,7 +5370,10 @@ pub struct Compiler {
                 _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, false, is_gen, false, dst, 0xFFFFFFFFu, false, true);
             case TK_LPAREN:
                 self.next_token();
+                u8 prior = self.fs()->delete_target;
+                self.fs()->delete_target = 255;
                 self.compile_expr_into(dst);
+                self.fs()->delete_target = prior;
                 self.expect(TK_RPAREN, "expected ')'");
             case TK_LBRACE:
                 u32 slot = self.fs()->module_slot;
@@ -6823,6 +6872,14 @@ pub struct Compiler {
 
         if !self.push_fn_scope(entry_proto, entry_atom, 0xFFFFFFFFu, 0) { return false; }
         self.pos = 0; self.line = 1; self.prev_can_end_expr = false; self.next_token();
+        // Check every global function before a preceding var can create a
+        // property observable after failed declaration instantiation.
+        if self.is_eval_mode {
+            for (u32 i = 0; i < self.hoisted_count; i++) {
+                u16 slot = self.mod->intern_global(self.hoisted[i].atom);
+                _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, BIND_CHECK_FN, slot));
+            }
+        }
         self.prescan_bindings(true, true);
         // In a persistent host each script gets a new entry frame. Publish its
         // function declarations before the first statement, in source order.
@@ -6834,7 +6891,7 @@ pub struct Compiler {
                 HoistedFn* hf = &self.hoisted[i];
                 u16 slot = self.mod->intern_global(hf->atom);
                 u32 k = self.constant(val_func(hf->proto_idx));
-                _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, BIND_VAR, slot));
+                _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, self.eval_code ? BIND_EVAL_VAR : BIND_VAR, slot));
                 self.emit_constant(OP_LOADK, reg, k);
                 _ = self.emit(enc_abx(OP_SET_GLOBAL, reg, slot));
             }

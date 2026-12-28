@@ -146,6 +146,21 @@ class HostTests(unittest.TestCase):
         rows = self.check_results({"pass": 9}, 0, "--no-jit")
         self.assertFalse(any("_FIXTURE" in r["path"] for r in rows))
 
+    def test_eval_script(self):
+        self.add("script.js", code="""
+            if ($262.evalScript("var fromScript = 4; fromScript + 3") !== 7) throw 1;
+            if (Object.getOwnPropertyDescriptor(globalThis, 'fromScript').configurable) throw 2;
+            if ($262.evalScript("fromScript += 1") !== 5 || fromScript !== 5) throw 3;
+            (0, eval)("var fromEval = 6");
+            if (!Object.getOwnPropertyDescriptor(globalThis, 'fromEval').configurable) throw 4;
+        """)
+        self.add("syntax.js", "noStrict", "$262.evalScript('const invalid;')",
+                 "negative: {phase: runtime, type: SyntaxError}")
+        self.add("runtime.js", "onlyStrict", "$262.evalScript('throw new TypeError()')",
+                 "negative: {phase: runtime, type: TypeError}")
+        for args in ((), ("--no-jit",)):
+            self.check_results({"pass": 4}, 0, *args)
+
     def test_file_imports(self):
         (self.test / "data_FIXTURE.js").write_text(
             "export let n=1;export function inc(){n++;}")

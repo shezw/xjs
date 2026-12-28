@@ -279,6 +279,55 @@ int main(void) {
         "try{f();}catch(e){n+=e instanceof TypeError?1:e instanceof RangeError?10:0;}}return n;})()",
         "24");
 
+    run_check(vm, "computed update coerces key once",
+        "(function(){let n=0,o={a:2},k={toString(){n++;return n===1?'a':'b'}};"
+        "o[k]+=2;"
+        "return [o.a,n,typeof o.b,typeof k].join('|');})()",
+        "4|1|undefined|object");
+
+    run_check(vm, "symbol keys survive updates",
+        "(function(){let n=0,s=Symbol(),o={[s]:7},k={[Symbol.toPrimitive](hint){if(hint!=='string')throw 0;n++;return s}};"
+        "let a=o[k]++,b=++o[k],c=(o[k]&&=4),d=(o[k]?" "?=9);"
+        "return [n,o[s],a,b,c,d,typeof k].join('|');})()",
+        "4|4|7|9|4|4|object");
+
+    run_check(vm, "nullish references do not coerce keys",
+        "(function(){let s='',k={toString(){s+='k';return 'x'}};"
+        "function key(){s+='i';return k}function rhs(){s+='v';return 42}"
+        "try{null[key()]=rhs()}catch(e){s+='c'}"
+        "try{null[key()]+=rhs()}catch(e){s+='c'}"
+        "try{delete (void 0)[key()]}catch(e){s+='c'}"
+        "return s;})()",
+        "ivcicic");
+
+    run_check(vm, "global descriptor writes and accessor replacement",
+        "(function(){let log='';"
+        "globalThis.xjsGlobalAccessor=5;"
+        "Object.defineProperty(globalThis,'xjsGlobalAccessor',{get(){log+='g';return 8},set(x){log+=x},configurable:true});"
+        "xjsGlobalAccessor=4;let x=xjsGlobalAccessor;"
+        "delete globalThis.xjsGlobalAccessor;"
+        "return [x,log,typeof xjsGlobalAccessor].join('|');})()",
+        "8|4g|undefined");
+
+    run_check(vm, "script and eval global descriptors",
+        "var xjsScriptVar=1;eval('var xjsEvalVar=2;function xjsEvalFn(){return 3}');"
+        "[Object.getOwnPropertyDescriptor(globalThis,'xjsScriptVar').configurable,"
+        "Object.getOwnPropertyDescriptor(globalThis,'xjsEvalVar').configurable,"
+        "delete xjsScriptVar,delete xjsEvalVar,xjsEvalFn(),delete xjsEvalFn,typeof xjsEvalVar].join('|')",
+        "false|true|false|true|3|true|undefined");
+
+    run_check(vm, "failed global function declaration leaves no earlier var",
+        "var xjsEvalError;try{eval('var xjsUncreated;function NaN(){}')}"
+        "catch(e){xjsEvalError=e.name}"
+        "[xjsEvalError,Object.hasOwn(globalThis,'xjsUncreated')].join('|')",
+        "TypeError|false");
+
+    run_check(vm, "immutable global writes",
+        "(function(){NaN=3;undefined=4;Infinity=0;"
+        "try{(function(){'use strict';Infinity=9})()}catch(e){return [NaN!==NaN,typeof undefined,Infinity,e.name].join('|')}"
+        "return 'miss';})()",
+        "true|undefined|Infinity|TypeError");
+
     /* ECMA-262 IteratorDestructuringAssignmentEvaluation calls IteratorStep
        for an elision without reading value. The vendored QuickJS reads it. */
     run_check(vm, "Elision skips IteratorValue but closes unfinished iterators",

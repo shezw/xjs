@@ -344,12 +344,6 @@ pub struct VmIsolate {
         self.sync_module(m);
     }
 
-    fn init(const SharedModule* m) {
-        XjsMem mem_cfg;
-        mem_cfg.setup(null, null, null, null, 0);
-        self.init_with_mem(m, mem_cfg, null);
-    }
-
     // Grow per-isolate IC cache & global slots after incremental `xjs_eval` appends to SharedModule
     fn sync_module(const SharedModule* m) {
         self.mod = m;
@@ -373,6 +367,18 @@ pub struct VmIsolate {
                 }
                 for (u32 i = self.globals_len; i < m->globals_len; i++) {
                     self.globals[i] = JS_UNDEFINED; self.global_flags[i] = 0;
+                    // Standalone builds have no host object to supply the
+                    // three immutable global properties and their attributes.
+                    if self.host_vm == null && m->global_atoms[i] < m->atoms_len {
+                        u32 atom = m->global_atoms[i];
+                        u32 n = m->atom_len(atom);
+                        if atom == ATOM_TY_UNDEFINED { self.global_flags[i] = BIND_READONLY; }
+                        else if n == 3 && memcmp(m->atom_ptr(atom), "NaN", 3) == 0 {
+                            self.globals[i] = VAL_CANON_NAN; self.global_flags[i] = BIND_READONLY;
+                        } else if n == 8 && memcmp(m->atom_ptr(atom), "Infinity", 8) == 0 {
+                            self.globals[i] = val_f64(1.0 / 0.0); self.global_flags[i] = BIND_READONLY;
+                        }
+                    }
                 }
                 self.globals_len = m->globals_len;
             }
@@ -445,11 +451,9 @@ pub struct VmIsolate {
     fn attach_bin(TransferBin*? tb) { self.active_bin = tb; }
 
     const fn byte_footprint() -> usize {
-        return self.heap.byte_footprint()
-             + (VM_REG_STACK_SIZE as <usize>) * sizeof<JsVal>()
-             + (self.ic_count as <usize>) * sizeof<IcEntry>()
-             + (self.globals_len as <usize>) * (sizeof<JsVal>() + 1)
-             + sizeof<VmIsolate>();
+        // The isolate, register stack, global slots and caches are all
+        // charged through the same allocator.
+        return self.heap.byte_footprint();
     }
 
     // ─── Upvalues & Safe-Point GC ─────────────────────────────────────────────
@@ -3723,7 +3727,10 @@ pub struct VmIsolate {
             if index != UTF_END {
                 self.heap.arrs[val_as_u32(obj)].indexed_props = 1;
                 self.heap.arr_set(val_as_u32(obj), index, stored);
-            } else { self.heap.obj_set_prop_direct(oid, atom, stored); }
+            } else {
+                self.heap.obj_set_prop_direct(oid, atom, stored);
+                self.sync_global_property(oid, atom, stored);
+            }
             d->flags = flags;
             d->getter = (flags & PROP_ACCESSOR) != 0 ? getter : JS_UNDEFINED;
             d->setter = (flags & PROP_ACCESSOR) != 0 ? setter : JS_UNDEFINED;
@@ -6542,10 +6549,13 @@ pub struct VmIsolate {
 
     // ToPropertyKey preserves a Symbol returned by a conversion hook.
     // Callers check for abrupt completion before reading or writing a slot.
-    pub fn property_key(JsVal key) -> u32 {
+    pub fn property_key(JsVal key, JsVal*? cached = null) -> u32 {
         if self.object_like(key) {
             key = self.to_primitive(key, true);
             if self.has_exception || self.heap.mem.oom { return FREE_NONE; }
+            // A computed update reuses the reference after GetValue. Keep the
+            // primitive in its temporary so PutValue cannot call the hook again.
+            if let slot = cached { slot[0] = key; }
         }
         if val_is_bigint(key) { key = self.heap.big_string(key, 10); }
         return self.val_to_key_atom(key);
@@ -6568,37 +6578,6 @@ pub struct VmIsolate {
         const u8*? sp = null; u32 sl = 0;
         self.val_to_str_buf(key, &sb[0], &sp, &sl);
         return self.intern_key_bytes(sp as <const u8*>, sl);
-    }
-
-    // Binary, octal and hex integer strings. Keep the top 53 bits, the
-    // rounding bit and a sticky bit instead of rounding after each digit.
-    fn radix_number(const u8* p, u32 n, u32 bits) -> JsVal {
-        if n == 0 { return VAL_CANON_NAN; }
-        u64 top = 0;
-        u32 count = 0;
-        bool sticky = false;
-        for (u32 i = 0; i < n; i++) {
-            u32 v = p[i] as <u32>;
-            if v >= 48 && v <= 57 { v -= 48; }
-            else if (v | 32u) >= 97 && (v | 32u) <= 102 { v = (v | 32u) - 87; }
-            else { return VAL_CANON_NAN; }
-            if v >= (1u << bits) { return VAL_CANON_NAN; }
-            if count >= 54 {
-                if v != 0 { sticky = true; }
-                if count < 1025 { count += bits; }
-            } else {
-                for (u32 k = bits; k != 0; k--) {
-                    u32 bit = (v >> (k-1)) & 1u;
-                    if count == 0 && bit == 0 { continue; }
-                    if count < 54 { top = (top << 1) | (bit as <u64>); }
-                    else if bit != 0 { sticky = true; }
-                    count += 1;
-                }
-            }
-        }
-        if count <= 53 { return val_num(top as <f64>); }
-        if (top & 1ull) != 0 && (sticky || (top & 2ull) != 0) { top += 2ull; }
-        return val_num(ldexp((top >> 1) as <f64>, (count - 53) as <i32>));
     }
 
     fn number_value(JsVal v) -> JsVal {
@@ -6627,7 +6606,7 @@ pub struct VmIsolate {
             if e - i >= 2 && sp[i] == 48 {
                 u32 prefix = (sp[i+1] as <u32>) | 32u;
                 if prefix == 120 || prefix == 98 || prefix == 111 {
-                    return self.radix_number(&sp[i+2], e-i-2, prefix == 120 ? 4u : (prefix == 98 ? 1u : 3u));
+                    return radix_number(&sp[i+2], e-i-2, prefix == 120 ? 4u : (prefix == 98 ? 1u : 3u), false);
                 }
             }
             // C accepts case-insensitive infinities and signed hex floats.
@@ -8676,7 +8655,8 @@ pub struct VmIsolate {
                             R[a] = self.unit_string(self.text_at(va, idx as <u32>, false));
                         }
                     } else {
-                        u32 ka = self.property_key(vi);
+                        if va == JS_NULL || va == JS_UNDEFINED { self.throw_type_error("Cannot read property of null or undefined"); break; }
+                        u32 ka = self.property_key(vi, &R[ins >> 24]);
                         if self.has_exception || self.heap.mem.oom { break; }
                         R[a] = self.get_prop_full(va, ka, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     }
@@ -8719,6 +8699,7 @@ pub struct VmIsolate {
                             }
                         }
                     } else {
+                        if va == JS_NULL || va == JS_UNDEFINED { self.throw_type_error("Cannot write property"); break; }
                         u32 ka = self.property_key(vi);
                         if self.has_exception || self.heap.mem.oom { break; }
                         self.set_prop_full(va, ka, vv, base + (m->protos[cur_proto].max_regs as <u32>) + 8, (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0);
@@ -9451,8 +9432,30 @@ pub struct VmIsolate {
 
                 case OP_DECLARE_GLOBAL:
                     u16 gidx = dec_bx(ins);
-                    if a == BIND_VAR {
-                        if self.global_flags[gidx] == 0 { self.global_flags[gidx] = BIND_VAR; }
+                    if a == BIND_CHECK_FN {
+                        if self.global_obj == NO_PROTO { continue; }
+                        JsPropDesc attr;
+                        JsVal old = JS_UNDEFINED;
+                        bool exists = self.read_own_descriptor(val_obj(self.global_obj), self.global_obj, m->global_atoms[gidx], &attr, &old);
+                        if exists ? (attr.flags & PROP_CONFIGURABLE) == 0 &&
+                           (attr.flags & (PROP_WRITABLE | PROP_ENUMERABLE | PROP_ACCESSOR)) != (PROP_WRITABLE | PROP_ENUMERABLE)
+                           : self.heap.objs[self.global_obj].integrity != INTEGRITY_OPEN {
+                            self.throw_type_error("Cannot declare global function");
+                        }
+                    } else if a == BIND_VAR || a == BIND_EVAL_VAR {
+                        // A script declaration creates a nonconfigurable own
+                        // property. Eval declarations keep it configurable,
+                        // and an existing property keeps its attributes.
+                        u32 atom = m->global_atoms[gidx];
+                        if self.global_obj != NO_PROTO && !self.heap.obj_has_own_prop(self.global_obj, atom) {
+                            self.heap.obj_set_prop_direct(self.global_obj, atom, JS_UNDEFINED);
+                            if a == BIND_VAR {
+                                if let desc = self.heap.obj_upsert_desc(self.global_obj, atom) {
+                                    desc->flags = PROP_WRITABLE | PROP_ENUMERABLE;
+                                }
+                            }
+                        }
+                        if self.global_flags[gidx] == 0 && a == BIND_VAR { self.global_flags[gidx] = BIND_VAR; }
                     } else {
                         self.global_flags[gidx] = a | BIND_PENDING;
                         self.globals[gidx] = JS_UNDEFINED;
@@ -9463,6 +9466,16 @@ pub struct VmIsolate {
                     self.globals[gidx] = R[a];
                     self.global_flags[gidx] &= ~BIND_PENDING;
 
+                case OP_DEL_GLOBAL:
+                    u16 gidx = dec_bx(ins);
+                    bool ok = self.global_flags[gidx] == 0 || self.global_flags[gidx] == BIND_EVAL_VAR ||
+                              (self.global_flags[gidx] == BIND_VAR && self.global_obj != NO_PROTO);
+                    if ok && self.global_obj != NO_PROTO {
+                        ok = self.delete_property(val_obj(self.global_obj), m->global_atoms[gidx]);
+                    }
+                    if ok { self.globals[gidx] = JS_UNDEFINED; self.global_flags[gidx] = 0; }
+                    R[a] = val_bool(ok);
+
                 case OP_GET_GLOBAL, OP_GET_GLOBAL_SAFE, OP_SET_GLOBAL:
                     u16 gidx = dec_bx(ins);
                     u8 flags = self.global_flags[gidx];
@@ -9471,25 +9484,29 @@ pub struct VmIsolate {
                         self.exception_val = self.named_error("ReferenceError", "Binding is not initialized");
                         self.has_exception = true;
                     } else if op == OP_SET_GLOBAL {
-                        if flags == BIND_CONST {
+                        if flags == BIND_READONLY {
+                            if (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Property is read-only"); }
+                        } else if flags == BIND_CONST {
                             self.throw_type_error("Assignment to constant variable");
                         } else if flags == 0 && (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 &&
                                   (self.global_obj == NO_PROTO || !self.heap.obj_has_prop(self.global_obj, atom)) {
                             self.exception_val = self.named_error("ReferenceError", "Assignment to undeclared variable");
                             self.has_exception = true;
+                        } else if flags <= BIND_VAR && self.global_obj != NO_PROTO {
+                            // Respect global setters, read-only descriptors and
+                            // non-extensibility before updating the binding cache.
+                            self.set_prop_full(val_obj(self.global_obj), atom, R[a], self.reg_sp + 8, (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0);
                         } else {
                             self.globals[gidx] = R[a];
-                            if flags == 0 { self.global_flags[gidx] = BIND_VAR; }
-                            if flags <= BIND_VAR && self.global_obj != NO_PROTO {
-                                self.heap.obj_set_prop_direct(self.global_obj, atom, R[a]);
-                            }
+                            if flags == 0 { self.global_flags[gidx] = BIND_EVAL_VAR; }
                         }
                     } else {
                         JsVal gv = self.globals[gidx];
                         if gv == JS_UNDEFINED && flags <= BIND_VAR && self.global_obj != NO_PROTO {
                             gv = self.get_prop_full(val_obj(self.global_obj), atom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                         }
-                        if gv == JS_UNDEFINED && flags == 0 && atom != ATOM_TY_UNDEFINED && !self.has_exception {
+                        if gv == JS_UNDEFINED && flags == 0 && atom != ATOM_TY_UNDEFINED && !self.has_exception &&
+                           (self.global_obj == NO_PROTO || !self.heap.obj_has_prop(self.global_obj, atom)) {
                             u32 len = m->atom_len(atom);
                             if len == 3 && memcmp(m->atom_ptr(atom), "NaN", 3) == 0 { gv = VAL_CANON_NAN; }
                             else if len == 8 && memcmp(m->atom_ptr(atom), "Infinity", 8) == 0 { gv = val_f64(1.0 / 0.0); }
@@ -9596,6 +9613,7 @@ pub struct VmIsolate {
 
                 case OP_DEL_PROP, OP_DEL_ELEM:
                     JsVal ov = R[(ins >> 16) & 0xFFu];
+                    if ov == JS_NULL || ov == JS_UNDEFINED { self.throw_type_error("Cannot delete property of null or undefined"); break; }
                     u32 ka = op == OP_DEL_PROP ? m->ic_atoms[cache_start + (ins >> 24)] : self.property_key(R[(ins >> 24) & 0xFFu]);
                     if self.has_exception || self.heap.mem.oom { break; }
                     bool ok = self.delete_property(ov, ka);
@@ -9857,4 +9875,27 @@ pub struct VmIsolate {
         }
         return JS_UNDEFINED;
     }
+}
+
+// Standalone interpreters can publish their address to the JIT, module
+// loader and callbacks. Give them stable storage until all hooks detach.
+// Embedded hosts already own the isolate as part of XjsVmImpl.
+pub fn standalone_isolate(const SharedModule* m) -> VmIsolate*? {
+    XjsMem mem_cfg;
+    mem_cfg.setup(null, null, null, null, 0);
+    if let raw = mem_cfg.zalloc(sizeof<VmIsolate>()) {
+        VmIsolate* iso = raw as <VmIsolate*>;
+        iso->init_with_mem(m, mem_cfg, null);
+        if !iso->heap.mem.oom && iso->regs != null { return iso; }
+        iso->destroy();
+        mem_cfg.free_sized(raw, sizeof<VmIsolate>());
+    }
+    return null;
+}
+
+pub fn destroy_standalone(VmIsolate* iso) {
+    iso->destroy();
+    XjsMem owner;
+    *(&owner) = iso->heap.mem;
+    owner.free_sized(iso as <void*>, sizeof<VmIsolate>());
 }

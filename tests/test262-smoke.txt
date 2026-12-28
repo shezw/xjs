@@ -58,3 +58,29 @@ language/module-code/instn-named-bndng-const.js
 language/module-code/instn-iee-bndng-fun.js
 language/module-code/top-level-await/await-awaits-thenables.js
 language/module-code/top-level-await/async-module-does-not-block-sibling-modules.js
+
+# Lexing and observable evaluation order.
+language/white-space/after-regular-expression-literal-em-space.js
+language/literals/numeric/7.8.3-1gs.js
+language/expressions/compound-assignment/left-hand-side-property-reference-topropertykey-once-add.js
+language/expressions/assignment/destructuring/keyed-destructuring-property-reference-target-evaluation-order.js
+language/expressions/assignmenttargettype/direct-unaryexpression-delete-unaryexpression.js
+language/expressions/dynamic-import/await-import-evaluation.js
+language/statements/using/Symbol.dispose-method-called-with-correct-this.js
+
+# Built-ins, callbacks and property descriptors.
+built-ins/Map/prototype/set/append-new-values-normalizes-zero-key.js
+built-ins/Set/prototype/union/result-order.js
+built-ins/Iterator/prototype/map/argument-validation-failure-closes-underlying.js
+built-ins/Proxy/ownKeys/return-duplicate-symbol-entries-throws.js
+built-ins/String/prototype/normalize/normalize.js
+built-ins/RegExp/prototype/Symbol.replace/exec-invocation.js
+built-ins/JSON/parse/reviver-array-get-prop-from-prototype.js
+built-ins/Date/prototype/toISOString/15.9.5.43-0-10.js
+
+# These use the nonblocking agent or the C host's buffer detachment hook.
+built-ins/ArrayBuffer/prototype/resize/coerced-new-length-detach.js
+built-ins/TypedArray/prototype/copyWithin/coerced-values-end-detached-prototype.js
+built-ins/DataView/prototype/getBigUint64/detached-buffer-after-toindex-byteoffset.js
+built-ins/Atomics/wait/cannot-suspend-throws.js
+built-ins/Atomics/waitAsync/bigint/false-for-timeout.js

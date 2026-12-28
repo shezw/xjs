@@ -36,11 +36,11 @@ priv fn eval_to_f64(str code) -> f64 {
     m.init();
     assert(compile_str(&m, code), "eval compile failed");
     defer m.destroy();
-    VmIsolate iso;
-    iso.init(&m);
-    defer iso.destroy();
-    iso.quiet_print = true;
-    return val_as_f64(iso.run());
+    VmIsolate*? iso = standalone_isolate(&m);
+    if iso == null { assert(false, "isolate allocation"); return 0.0; }
+    defer destroy_standalone(iso);
+    iso->quiet_print = true;
+    return val_as_f64(iso->run());
 }
 
 priv fn run_selftest() -> i32 {
@@ -54,18 +54,18 @@ priv fn run_selftest() -> i32 {
     SharedModule m_obj;
     m_obj.init();
     assert(compile_str(&m_obj, obj_js), "compile obj_js");
-    VmIsolate iso_obj;
-    iso_obj.init(&m_obj);
-    iso_obj.track_ic = true;
-    JsVal r_obj = iso_obj.run();
+    VmIsolate*? iso_obj = standalone_isolate(&m_obj);
+    if iso_obj == null { m_obj.destroy(); return 1; }
+    iso_obj->track_ic = true;
+    JsVal r_obj = iso_obj->run();
     assert(val_as_f64(r_obj) == 3030.0, "object IC result");
-    assert(iso_obj.ic_hits > 3900 && iso_obj.ic_misses <= 12, "monomorphic IC hit rate > 99%");
+    assert(iso_obj->ic_hits > 3900 && iso_obj->ic_misses <= 12, "monomorphic IC hit rate > 99%");
     printf("  -> result=%.0f, IC hits=%llu, IC misses=%llu (hit rate %.2f%%)\n",
            val_as_f64(r_obj),
-           iso_obj.ic_hits as <u64>,
-           iso_obj.ic_misses as <u64>,
-           (iso_obj.ic_hits as <f64>) * 100.0 / ((iso_obj.ic_hits + iso_obj.ic_misses) as <f64>));
-    iso_obj.destroy();
+           iso_obj->ic_hits as <u64>,
+           iso_obj->ic_misses as <u64>,
+           (iso_obj->ic_hits as <f64>) * 100.0 / ((iso_obj->ic_hits + iso_obj->ic_misses) as <f64>));
+    destroy_standalone(iso_obj);
     m_obj.destroy();
 
     printf("[xjs selftest] 3. Arrays, Sieve of Eratosthenes & floating-point Math.sqrt...\n");
@@ -83,10 +83,10 @@ priv fn run_selftest() -> i32 {
 
     SharedModule m_loaded;
     assert(xjb_load(&m_loaded, "/tmp/xjs_selftest.xjb"), "load .xjb");
-    VmIsolate iso_loaded;
-    iso_loaded.init(&m_loaded);
-    assert(val_as_f64(iso_loaded.run()) == 385.0, "loaded .xjb execution == 385");
-    iso_loaded.destroy();
+    VmIsolate*? iso_loaded = standalone_isolate(&m_loaded);
+    if iso_loaded == null { m_loaded.destroy(); return 1; }
+    assert(val_as_f64(iso_loaded->run()) == 385.0, "loaded .xjb execution == 385");
+    destroy_standalone(iso_loaded);
     m_loaded.destroy();
 
     printf("[xjs selftest] 5. Multi-core SharedModule + Zero-Copy TransferBin handoff...\n");
@@ -117,15 +117,15 @@ priv fn run_selftest() -> i32 {
     SharedModule m_gc;
     m_gc.init();
     assert(compile_str(&m_gc, json_gc_js), "compile json_gc_js");
-    VmIsolate iso_gc;
-    iso_gc.init(&m_gc);
-    JsVal r_gc = iso_gc.run();
+    VmIsolate*? iso_gc = standalone_isolate(&m_gc);
+    if iso_gc == null { m_gc.destroy(); return 1; }
+    JsVal r_gc = iso_gc->run();
     assert(val_as_f64(r_gc) == 39800.0, "JSON+GC result == 39800");
-    assert(iso_gc.heap.gc_runs > 0, "Mark-Sweep GC actually ran");
+    assert(iso_gc->heap.gc_runs > 0, "Mark-Sweep GC actually ran");
     printf("  -> result=%.0f, GC runs=%u, live_objs=%u, heap=%zu KB (reclaimed!)\n",
-           val_as_f64(r_gc), iso_gc.heap.gc_runs, iso_gc.heap.live_objects,
-           iso_gc.byte_footprint() / 1024);
-    iso_gc.destroy();
+           val_as_f64(r_gc), iso_gc->heap.gc_runs, iso_gc->heap.live_objects,
+           iso_gc->byte_footprint() / 1024);
+    destroy_standalone(iso_gc);
     m_gc.destroy();
 
     printf("[xjs selftest] 8. Aster WORKLOAD_BRIDGE (200K JS->C native crossings)...\n");
@@ -141,19 +141,19 @@ priv fn bench_single(str label, str code) {
     assert(compile_str(&m, code), "bench compile");
     defer m.destroy();
 
-    VmIsolate iso;
-    iso.init(&m);
-    defer iso.destroy();
-    iso.quiet_print = true;
+    VmIsolate*? iso = standalone_isolate(&m);
+    if iso == null { printf("Could not create XJS isolate\n"); return; }
+    defer destroy_standalone(iso);
+    iso->quiet_print = true;
 
     u64 t0 = now_ns();
-    JsVal res = iso.run();
+    JsVal res = iso->run();
     u64 t1 = now_ns();
     f64 ms = ((t1 - t0) as <f64>) / 1e6;
     printf("  %-26s | %8.2f ms | result=%-14.4f | mod=%4zu B | iso=%5zu B | IC=%llu/%llu\n",
            label.ptr as <const char*>, ms, val_as_f64(res),
-           m.byte_footprint(), iso.byte_footprint(),
-           iso.ic_hits as <u64>, iso.ic_misses as <u64>);
+           m.byte_footprint(), iso->byte_footprint(),
+           iso->ic_hits as <u64>, iso->ic_misses as <u64>);
 }
 
 priv fn run_benchmarks() -> i32 {
@@ -291,15 +291,15 @@ fn main(i32 argc, char** argv) -> i32 {
                 }
             }
             defer m.destroy();
-            VmIsolate iso;
-            iso.init(&m);
-            defer iso.destroy();
-            if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
-            ml.attach(&iso);
+            VmIsolate*? iso = standalone_isolate(&m);
+            if iso == null { printf("Could not create XJS isolate\n"); return 1; }
+            defer destroy_standalone(iso);
+            if use_jit { iso->attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
+            ml.attach(iso);
             defer ml.detach();
             u64 t0 = now_ns();
-            _ = iso.run();
-            i32 status = iso.finish_script();
+            _ = iso->run();
+            i32 status = iso->finish_script();
             u64 t1 = now_ns();
             if show_time {
                 printf("XJS_EXEC_MS=%.3f\n", ((t1 - t0) as <f64>) / 1e6);
@@ -315,14 +315,14 @@ fn main(i32 argc, char** argv) -> i32 {
         m.init();
         if !compile_str(&m, code) { return 1; }
         defer m.destroy();
-        VmIsolate iso;
-        iso.init(&m);
-        defer iso.destroy();
-        if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
-        JsVal r = iso.run();
-        i32 status = iso.finish_script();
+        VmIsolate*? iso = standalone_isolate(&m);
+        if iso == null { printf("Could not create XJS isolate\n"); return 1; }
+        defer destroy_standalone(iso);
+        if use_jit { iso->attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
+        JsVal r = iso->run();
+        i32 status = iso->finish_script();
         if status != 0 { return status; }
-        if r != JS_UNDEFINED { iso.print_val(r); }
+        if r != JS_UNDEFINED { iso->print_val(r); }
         return 0;
     }
     if strcmp(cmd, "compile") == 0 && argc >= 4 {
@@ -367,14 +367,14 @@ fn main(i32 argc, char** argv) -> i32 {
             return 1;
         }
         defer m.destroy();
-        VmIsolate iso;
-        iso.init(&m);
-        defer iso.destroy();
-        if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
-        JsVal r = iso.run();
-        i32 status = iso.finish_script();
+        VmIsolate*? iso = standalone_isolate(&m);
+        if iso == null { printf("Could not create XJS isolate\n"); return 1; }
+        defer destroy_standalone(iso);
+        if use_jit { iso->attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
+        JsVal r = iso->run();
+        i32 status = iso->finish_script();
         if status != 0 { return status; }
-        if r != JS_UNDEFINED { iso.print_val(r); }
+        if r != JS_UNDEFINED { iso->print_val(r); }
         return 0;
     }
     printf("Unknown command: %s\n", cmd);

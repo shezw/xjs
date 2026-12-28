@@ -39,26 +39,26 @@ struct WorkerTask {
 priv fn worker_entry(void* arg) -> void*? {
     WorkerTask* t = arg as <WorkerTask*>;
     u64 t0 = now_ns();
-    VmIsolate iso;
-    iso.init(t->mod as <const SharedModule*>);
-    iso.quiet_print = true;
-    iso.attach_bin(t->handoff_bin);
+    VmIsolate*? iso = standalone_isolate(t->mod as <const SharedModule*>);
+    if iso == null { if let tb = t->handoff_bin { tb->destroy(); } return null; }
+    iso->quiet_print = true;
+    iso->attach_bin(t->handoff_bin);
     u64 t1 = now_ns();
 
     JsVal res = JS_UNDEFINED;
     for (i32 i = 0; i < t->iterations; i++) {
-        res = iso.run();
+        res = iso->run();
     }
     u64 t2 = now_ns();
 
     t->last_result = res;
     t->spawn_init_ns = t1 - t0;
     t->exec_ns = t2 - t1;
-    t->isolate_bytes = iso.byte_footprint();
-    t->ic_hits = iso.ic_hits;
-    t->ic_misses = iso.ic_misses;
+    t->isolate_bytes = iso->byte_footprint();
+    t->ic_hits = iso->ic_hits;
+    t->ic_misses = iso->ic_misses;
 
-    iso.destroy();
+    destroy_standalone(iso);
     // If a TransferBin was handed over, this worker now owns it and bulk-frees it cleanly!
     if let tb = t->handoff_bin {
         tb->destroy();

@@ -49,7 +49,7 @@ pub let u8 OP_SET_PROP      = 28;  // R[A].prop[ic=C] = R[B] (Monomorphic IC!)
 
 pub let u8 OP_NEW_ARR       = 29;  // R[A] = new Array(cap=B)
 pub let u8 OP_NEW_ARR_LEN   = 30;  // R[A] = new Array(len=R[B])
-pub let u8 OP_GET_ELEM      = 31;  // R[A] = R[B][R[C]] (Array / TypedArray / String)
+pub let u8 OP_GET_ELEM      = 31;  // R[A] = R[B][R[C]]; object key temp C retains its primitive
 pub let u8 OP_SET_ELEM      = 32;  // R[A][R[B]] = R[C] (Array / TypedArray)
 pub let u8 OP_ARR_PUSH      = 33;  // R[A].push(R[B])
 pub let u8 OP_LEN           = 34;  // R[A] = len(R[B]) (Array / TypedArray / String)
@@ -215,6 +215,8 @@ pub let u8 OP_STRICT_EVAL     = 163; // Select strict direct eval when A is the 
 // XJBA stores one constant block per tagged template site.
 pub let u8 OP_TEMPLATE        = 164; // R[A] = GetTemplateObject(Bx)
 pub let u8 OP_CONST_HIGH      = 165; // upper 16 bits of following constant operand
+// XJBB checks declarative bindings before deleting a global property.
+pub let u8 OP_DEL_GLOBAL      = 166; // R[A] = delete name[Bx]
 
 pub let u8 CAPTURE_CONTEXT    = 2;   // index identifies this, arguments or new.target
 pub let u32 PRIVATE_METHOD_BIT = 0x10000000u;
@@ -223,6 +225,9 @@ pub let u8 BIND_VAR     = 1;
 pub let u8 BIND_LET     = 2;
 pub let u8 BIND_CONST   = 3;
 pub let u8 BIND_PENDING = 4;
+pub let u8 BIND_EVAL_VAR = 8; // configurable global created by JavaScript eval
+pub let u8 BIND_CHECK_FN = 16; // preflight declarations before creating global properties
+pub let u8 BIND_READONLY = 32; // nonwritable global in a standalone isolate
 
 // Builtin native function IDs
 pub let u32 NATIVE_PRINT           = 0;
@@ -650,6 +655,7 @@ pub let u32 XJB7_MAGIC = 0x37424A58u; // generator suspension and iterator clean
 pub let u32 XJB8_MAGIC = 0x38424A58u; // destructuring and explicit resource management
 pub let u32 XJB9_MAGIC = 0x39424A58u; // object environment records
 pub let u32 XJBA_MAGIC = 0x41424A58u; // cached template sites and wide constant indexes
+pub let u32 XJBB_MAGIC = 0x42424A58u; // global identifier deletion
 
 pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
     FILE* fp = fopen(path, "wb");
@@ -661,7 +667,9 @@ pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
     // Emit the oldest format that describes all instructions in the module.
     for (u32 i = 0; i < m->code_len; i++) {
         u8 op = dec_op(m->code[i]);
-        if op >= OP_TEMPLATE { hdr[0] = XJBA_MAGIC; break; }
+        if op >= OP_DEL_GLOBAL { hdr[0] = XJBB_MAGIC; break; }
+        if op >= OP_TEMPLATE { hdr[0] = XJBA_MAGIC; }
+        if hdr[0] == XJBA_MAGIC { continue; }
         if op >= OP_TO_OBJECT { hdr[0] = XJB9_MAGIC; }
         if hdr[0] == XJB9_MAGIC { continue; }
         if op >= OP_ITER_TAKE { hdr[0] = XJB8_MAGIC; }
@@ -710,7 +718,7 @@ pub fn xjb_load(SharedModule* m, const char* path) -> bool {
 
     u32[10] hdr;
     if fread((&hdr[0]) as <void*>, sizeof<u32>(), 10, fp) != 10 { return false; }
-    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC && hdr[0] != XJB5_MAGIC && hdr[0] != XJB6_MAGIC && hdr[0] != XJB7_MAGIC && hdr[0] != XJB8_MAGIC && hdr[0] != XJB9_MAGIC && hdr[0] != XJBA_MAGIC { return false; }
+    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC && hdr[0] != XJB5_MAGIC && hdr[0] != XJB6_MAGIC && hdr[0] != XJB7_MAGIC && hdr[0] != XJB8_MAGIC && hdr[0] != XJB9_MAGIC && hdr[0] != XJBA_MAGIC && hdr[0] != XJBB_MAGIC { return false; }
 
     m->code = null; m->consts = null; m->str_pool = null; m->atoms = null;
     m->protos = null; m->upvals = null; m->ic_atoms = null; m->global_atoms = null;

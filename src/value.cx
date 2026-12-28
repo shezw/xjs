@@ -181,6 +181,38 @@ pub fn val_bool(bool b) -> JsVal {
     return b ? JS_TRUE : JS_FALSE;
 }
 
+// Binary, octal and hex integer strings. Keep the top 53 bits, the
+// rounding bit and a sticky bit instead of rounding after each digit.
+pub fn radix_number(const u8* p, u32 n, u32 bits, bool literal) -> JsVal {
+    if n == 0 { return VAL_CANON_NAN; }
+    u64 top = 0;
+    u32 count = 0;
+    bool sticky = false;
+    for (u32 i = 0; i < n; i++) {
+        if literal && p[i] == 95 { continue; } // Placement checked by the lexer.
+        u32 v = p[i] as <u32>;
+        if v >= 48 && v <= 57 { v -= 48; }
+        else if (v | 32u) >= 97 && (v | 32u) <= 102 { v = (v | 32u) - 87; }
+        else { return VAL_CANON_NAN; }
+        if v >= (1u << bits) { return VAL_CANON_NAN; }
+        if count >= 54 {
+            if v != 0 { sticky = true; }
+            if count < 1025 { count += bits; }
+        } else {
+            for (u32 k = bits; k != 0; k--) {
+                u32 bit = (v >> (k-1)) & 1u;
+                if count == 0 && bit == 0 { continue; }
+                if count < 54 { top = (top << 1) | (bit as <u64>); }
+                else if bit != 0 { sticky = true; }
+                count += 1;
+            }
+        }
+    }
+    if count <= 53 { return val_num(top as <f64>); }
+    if (top & 1ull) != 0 && (sticky || (top & 2ull) != 0) { top += 2ull; }
+    return val_num(ldexp((top >> 1) as <f64>, (count - 53) as <i32>));
+}
+
 pub fn val_f64(f64 d) -> JsVal {
     if d != d {
         return VAL_CANON_NAN;

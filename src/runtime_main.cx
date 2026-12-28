@@ -23,14 +23,14 @@ fn main(i32 argc, char** argv) -> i32 {
     }
     defer m.destroy();
 
-    VmIsolate iso;
-    iso.init(&m);
-    defer iso.destroy();
-    JsVal res = iso.run();
-    i32 status = iso.finish_script();
+    VmIsolate*? iso = standalone_isolate(&m);
+    if iso == null { return 1; }
+    defer destroy_standalone(iso);
+    JsVal res = iso->run();
+    i32 status = iso->finish_script();
     if status != 0 { return status; }
     if res != JS_UNDEFINED {
-        iso.print_val(res);
+        iso->print_val(res);
     }
     return 0;
 }

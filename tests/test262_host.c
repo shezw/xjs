@@ -40,6 +40,30 @@ static XjsVal host_print(XjsVm *vm, void *data, XjsVal self, int argc, const Xjs
     return xjs_undefined();
 }
 
+/* $262.evalScript uses ScriptEvaluation. An indirect eval creates
+   configurable var bindings and would give misleading test results. */
+static XjsVal host_eval_script(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    (void)data;
+    (void)self;
+    XjsVal result = xjs_undefined();
+    size_t len = 0;
+    const char *src = argc ? xjs_as_cstr(vm, argv[0], &len) : NULL;
+    if (!src || !len) return result;
+    /* Parsing can relocate the atom that owns the source string. */
+    char *copy = xjs_stdlib_resize(vm, NULL, 0, len);
+    if (!copy) return result;
+    memcpy(copy, src, len);
+    XjsStatus status = xjs_eval(vm, copy, len, &result);
+    xjs_stdlib_resize(vm, copy, len, 0);
+    if (status == XJS_ERR_SYNTAX) {
+        const char *msg = xjs_last_error_msg(vm);
+        XjsVal text = xjs_string(vm, msg, strlen(msg)), error;
+        XjsVal ctor = xjs_error_constructor(vm, "SyntaxError");
+        if (xjs_construct(vm, ctor, 1, &text, &error) == XJS_OK) xjs_throw(vm, error);
+    }
+    return result;
+}
+
 static XjsVal host_detach(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
     (void)data;
     (void)self;
@@ -127,8 +151,7 @@ static int run(XjsVm *vm, int argc, char **argv, bool module, bool strict, bool 
     XjsVal env = xjs_new_object(vm);
     if (!binding(vm, "$262", env) ||
         !xjs_obj_set(vm, env, "global", xjs_global_object(vm)) ||
-        /* The library's indirect eval calls xjs_eval in the global environment. */
-        !xjs_obj_set(vm, env, "evalScript", xjs_get_global(vm, "eval")) ||
+        !xjs_obj_set(vm, env, "evalScript", xjs_new_native_function(vm, host_eval_script, NULL)) ||
         !xjs_obj_set(vm, env, "detachArrayBuffer", xjs_new_native_function(vm, host_detach, NULL)) ||
         !xjs_obj_set(vm, env, "gc", xjs_new_native_function(vm, host_gc, NULL)) ||
         !binding(vm, "print", xjs_new_native_function(vm, host_print, NULL)))

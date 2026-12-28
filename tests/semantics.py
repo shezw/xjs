@@ -286,6 +286,44 @@ CASES = {
         a[4444]=-1;
         console.log(a[0],a[4444],a[9999],b.extra,b[9999],10000 in b,Object.keys(a).length);
     """, "false true 4445 10000 9800 false\n0 -1 9999 7 19998 false 10001"),
+    "radix-round": ("""
+        console.log(0x1_0000_0000_0000_0000===2**64,0b1_010,0o1_234,0e+2,.12_5,1_2.3_4e+0_2);
+        console.log(0x2000_0000_0000_01===2**53,0x2000_0000_0000_03===2**53+4,077,08,019.125);
+    """, "true 10 668 0 0.125 1234\ntrue true 63 8 19.125"),
+    "lhs-snapshot": ("""
+        function change(){
+            let x=1,y=4;
+            function rhs(){y=1;return 3}
+            x+=(x=3); y*=rhs();
+            return [x,y];
+        }
+        let a; (a)=7; const b=(a)++; ++((a));
+        console.log(change().join(':'),a,b);
+    """, "4:12 9 7"),
+    "delete-name": ("""
+        var declared=1; implicitProperty=3;
+        console.log(delete declared,delete (implicitProperty),typeof implicitProperty,delete absent);
+    """, "false true undefined true"),
+    "delete-members": ("""
+        let a={get x(){throw 'getter'},y:2},b={z:3},absent;
+        console.log(delete (a.x),delete (1,a.y),delete ((b['z'])),delete absent?.z,a.y,'z' in b);
+        class C {#x=1; f(){return [delete ((1,this.#x)),delete(true&&this.#x),this.#x]}}
+        console.log(new C().f().join(','));
+    """, "true true true true 2 false\ntrue,true,1"),
+    "destructure-call-order": ("""
+        let seq='',out={};
+        function target(){seq+='t';return out}
+        function key(){seq+='k';return {toString(){seq+='s';return 'x'}}}
+        ({v:target()[key()]}={get v(){seq+='g';return 3}});
+        console.log(seq,out.x);
+    """, "tkgs 3"),
+    "immutable-globals": ("""
+        NaN=3; Infinity=0; undefined=4;
+        console.log(NaN!==NaN,Infinity,typeof undefined,delete NaN,delete Infinity,delete undefined);
+        try{(function(){'use strict'; Infinity=1;})()}catch(e){console.log(e.name)}
+        function shadow(Infinity,undefined,NaN){Infinity=3;undefined=4;NaN=5;console.log(Infinity,undefined,NaN)}
+        shadow();
+    """, "true Infinity undefined false false false\nTypeError\n3 4 5"),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));
@@ -822,6 +860,7 @@ CASES = {
         console.log(Reflect.defineProperty(a,'length',{value:2}),a.length,a[end]);
     """, '4294967295 7 undefined 0,2,70000,4294967294,4294967295\n70000 4294967294\n'
          'undefined 4294967295 5 0,2,4294967295\nfalse 4294967295 8'),
+    "with-scope": ("let n=0;with({k:6}){n=k;}console.log(n);", "6"),
     "with-closure": ("""
         function capture(x,o) {
             with(o) {
@@ -924,6 +963,15 @@ CASES = {
         console.log(2n**128n===1n<<128n, (-8n)**11n===-(1n<<33n), (-1n)**100000000001n===-1n);
         console.log(1/((-2147483647-1)%-1));
     """, "true true true\n-Infinity"),
+    "invalid-number-strict-zero": ("'use strict'; const n=08;", None),
+    "invalid-number-exp": ("const n=1e+;", None),
+    "invalid-number-separator": ("const n=1.2_e3;", None),
+    "invalid-number-prefix": ("const n=0o_777;", None),
+    "invalid-number-adjacent": ("const n=1in {};", None),
+    "invalid-covered-private-delete": ("class C {#x;f(){delete ((this.#x));}}", None),
+    "invalid-delete-target": ("delete obj.prop = 1;", None),
+    "invalid-method-super-call": ("class C extends Object { m(){super();} }", None),
+    "invalid-rest-trailing": ("class C {f(...rest,){}}", None),
     "bigint-leading-zero": ("const x=012n;", None),
     "bigint-invalid-base": ("const x=0b12n;", None),
     "bigint-invalid-separator": ("const x=2__3n;", None),
@@ -1727,7 +1775,9 @@ FORMATS = {
     "iterable-pattern": b"XJB8",
     "object-rest-key": b"XJB8",
     "resource-unwind": b"XJB8",
-    "with-closure": b"XJB9",
+    "with-scope": b"XJB9",
+    "with-closure": b"XJBB",
+    "delete-name": b"XJBB",
     "wide-constant-index": b"XJBA",
     "template-site": b"XJBA",
     "template-method": b"XJBA",
