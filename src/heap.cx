@@ -57,6 +57,7 @@ pub let u8 OBJ_KIND_GEN      = 11;
 pub let u8 OBJ_KIND_EXOTIC   = 12;
 pub let u8 OBJ_KIND_RE_ITER  = 13;
 pub let u8 OBJ_KIND_INDEX_ITER = 14;
+pub let u8 OBJ_KIND_BOXED_STRING = 15;
 
 pub let u8 PROP_WRITABLE     = 1;
 pub let u8 PROP_ENUMERABLE   = 2;
@@ -1636,6 +1637,24 @@ pub struct IsolateHeap {
         typed.buf_id = FREE_NONE;
         self.typeds[id] = typed;
         return id;
+    }
+
+    // Only pay for an ArrayBuffer object when the backing store escapes.
+    // Transfer ownership without moving the bytes held by the embedder.
+    fn typed_buffer(u32 id) -> u32 {
+        if self.typeds[id].buf_id != FREE_NONE { return self.typeds[id].buf_id; }
+        if self.typeds[id].kind == TYPED_ARRAYBUF { return id; }
+        u32 buffer = self.new_typed_array(TYPED_ARRAYBUF, 0);
+        if self.mem.oom { return FREE_NONE; }
+        // new_typed_array can relocate the pool. Acquire both pointers afterwards.
+        JsTypedArray* view = &self.typeds[id];
+        JsTypedArray* owner = &self.typeds[buffer];
+        owner->data = view->data;
+        owner->len = view->byte_len;
+        owner->byte_len = view->byte_len;
+        view->owns_data = 0;
+        view->buf_id = buffer;
+        return buffer;
     }
 
     fn new_typed_view(u8 kind, u32 backing_id, u32 byte_offset, u32 elem_len) -> u32 {

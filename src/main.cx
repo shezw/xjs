@@ -274,7 +274,7 @@ fn main(i32 argc, char** argv) -> i32 {
                 free(buf as <void*>);
                 ok = ml.compile_entry(&m, argv[2]);
                 if !ok {
-                    printf("Module error: %s\n", &ml.err_msg[0]);
+                    ml.print_error();
                     m.destroy();
                     return 1;
                 }
@@ -332,7 +332,7 @@ fn main(i32 argc, char** argv) -> i32 {
                 free(buf as <void*>);
                 ok = ml.compile_entry(&m, argv[2]);
                 if !ok {
-                    printf("Module error: %s\n", &ml.err_msg[0]);
+                    ml.print_error();
                     m.destroy();
                     return 1;
                 }

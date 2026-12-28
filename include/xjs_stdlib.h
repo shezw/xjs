@@ -21,11 +21,14 @@ void xjs_install_stdlib(XjsVm *vm);
 void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto);
 
 /* Share ECMAScript conversions and descriptor checks with the standalone VM. */
+bool xjs_is_constructor(XjsVm *vm, XjsVal value);
 XjsVal xjs_array_from_builtin(void);
 enum { XJS_ITER_VALUES, XJS_ITER_KEYS, XJS_ITER_ENTRIES, XJS_ITER_STRING };
 XjsVal xjs_iterator_builtin(uint8_t mode);
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
 XjsVal xjs_coerce_string(XjsVm *vm, XjsVal value);
+double xjs_coerce_number(XjsVm *vm, XjsVal value);
+bool xjs_to_boolean(XjsVm *vm, XjsVal value);
 XjsVal xjs_symbol_builtin(void);
 XjsVal xjs_define_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal desc, bool reflect);
 

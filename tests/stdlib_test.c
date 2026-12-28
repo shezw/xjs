@@ -68,6 +68,33 @@ int main(void) {
     assert(vm != NULL);
     xjs_install_stdlib(vm);
 
+    run_check(vm, "Empty strings and String objects",
+        "var boxedEmpty=new String('');"
+        "[!!'',Boolean(''),!!boxedEmpty,boxedEmpty instanceof String,"
+        "boxedEmpty.valueOf()==='',new String('ab').length].join('|');",
+        "false|false|true|true|true|2");
+
+    run_check(vm, "Dynamic source errors",
+        "var errors=[];"
+        "try {eval('var = ;');} catch(e){errors.push(e instanceof SyntaxError);}"
+        "try {new Function('var = ;');} catch(e){errors.push(e instanceof SyntaxError);}"
+        "errors.join('|');", "true|true");
+
+    run_check(vm, "Shared backing, endian access and bounds",
+        "var bytes=new Uint8Array([0,0,0,0]), dv=new DataView(bytes.buffer);"
+        "dv.setUint16(0,258);dv.setUint16(2,258,true);"
+        "var bufferChecks=[bytes.buffer===dv.buffer,bytes.buffer instanceof ArrayBuffer,"
+        "bytes[0],bytes[1],bytes[2],bytes[3]];"
+        "for(var off of [-1,3,4294967296]){"
+        "try {dv.getUint16(off);} catch(e){bufferChecks.push(e.name);}}"
+        "bufferChecks.join('|');", "true|true|1|2|2|1|RangeError|RangeError|RangeError");
+
+    run_check(vm, "Sparse borrowed array methods",
+        "var visited=[], source={0:7,2:9,length:3};"
+        "var mapped=Array.prototype.map.call(source,function(v,i){visited.push(i);return v+1;});"
+        "[visited.join(','),mapped.length,1 in mapped,mapped[2]].join('|');",
+        "0,2|3|false|10");
+
     run_check(vm, "Object.defineProperty+descriptors",
         "var o = Object.create(null);"
         "Object.defineProperty(o, 'x', { get: function(){ return 41; }, enumerable: true, configurable: true });"
@@ -161,10 +188,11 @@ int main(void) {
         "globalThis.setTimeout = function(fn){ return 1; }; globalThis.clearTimeout = function(){};"
         "globalThis.performance = { now: function(){ return 0; } };"
         "class Event { constructor(t, o){ this.type = t; this.bubbles = !!(o&&o.bubbles); this.cancelable = !!(o&&o.cancelable); this.defaultPrevented = false; } preventDefault(){ this.defaultPrevented = true; } }"
-        "class EventTarget { constructor(){ this._ls = {}; } addEventListener(t,f){ (this._ls[t]=this._ls[t]||[]).push(f); } removeEventListener(t,f){ if(this._ls[t]) this._ls[t]=this._ls[t].filter(x=>x!==f); } dispatchEvent(e){ var l=this._ls[e.type]||[]; l.forEach(f=>f.call(this,e)); return !e.defaultPrevented; } }"
+        "class EventTarget { constructor(){ this._ls = {}; } addEventListener(t,f){ (this._ls[t]=this._ls[t]||[]).push(f); if(this._observe)this._observe(this); } removeEventListener(t,f){ if(this._ls[t]) this._ls[t]=this._ls[t].filter(x=>x!==f); if(this._observe)this._observe(this); } dispatchEvent(e){ var l=this._ls[e.type]||[]; l.forEach(f=>f.call(this,e)); return !e.defaultPrevented; } }"
         "class DOMException extends Error { constructor(msg, name){ super(msg||''); this.name = name||'Error'; } }"
         "globalThis.Event = Event; globalThis.EventTarget = EventTarget; globalThis.DOMException = DOMException;"
         "globalThis.__mock_helpers = {"
+        "  observeListeners: function(t, refresh){ t._observe = refresh; },"
         "  listenerCount: function(t, types){ return (t._ls && t._ls[types[0]]) ? t._ls[types[0]].length : 0; },"
         "  dispatchActivation: function(t, e){ t.dispatchEvent(e); },"
         "  installHandler: function(proto, name){},"

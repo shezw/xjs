@@ -190,6 +190,7 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_OBJ_BOUND_FN 10u
 #define XJS_OBJ_GEN      11u
 #define XJS_OBJ_EXOTIC   12u
+#define XJS_OBJ_BOXED_STRING 15u
 
 /* Builtin prototype slot IDs for xjs_set_builtin_proto */
 #define XJS_PROTO_OBJECT   0
@@ -203,6 +204,8 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_PROTO_PROMISE  8
 #define XJS_PROTO_MAP      9
 #define XJS_PROTO_SET      10
+/* Per-kind prototypes, in the same order as xjs_typed_kind (0..12). */
+#define XJS_PROTO_TYPED_KIND(kind) (11 + (kind))
 
 /* External GC root pinning (for C ref-counted handles such as QuickJS JS_DupValue/JS_FreeValue) */
 void      xjs_pin(XjsVm *vm, XjsVal val);

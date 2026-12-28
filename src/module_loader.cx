@@ -90,7 +90,14 @@ pub struct ModuleLoader {
     u32 search_id = 0;
     bool dynamic = false;
     bool has_error = false;
+    bool resolution_error = false;
+    void*? regexp_driver = null;
     char[256] err_msg;
+
+    pub fn print_error() {
+        if self.resolution_error { printf("Module error: resolution: %s\n", &self.err_msg[0]); }
+        else { printf("Module error: %s\n", &self.err_msg[0]); }
+    }
 
     fn fail(const char* msg) {
         if !self.has_error {
@@ -496,6 +503,7 @@ pub struct ModuleLoader {
                 if target == MOD_AMBIGUOUS && e->via_star { e->ambiguous = true; continue; }
                 if target == MOD_AMBIGUOUS || target == MOD_MISSING {
                     self.has_error = true;
+                    self.resolution_error = true;
                     _ = snprintf(&self.err_msg[0], 256, "%s export '%.*s' imported by %s",
                         target == MOD_MISSING ? "missing" : "ambiguous",
                         self.m->atom_len(e->source) as <i32>, self.m->atom_ptr(e->source), self.mods[mid].path as <const char*>);
@@ -656,10 +664,14 @@ pub struct ModuleLoader {
         defer self.destroy();
         self.m = m;
         self.has_error = false;
+        self.resolution_error = false;
         self.dynamic = false;
         self.default_atom = m->intern_cstr("default");
         _ = self.register_module(MOD_NONE, entry_path as <const u8*>, strlen(entry_path) as <u32>, false);
-        for (u32 i = 0; i < self.mod_count && !self.has_error; i++) { self.scan_module(i); }
+        for (u32 i = 0; i < self.mod_count && !self.has_error; i++) {
+            self.scan_module(i);
+            if i > 0 && self.has_error { self.resolution_error = true; }
+        }
         if self.has_error { return false; }
         self.link();
         if self.has_error { return false; }
@@ -668,9 +680,15 @@ pub struct ModuleLoader {
         self.emit_bundle(&bundled);
         if bundled.failed { self.fail("cannot allocate module bundle"); return false; }
         Compiler compiler;
+        compiler.regexp_driver = self.regexp_driver;
         compiler.modules = &self.scopes[0];
         compiler.module_count = self.mod_count;
         if !compiler.compile(m, bundled.data as <const u8*>, bundled.len) {
+            // The entry is emitted first. A syntax error in a dependency
+            // occurs while resolving the entry, before its evaluation.
+            if self.mod_count > 1 && compiler.error_pos >= self.scopes[1].brace_pos {
+                self.resolution_error = true;
+            }
             self.fail(&compiler.err_msg[0]); return false;
         }
         self.mark_async_modules();

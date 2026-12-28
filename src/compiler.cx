@@ -455,6 +455,7 @@ pub struct Compiler {
     bool           script_strict = false;
 
     bool           has_error = false;
+    u32            error_pos = 0;
     char[256]      err_msg;
 
     // Pre-interned atoms
@@ -552,6 +553,7 @@ pub struct Compiler {
     fn fail(str msg) {
         if !self.has_error {
             self.has_error = true;
+            self.error_pos = self.cur.start;
             u32 cs = self.cur.start >= 16 ? self.cur.start - 16 : 0;
             u32 ce = self.cur.start + 24 < self.src_len ? self.cur.start + 24 : self.src_len;
             _ = snprintf(&self.err_msg[0], 256, "line %d: %.*s near '%.*s'", self.line, msg.len as <i32>, msg.ptr as <const char*>, (ce - cs) as <i32>, (&self.src[cs]) as <const char*>);
@@ -940,6 +942,7 @@ pub struct Compiler {
             default:
                 if !self.has_error {
                     self.has_error = true;
+                    self.error_pos = start;
                     u32 ctx_s = start >= 16 ? start - 16 : 0;
                     u32 ctx_e = start + 24 < self.src_len ? start + 24 : self.src_len;
                     _ = snprintf(&self.err_msg[0], 256, "line %d: unexpected character 0x%02x near '%.*s'",
@@ -3672,13 +3675,14 @@ pub struct Compiler {
                 }
 
                 FuncScope* cf = self.fs();
-                if atom == cf->self_atom && self.find_local(atom) < 0 && cf->proto_idx < 256 && cf->upval_count == 0 {
+                i32 pidx = self.find_hoisted_fn(atom);
+                bool persistent = self.is_eval_mode && pidx >= 0;
+                if !persistent && atom == cf->self_atom && self.find_local(atom) < 0 && cf->proto_idx < 256 && cf->upval_count == 0 {
                     self.emit_direct_call(cf->proto_idx, dst);
                     self.compile_postfix_tail(dst);
                     return;
                 }
-                i32 pidx = self.find_hoisted_fn(atom);
-                if pidx >= 0 && pidx < 256 && self.find_local(atom) < 0 && self.resolve_upval(self.sp, atom) < 0
+                if !persistent && pidx >= 0 && pidx < 256 && self.find_local(atom) < 0 && self.resolve_upval(self.sp, atom) < 0
                     && !self.find_spill_in(self.sp, atom) && self.resolve_spill_upval(self.sp, atom) < 0 {
                     self.emit_direct_call(pidx as <u32>, dst);
                     self.compile_postfix_tail(dst);
@@ -4342,7 +4346,7 @@ pub struct Compiler {
             return;
         }
         i32 pidx = self.find_hoisted_fn(atom);
-        if pidx >= 0 {
+        if !self.is_eval_mode && pidx >= 0 {
             u16 k = self.mod->add_const(val_func(pidx as <u32>));
             _ = self.emit(enc_abx(OP_LOADK, dst, k));
             return;
@@ -4830,85 +4834,48 @@ pub struct Compiler {
         }
         self.expect(TK_LBRACE, "expected '{' in switch");
 
-        // Pass 1: record case test expressions & default clause, emit dispatch jump table, then bodies!
-        // Simple & exact 1-pass pattern with fallthrough:
-        //   case expr: test_eq -> jf next_case; jmp body;
-        //   next_case: ...
-        // Actually even simpler: emit a chain where each case does:
-        //   [prev_body falls through to body_start!]
-        //   test: cmp disc == case_expr; jf next_test;
-        //   body_start: stmts... (jumps over next case's test to next_body!)
-        u32 pending_test_fail = 0xFFFFFFFFu;
-        u32 pending_fallthrough = 0xFFFFFFFFu;
-        u32 default_body_pc = 0xFFFFFFFFu;
-        u32 jmp_to_default = 0xFFFFFFFFu;
-        bool has_default = false;
-
+        // A failed test goes to the next test, skipping the default body.
+        // Falling through from a matching clause skips the next comparison.
+        // Only after all tests miss do we jump back to the default clause.
+        u32 miss = self.emit(enc_asbx(OP_JMP, 0, 0));
+        u32 fallback = 0xFFFFFFFFu;
+        bool in_clause = false;
+        u8 test_top = self.fs()->reg_top;
         self.pending_label = my_label;
         self.push_loop_ext(0, true);
         self.fs()->scope_depth += 1;
-
         while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
             if self.cur.kind == TK_CASE {
-                // If previous case body finished without break, jump over this case's test into its body!
-                if pending_fallthrough != 0xFFFFFFFFu {
-                    // already have a fallthrough pending? patch to next body
-                }
-                u32 fall_j = 0xFFFFFFFFu;
-                if pending_test_fail != 0xFFFFFFFFu || has_default {
-                    fall_j = self.emit(enc_asbx(OP_JMP, 0, 0));
-                }
-                if pending_test_fail != 0xFFFFFFFFu {
-                    self.patch_jmp(pending_test_fail, self.cur_code_len());
-                    pending_test_fail = 0xFFFFFFFFu;
-                }
-                self.next_token(); // eat 'case'
+                u32 fall = in_clause ? self.emit(enc_asbx(OP_JMP, 0, 0)) : 0xFFFFFFFFu;
+                self.patch_jmp(miss, self.cur_code_len());
+                self.next_token();
+                // A nested block may have released temporary registers down
+                // to the last local. The discriminant is still live here.
+                if self.fs()->reg_top < test_top { self.fs()->reg_top = test_top; }
                 u8 tmark = self.fs()->reg_top;
                 u8 cv = self.alloc_reg();
                 self.compile_expr_into(cv);
                 self.expect(TK_COLON, "expected ':' after case expression");
                 _ = self.emit(enc_abc(OP_EQ, cv, disc_reg, cv));
-                pending_test_fail = self.emit(enc_asbx(OP_JMP_FALSE, cv, 0));
+                miss = self.emit(enc_asbx(OP_JMP_FALSE, cv, 0));
                 self.free_regs_to(tmark);
-                if fall_j != 0xFFFFFFFFu {
-                    self.patch_jmp(fall_j, self.cur_code_len());
-                }
-                if pending_fallthrough != 0xFFFFFFFFu {
-                    self.patch_jmp(pending_fallthrough, self.cur_code_len());
-                    pending_fallthrough = 0xFFFFFFFFu;
-                }
+                if in_clause { self.patch_jmp(fall, self.cur_code_len()); }
+                in_clause = true;
             } else if self.cur.kind == TK_DEFAULT {
-                u32 fall_j = 0xFFFFFFFFu;
-                if pending_test_fail != 0xFFFFFFFFu {
-                    fall_j = self.emit(enc_asbx(OP_JMP, 0, 0));
-                    // Jump over default body if cases are still being tested after default?
-                    // Standard JS: default is usually last; if cases follow default, skip default during test phase
-                }
-                self.next_token(); // eat 'default'
+                if fallback != 0xFFFFFFFFu { self.fail("duplicate default clause"); break; }
+                self.next_token();
                 self.expect(TK_COLON, "expected ':' after default");
-                has_default = true;
-                default_body_pc = self.cur_code_len();
-                if pending_test_fail != 0xFFFFFFFFu {
-                    // Patch test fail to default if no more cases; if more cases follow, patch later!
-                    self.patch_jmp(pending_test_fail, default_body_pc);
-                    pending_test_fail = 0xFFFFFFFFu;
-                }
-                if fall_j != 0xFFFFFFFFu {
-                    self.patch_jmp(fall_j, default_body_pc);
-                }
-                if pending_fallthrough != 0xFFFFFFFFu {
-                    self.patch_jmp(pending_fallthrough, default_body_pc);
-                    pending_fallthrough = 0xFFFFFFFFu;
-                }
-                _ = jmp_to_default;
-            } else {
+                fallback = self.cur_code_len();
+                in_clause = true;
+            } else if in_clause {
                 self.compile_stmt();
+            } else {
+                self.fail("expected case or default in switch");
             }
         }
         self.expect(TK_RBRACE, "expected '}' after switch");
         u32 end_pc = self.cur_code_len();
-        if pending_test_fail != 0xFFFFFFFFu { self.patch_jmp(pending_test_fail, end_pc); }
-        if pending_fallthrough != 0xFFFFFFFFu { self.patch_jmp(pending_fallthrough, end_pc); }
+        self.patch_jmp(miss, fallback == 0xFFFFFFFFu ? end_pc : fallback);
         self.pop_scope_locals();
         self.fs()->scope_depth -= 1;
         self.pop_loop(end_pc, 0);
@@ -5528,7 +5495,8 @@ pub struct Compiler {
                         bool has_init = self.cur.kind == TK_ASSIGN;
                         if is_c && !has_init { self.fail("const requires an initializer"); return; }
                         i32 ex = is_v ? self.find_local(atom) : self.find_local_at_depth(atom, self.fs()->scope_depth);
-                        bool global = self.sp == 0 && self.fs()->scope_depth == 0 && ex < 0 &&
+                        // A top-level var stays in the script environment even inside a block.
+                        bool global = self.sp == 0 && (is_v || self.fs()->scope_depth == 0) && ex < 0 &&
                                       (self.is_eval_mode || self.mod->find_global(atom) >= 0);
                         bool spill = ex < 0 && !global && (self.find_spill_in(self.sp, atom) || self.fs()->local_count >= 180);
                         if !global && !spill && ex < 0 {
@@ -5885,7 +5853,7 @@ pub struct Compiler {
     pub fn compile(SharedModule* m, const u8* src, u32 len) -> bool {
         defer self.free_compile_state();
         self.src = src; self.src_len = len; self.mod = m;
-        self.has_error = false; self.hoisted_count = 0; self.sp = -1;
+        self.has_error = false; self.error_pos = 0; self.hoisted_count = 0; self.sp = -1;
         self.class_priv_depth = 0;
         self.pending_label = 0xFFFFFFFFu; self.prev_can_end_expr = false;
         self.err_msg[0] = '\0';
@@ -5986,6 +5954,22 @@ pub struct Compiler {
         if !self.push_fn_scope(entry_proto, entry_atom, 0xFFFFFFFFu, 0) { return false; }
         self.pos = 0; self.line = 1; self.prev_can_end_expr = false; self.next_token();
         self.prescan_bindings(true, true);
+        // In a persistent host each script gets a new entry frame. Publish its
+        // function declarations before the first statement, in source order.
+        // Later scripts and existing functions must read the current binding.
+        if self.is_eval_mode && self.hoisted_count != 0 && !self.has_error {
+            u8 mark = self.fs()->reg_top;
+            u8 reg = self.alloc_reg();
+            for (u32 i = 0; i < self.hoisted_count && !self.has_error; i++) {
+                HoistedFn* hf = &self.hoisted[i];
+                u16 slot = self.mod->intern_global(hf->atom);
+                u16 k = self.mod->add_const(val_func(hf->proto_idx));
+                _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, BIND_VAR, slot));
+                _ = self.emit(enc_abx(OP_LOADK, reg, k));
+                _ = self.emit(enc_abx(OP_SET_GLOBAL, reg, slot));
+            }
+            self.free_regs_to(mark);
+        }
         u8 last_expr_reg = 255;
         while self.cur.kind != TK_EOF && !self.has_error {
             if self.cur.kind == TK_FUNC { self.skip_function_decl(); continue; }

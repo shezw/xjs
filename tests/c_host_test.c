@@ -233,6 +233,30 @@ static void test_zero_copy_typed_array_and_exceptions(void) {
     /* 4 * (0 + 1 + ... + 255) = 4 * 32640 = 130560 */
     assert(xjs_as_i32(r1) == 130560);
 
+    /* Materializing a buffer must keep the pointer and transfer ownership
+     * exactly once, even when allocating the buffer grows the typed pool. */
+    XjsVal owners[32];
+    for (int i = 0; i < 32; ++i) {
+        XjsVal view = xjs_new_typed_array(vm, 0, 16);
+        uint8_t *ptr = xjs_typed_data(vm, view, NULL);
+        assert(ptr);
+        ptr[3] = (uint8_t)(i + 1);
+        XjsVal owner;
+        assert(xjs_typed_info(vm, view, NULL, NULL, NULL, NULL, &owner) == ptr);
+        assert(xjs_typed_kind(vm, owner) == 12 && xjs_typed_data(vm, owner, NULL) == ptr);
+        assert(xjs_strict_eq(vm, owner, xjs_obj_get(vm, view, "buffer")));
+        xjs_pin(vm, owner);
+        owners[i] = owner;
+    }
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 32; ++i) {
+        XjsVal alias = xjs_new_typed_view(vm, 0, owners[i], 3, 1);
+        const uint8_t *ptr = xjs_typed_data(vm, alias, NULL);
+        assert(ptr && *ptr == i + 1);
+        xjs_unpin(vm, owners[i]);
+    }
+    xjs_gc_collect(vm);
+
     /* C host throws an exception -> caught inside JS try/catch! */
     const char *s2 = "let msg = ''; try { sumBytes(123); } catch (e) { msg = e; } msg;";
     XjsVal r2 = xjs_undefined();
@@ -1064,6 +1088,55 @@ static void test_hot_reentry(void) {
     printf("[c_host_test] Repeated eval, GC and host interruption passed.\n");
 }
 
+/* The Test262 harness and its test are separate scripts in the same realm. */
+static void test_persistent_declarations(bool interpreter) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    unsigned interrupts = 0;
+    if (interpreter) xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    xjs_install_stdlib(vm);
+    XjsVal result;
+    const char *first =
+        "'use strict'; var early=readValue();"
+        "function readValue(){return value();}"
+        "function value(){return 1;} function value(){return 2;}"
+        "readValue.tag={n:40}; early;";
+    assert(xjs_eval(vm, first, strlen(first), &result) == XJS_OK);
+    assert(xjs_is_i32(result) && xjs_as_i32(result) == 2);
+    XjsVal read = xjs_get_global(vm, "readValue");
+    assert(xjs_is_function(read));
+    assert(xjs_strict_eq(vm, read, xjs_obj_get(vm, xjs_global_object(vm), "readValue")));
+    xjs_gc_collect(vm);
+
+    const char *second = "readValue.tag.n + readValue();";
+    assert(xjs_eval(vm, second, strlen(second), &result) == XJS_OK);
+    assert(xjs_is_i32(result) && xjs_as_i32(result) == 42);
+    const char *third = "function value(){return 7;} readValue();";
+    assert(xjs_eval(vm, third, strlen(third), &result) == XJS_OK);
+    assert(xjs_is_i32(result) && xjs_as_i32(result) == 7);
+    const char *fourth = "value=()=>11; readValue();";
+    assert(xjs_eval(vm, fourth, strlen(fourth), &result) == XJS_OK);
+    assert(xjs_is_i32(result) && xjs_as_i32(result) == 11);
+    const char *globals =
+        "globalThis.value=()=>6;let separate=2;globalThis.separate=10;"
+        "readValue()+separate;";
+    assert(xjs_eval(vm, globals, strlen(globals), &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 8);
+
+    /* Each new Function can move the module's code, constant, prototype
+     * and IC arrays while the surrounding bytecode is still executing. */
+    const char *nested =
+        "function growTable(){let obj={n:5};let total=0;"
+        "for(let i=0;i<100;i++){let f=new Function('return '+i);total+=f()+obj.n;}"
+        "return total;}growTable();";
+    assert(xjs_eval(vm, nested, strlen(nested), &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 5450);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
+}
+
 /* One fresh standard-library VM per case in tests/semantics.py. */
 static int eval_script(const char *source) {
     TestAlloc ta = {0};
@@ -1110,6 +1183,7 @@ int main(int argc, char **argv) {
     test_gc_mark_oom();
     test_object_churn();
     for (int interpreter = 0; interpreter <= 1; ++interpreter) {
+        test_persistent_declarations(interpreter);
         test_graph_budget(true, interpreter, 4, false);
         test_graph_budget(false, interpreter, 4, false);
     }

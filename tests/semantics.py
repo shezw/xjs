@@ -20,6 +20,54 @@ from pathlib import Path
 # Each case must produce exactly the expected output. None means an early
 # SyntaxError. Keep separate scripts so exceptions cannot mask other cases.
 CASES = {
+    "truthy-empty-string": ("""
+        let hits=0;
+        function present(s) { if(s) return 1; return 0; }
+        for(let i=0;i<500;i++) hits+=present(i%2?'x':'');
+        const empty='abc'.slice(1,1);
+        console.log(hits,!!'',!empty,empty||'fallback',Boolean(empty),Boolean('0'));
+    """, "250 false true fallback false true"),
+    "block-var-hoist": ("""
+        let n=0;
+        while(n++<3) {
+            if (seen) break;
+            var seen='yes';
+            { var nested=2; }
+        }
+        console.log(seen,nested,n);
+    """, "yes 2 2"),
+    "switch-discriminant": ("""
+        function label(v) {
+            let result='';
+            switch(typeof v) {
+                case 'number': { if (v===1) { result='one'; } else { result='n'; } } break;
+                case 'bigint': result='big'; break;
+                default: result='other';
+            }
+            return result;
+        }
+        console.log(label('s'),label(1),label(2),label(1n));
+    """, "other one n big"),
+    "switch-middle-default": ("""
+        function run(x){
+            let s='';
+            switch(x) {
+                case 1: s+='a';
+                default: s+='b';
+                case 3: s+='c'; break;
+                case 4: s+='d';
+            }
+            return s;
+        }
+        console.log(run(1),run(2),run(3),run(4));
+    """, "abc bc c d"),
+    "switch-duplicate-default": ("switch(1){default:break;default:break;}", None),
+    "non-callable": ("""
+        const calls=[()=>({}).missing(),()=>({}).then(),()=>null.map(),()=>({})(),()=>{let f=7;f();}];
+        for (const fn of calls) {
+            try {fn();console.log('missing');} catch(e) {console.log(e.name);}
+        }
+    """, "\n".join(["TypeError"]*5)),
     "wide": ("""
         for (const n of [63,64,65,70,257,513]) {
             const obj = {};

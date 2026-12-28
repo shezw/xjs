@@ -205,6 +205,7 @@ pub struct VmIsolate {
     u32                  number_proto_obj = 0xFFFFFFFFu;
     u32                  function_proto_obj = 0xFFFFFFFFu;
     u32                  typed_proto_obj = 0xFFFFFFFFu;
+    u32[13]              typed_kind_protos;
     u32                  regexp_proto_obj = 0xFFFFFFFFu;
     u32                  reflect_obj = 0xFFFFFFFFu;
     u32[4]               iterator_protos; // sync/async generators, matchAll, indexed values
@@ -258,6 +259,7 @@ pub struct VmIsolate {
         self.number_proto_obj = NO_PROTO;
         self.function_proto_obj = NO_PROTO;
         self.typed_proto_obj = NO_PROTO;
+        for (u32 i = 0; i < 13; i++) { self.typed_kind_protos[i] = NO_PROTO; }
         self.regexp_proto_obj = NO_PROTO;
         self.reflect_obj = NO_PROTO;
         self.date_proto_obj = NO_PROTO;
@@ -488,6 +490,9 @@ pub struct VmIsolate {
         if self.number_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.number_proto_obj)); }
         if self.function_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.function_proto_obj)); }
         if self.typed_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.typed_proto_obj)); }
+        for (u32 i = 0; i < 13; i++) {
+            if self.typed_kind_protos[i] != NO_PROTO { self.heap.gc_mark_val(val_obj(self.typed_kind_protos[i])); }
+        }
         if self.regexp_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.regexp_proto_obj)); }
         if self.reflect_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.reflect_obj)); }
         for (u32 i = 0; i < 4; i++) {
@@ -533,6 +538,13 @@ pub struct VmIsolate {
             *out_ptr = ls->data as <const u8*>;
             *out_len = ls->len;
         }
+    }
+
+    fn truthy(JsVal v) -> bool {
+        if !val_is_str(v) { return val_truthy(v); }
+        const u8*? p = null; u32 len = 0;
+        self.get_str_slice(v, &p, &len);
+        return len != 0;
     }
 
     fn str_equals(JsVal a, JsVal b) -> bool {
@@ -829,7 +841,7 @@ pub struct VmIsolate {
                     if val_is_func(trap) {
                         JsVal[2] params;
                         params[0] = target; params[1] = self.key_atom_to_val(atom);
-                        return val_truthy(self.call_value_at(trap, handler, &params[0], 2, self.reg_sp + 8));
+                        return self.truthy(self.call_value_at(trap, handler, &params[0], 2, self.reg_sp + 8));
                     }
                     return self.has_option(target, atom);
                 }
@@ -1459,7 +1471,7 @@ pub struct VmIsolate {
     fn pattern_marker(JsVal pat) -> bool {
         if !self.object_like(pat) { return false; }
         JsVal marker = self.get_prop_full(pat, ATOM_SYM_BIT | SYM_MATCH, self.reg_sp + 8);
-        return marker == JS_UNDEFINED ? self.is_regex(pat) : val_truthy(marker);
+        return marker == JS_UNDEFINED ? self.is_regex(pat) : self.truthy(marker);
     }
 
     // GetMethod precedes ToString on the receiver. An override receives
@@ -2000,11 +2012,11 @@ pub struct VmIsolate {
             ok = target->frozen == 0 && (target->aux == null || target->aux->extensible != 0);
         }
         u8 flags = old;
-        if (present & 1u) != 0 { flags = val_truthy(v[0]) ? flags | PROP_ENUMERABLE : flags & (~PROP_ENUMERABLE); }
-        if (present & 2u) != 0 { flags = val_truthy(v[1]) ? flags | PROP_CONFIGURABLE : flags & (~PROP_CONFIGURABLE); }
+        if (present & 1u) != 0 { flags = self.truthy(v[0]) ? flags | PROP_ENUMERABLE : flags & (~PROP_ENUMERABLE); }
+        if (present & 2u) != 0 { flags = self.truthy(v[1]) ? flags | PROP_CONFIGURABLE : flags & (~PROP_CONFIGURABLE); }
         if accessor { flags = (flags | PROP_ACCESSOR) & (~PROP_WRITABLE); }
         if data { flags &= ~PROP_ACCESSOR; }
-        if (present & 8u) != 0 { flags = val_truthy(v[3]) ? flags | PROP_WRITABLE : flags & (~PROP_WRITABLE); }
+        if (present & 8u) != 0 { flags = self.truthy(v[3]) ? flags | PROP_WRITABLE : flags & (~PROP_WRITABLE); }
         JsVal value = (present & 4u) != 0 ? v[2] : prior;
         JsVal getter = (present & 16u) != 0 ? v[4] : old_get;
         JsVal setter = (present & 32u) != 0 ? v[5] : old_set;
@@ -2273,7 +2285,7 @@ pub struct VmIsolate {
             return val_typed(tid);
         }
         if native_id == NATIVE_NUMBER { return argc == 0 ? val_i32(0) : self.val_to_num(args[0]); }
-        if native_id == NATIVE_BOOLEAN { return val_bool(argc > 0 && val_truthy(args[0])); }
+        if native_id == NATIVE_BOOLEAN { return val_bool(argc > 0 && self.truthy(args[0])); }
         if native_id == NATIVE_STRING {
             if argc == 0 { return val_local_str(self.heap.new_local_str("" as <const u8*>, 0)); }
             return val_is_symbol(args[0]) ? self.string_value(args[0]) : self.coerce_string(args[0]);
@@ -3266,9 +3278,13 @@ pub struct VmIsolate {
                 }
                 return self.call_value_at(target, this_v, args, argc, call_base);
             }
+            self.throw_type_error("Value is not callable");
             return JS_UNDEFINED;
         }
-        if !val_is_func(fn_v) { return JS_UNDEFINED; }
+        if !val_is_func(fn_v) {
+            self.throw_type_error("Value is not callable");
+            return JS_UNDEFINED;
+        }
         u32 raw = val_as_u32(fn_v);
         if (raw & FUNC_NATIVE_BIT) != 0 {
             return self.call_native(raw & (~FUNC_NATIVE_BIT), this_v, args, argc);
@@ -3551,7 +3567,7 @@ pub struct VmIsolate {
         if delegated && val_as_u32(it[4]) == 3 { self.throw_type_error("Iterator has no throw method"); return; }
         JsVal done = self.get_prop_full(out[0], self.intern_key_bytes("done".ptr as <const u8*>, 4), self.reg_sp + 8);
         if self.has_exception { return; }
-        out[1] = val_bool(val_truthy(done));
+        out[1] = val_bool(self.truthy(done));
         if !delegated && out[1] == JS_TRUE { out[0] = JS_UNDEFINED; return; }
         out[0] = self.get_prop_full(out[0], self.intern_key_bytes("value".ptr as <const u8*>, 5), self.reg_sp + 8);
     }
@@ -4017,7 +4033,7 @@ pub struct VmIsolate {
                         if self.has_exception { break; }
                         if reduce { live[1] = v; }
                         else if map { self.heap.arr_push(val_as_u32(live[0]), v); }
-                        else if bm_id == BM_FILTER && val_truthy(v) { self.heap.arr_push(val_as_u32(live[0]), live[2]); }
+                        else if bm_id == BM_FILTER && self.truthy(v) { self.heap.arr_push(val_as_u32(live[0]), live[2]); }
                     }
                     self.reg_sp = root;
                     if need_first && !self.has_exception { self.throw_type_error("Reduce of empty array"); }
@@ -4142,10 +4158,9 @@ pub struct VmIsolate {
             u32 atom = self.intern_key_bytes(mname.ptr as <const u8*>, mname.len as <u32>);
             JsVal fn_v = self.get_prop_full(recv, atom, scratch_base);
             if self.has_exception { return JS_UNDEFINED; }
-            if val_is_func(fn_v) || val_is_obj(fn_v) {
-                return self.call_value_at(fn_v, recv, args, argc, scratch_base);
-            }
+            return self.call_value_at(fn_v, recv, args, argc, scratch_base);
         }
+        self.throw_type_error("Cannot call a method of null or undefined");
         return JS_UNDEFINED;
     }
 
@@ -4544,6 +4559,11 @@ pub struct VmIsolate {
         return new_p;
     }
 
+    fn typed_prototype(u8 kind) -> u32 {
+        if kind < 13 && self.typed_kind_protos[kind] != NO_PROTO { return self.typed_kind_protos[kind]; }
+        return self.typed_proto_obj;
+    }
+
     pub fn is_instanceof_full(JsVal obj_v, JsVal ctor_v) -> bool {
         u32 target_proto = NO_PROTO;
         if val_is_class(ctor_v) {
@@ -4561,7 +4581,7 @@ pub struct VmIsolate {
         u32 cur = NO_PROTO;
         if val_is_obj(obj_v) { cur = self.heap.objs[val_as_u32(obj_v)].proto_obj; }
         else if val_is_arr(obj_v) { cur = self.array_proto_obj; }
-        else if val_is_typed(obj_v) { cur = self.typed_proto_obj; }
+        else if val_is_typed(obj_v) { cur = self.typed_prototype(self.heap.typeds[val_as_u32(obj_v)].kind); }
         else if val_is_promise(obj_v) { cur = self.promise_proto_obj; }
         else if val_is_func(obj_v) { cur = self.function_proto_obj; }
         else { return false; }
@@ -4965,8 +4985,9 @@ pub struct VmIsolate {
                 return val_i32(t->byte_offset as <i32>);
             }
             if l == 6 && p != null && memcmp(p as <const void*>, "buffer".ptr as <const void*>, 6) == 0 {
-                if t->buf_id != FREE_NONE { return val_typed(t->buf_id); }
-                return obj_v;
+                if t->kind == TYPED_ARRAYBUF { return JS_UNDEFINED; }
+                u32 buffer = self.heap.typed_buffer(val_as_u32(obj_v));
+                return buffer == FREE_NONE ? JS_UNDEFINED : val_typed(buffer);
             }
             if l == 17 && p != null && memcmp(p as <const void*>, "BYTES_PER_ELEMENT".ptr as <const void*>, 17) == 0 {
                 return val_i32(self.heap.typed_elem_size(t->kind) as <i32>);
@@ -4974,14 +4995,23 @@ pub struct VmIsolate {
             if t->kind < TYPED_DATAVIEW && l == 2 && memcmp(p, "at", 2) == 0 {
                 return val_native_func(NATIVE_AT);
             }
-            if self.typed_proto_obj != NO_PROTO {
-                return self.heap.obj_get_prop_no_ic(self.typed_proto_obj, atom_id);
-            }
+            u32 proto = self.typed_prototype(t->kind);
+            if proto != NO_PROTO { return self.heap.obj_get_prop_no_ic(proto, atom_id); }
         }
         if val_is_promise(obj_v) && self.promise_proto_obj != NO_PROTO {
             return self.heap.obj_get_prop_no_ic(self.promise_proto_obj, atom_id);
         }
         return JS_UNDEFINED;
+    }
+
+    // Property writes on globalThis also update var/function bindings. A
+    // top-level lexical binding is independent of the same-named property.
+    fn sync_global_property(u32 oid, u32 atom, JsVal value) {
+        if oid != self.global_obj || (atom & (ATOM_LOCAL_BIT | ATOM_SYM_BIT)) != 0 { return; }
+        i32 idx = self.mod->find_global(atom);
+        if idx >= 0 && (idx as <u32>) < self.globals_len && self.global_flags[idx] <= BIND_VAR {
+            self.globals[idx] = value;
+        }
     }
 
     pub fn set_prop_full(JsVal obj_v, u32 atom_id, JsVal vv, u32 scratch_base, bool strict = false) {
@@ -5023,7 +5053,7 @@ pub struct VmIsolate {
                         pargs[2] = vv;
                         pargs[3] = recv_v;
                         JsVal ok = self.call_value_at(trap, handler, &pargs[0], 4, scratch_base);
-                        if strict && !self.has_exception && !val_truthy(ok) { self.throw_type_error("Proxy set rejected"); }
+                        if strict && !self.has_exception && !self.truthy(ok) { self.throw_type_error("Proxy set rejected"); }
                         return;
                     }
                 }
@@ -5070,6 +5100,7 @@ pub struct VmIsolate {
                 return;
             }
             self.heap.obj_set_prop_direct(oid, atom_id, vv);
+            self.sync_global_property(oid, atom_id, vv);
             return;
         }
         if val_is_arr(obj_v) {
@@ -5367,30 +5398,24 @@ pub struct VmIsolate {
 
     fn exec_loop_inner(u32 init_proto, u32 init_closure, JsVal init_this, u32 init_base, u32 stop_depth, u32 stop_try_depth, u32 init_pc, u32 cur_async_frame) -> JsVal {
         const SharedModule* m = self.mod as <const SharedModule*>;
-        const u32* code = m->code as <const u32*>;
-        const JsVal* consts = m->consts as <const JsVal*>;
-        const FnProto* protos = m->protos as <const FnProto*>;
-        const u32* ic_atoms = m->ic_atoms as <const u32*>;
-        const UpvalDesc* uv_descs = m->upvals as <const UpvalDesc*>;
-
+        // Native callbacks may re-enter xjs_eval and grow the module and IC
+        // tables. Keep indices across instructions, never a pointer into a
+        // resizable table. The register stack has a fixed allocation.
         u32 cur_proto = init_proto;
         u32 cur_closure = init_closure;
         JsVal cur_this = init_this;
-        const FnProto* fp = &protos[cur_proto];
         u32 pc = init_pc;
         u32 base = init_base;
         JsVal* regs = self.regs as <JsVal*>;
         JsVal* R = &regs[base];
         {
-            u32 need_sp = base + (fp->max_regs as <u32>) + 8u;
+            u32 need_sp = base + (m->protos[cur_proto].max_regs as <u32>) + 8u;
             if need_sp > self.reg_sp { self.reg_sp = need_sp; }
         }
 
-        IcEntry* ic_all = self.ic_cache as <IcEntry*>;
-        IcEntry* ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-        const u32* atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
         while true {
-            u32 ins = code[pc];
+            u32 cache_start = m->protos[cur_proto].ic_base;
+            u32 ins = m->code[pc];
             pc += 1;
             u8 op = (ins & 0xFFu) as <u8>;
             u8 a  = ((ins >> 8) & 0xFFu) as <u8>;
@@ -5404,7 +5429,7 @@ pub struct VmIsolate {
                         u32 oid = val_as_u32(vo);
                         JsObject* o = &self.heap.objs[oid];
                         if o->aux == null && o->special_kind != OBJ_KIND_PROXY && o->special_kind != OBJ_KIND_EXOTIC {
-                            IcEntry* ic = &ic_base[ic_idx];
+                            IcEntry* ic = &self.ic_cache[cache_start + ic_idx];
                             if o->shape_id == ic->shape_id && o->proto_obj == ic->proto_guard {
                                 if ic->holder_obj == NO_PROTO {
                                     R[a] = (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS
@@ -5424,16 +5449,16 @@ pub struct VmIsolate {
                                             if (raw & FUNC_NATIVE_BIT) != 0 {
                                                 R[a] = self.call_native(raw & (~FUNC_NATIVE_BIT), vo, &dummy, 0);
                                             } else {
-                                                R[a] = self.call_value_at(gfn, vo, &dummy, 0, base + (fp->max_regs as <u32>) + 8);
+                                                R[a] = self.call_value_at(gfn, vo, &dummy, 0, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                                             }
                                         } else { R[a] = JS_UNDEFINED; }
                                     } else {
-                                        R[a] = self.get_prop_obj_ic(oid, vo, atom_base[ic_idx], ic, base + (fp->max_regs as <u32>) + 8);
+                                        R[a] = self.get_prop_obj_ic(oid, vo, m->ic_atoms[cache_start + ic_idx], ic, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                                     }
                                     if self.track_ic { self.ic_hits += 1; }
                                 } else {
                                     if self.track_ic { self.ic_misses += 1; }
-                                    R[a] = self.get_prop_obj_ic(oid, vo, atom_base[ic_idx], ic, base + (fp->max_regs as <u32>) + 8);
+                                    R[a] = self.get_prop_obj_ic(oid, vo, m->ic_atoms[cache_start + ic_idx], ic, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                                 }
                             } else if (o->shape_id | IC_SECOND_SHAPE) == ic->trans_from && o->proto_obj == ic->trans_to && ic->holder_obj == NO_PROTO {
                                 R[a] = self.heap.obj_read_slot(o, ic->trans_slot);
@@ -5441,13 +5466,13 @@ pub struct VmIsolate {
                                 continue;
                             } else {
                                 if self.track_ic { self.ic_misses += 1; }
-                                R[a] = self.get_prop_obj_ic(oid, vo, atom_base[ic_idx], ic, base + (fp->max_regs as <u32>) + 8);
+                                R[a] = self.get_prop_obj_ic(oid, vo, m->ic_atoms[cache_start + ic_idx], ic, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                             }
                         } else {
-                            R[a] = self.get_prop_full(vo, atom_base[ic_idx], base + (fp->max_regs as <u32>) + 8);
+                            R[a] = self.get_prop_full(vo, m->ic_atoms[cache_start + ic_idx], base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                         }
                     } else {
-                        R[a] = self.get_prop_full(vo, atom_base[ic_idx], base + (fp->max_regs as <u32>) + 8);
+                        R[a] = self.get_prop_full(vo, m->ic_atoms[cache_start + ic_idx], base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     }
 
                 case OP_SET_PROP:
@@ -5457,8 +5482,8 @@ pub struct VmIsolate {
                     if val_is_obj(vo) {
                         u32 oid = val_as_u32(vo);
                         JsObject* o = &self.heap.objs[oid];
-                        if o->aux == null && o->special_kind != OBJ_KIND_PROXY && o->special_kind != OBJ_KIND_EXOTIC && o->frozen == 0 {
-                            IcEntry* ic = &ic_base[ic_idx];
+                        if o->aux == null && o->special_kind != OBJ_KIND_PROXY && o->special_kind != OBJ_KIND_EXOTIC && o->frozen == 0 && oid != self.global_obj {
+                            IcEntry* ic = &self.ic_cache[cache_start + ic_idx];
                             if o->shape_id == ic->shape_id && ic->holder_obj == NO_PROTO && (ic->slot_idx as <u32>) < OBJ_INLINE_SLOTS {
                                 o->inline_slots[ic->slot_idx] = vv;
                                 if self.track_ic { self.ic_hits += 1; }
@@ -5476,24 +5501,24 @@ pub struct VmIsolate {
                                     if (raw & FUNC_NATIVE_BIT) != 0 {
                                         _ = self.call_native(raw & (~FUNC_NATIVE_BIT), vo, &arg, 1);
                                     } else {
-                                        _ = self.call_value_at(sfn, vo, &arg, 1, base + (fp->max_regs as <u32>) + 8);
+                                        _ = self.call_value_at(sfn, vo, &arg, 1, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                                     }
                                 }
                                 if self.track_ic { self.ic_hits += 1; }
                             } else {
                                 if self.track_ic { self.ic_misses += 1; }
-                                u32 scratch = base + (fp->max_regs as <u32>) + 8;
-                                if (fp->flags & FN_FLAG_STRICT) != 0 && o->proto_obj != NO_PROTO && self.heap.shape_lookup(o->shape_id, atom_base[ic_idx]) < 0 {
-                                    self.set_prop_full(vo, atom_base[ic_idx], vv, scratch, true);
+                                u32 scratch = base + (m->protos[cur_proto].max_regs as <u32>) + 8;
+                                if (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 && o->proto_obj != NO_PROTO && self.heap.shape_lookup(o->shape_id, m->ic_atoms[cache_start + ic_idx]) < 0 {
+                                    self.set_prop_full(vo, m->ic_atoms[cache_start + ic_idx], vv, scratch, true);
                                 } else {
-                                    self.set_prop_obj_ic(oid, vo, atom_base[ic_idx], vv, ic, scratch);
+                                    self.set_prop_obj_ic(oid, vo, m->ic_atoms[cache_start + ic_idx], vv, ic, scratch);
                                 }
                             }
                         } else {
-                            self.set_prop_full(vo, atom_base[ic_idx], vv, base + (fp->max_regs as <u32>) + 8, (fp->flags & FN_FLAG_STRICT) != 0);
+                            self.set_prop_full(vo, m->ic_atoms[cache_start + ic_idx], vv, base + (m->protos[cur_proto].max_regs as <u32>) + 8, (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0);
                         }
                     } else {
-                        self.set_prop_full(vo, atom_base[ic_idx], vv, base + (fp->max_regs as <u32>) + 8, (fp->flags & FN_FLAG_STRICT) != 0);
+                        self.set_prop_full(vo, m->ic_atoms[cache_start + ic_idx], vv, base + (m->protos[cur_proto].max_regs as <u32>) + 8, (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0);
                     }
 
                 case OP_ADD:
@@ -5580,14 +5605,14 @@ pub struct VmIsolate {
                             }
                         }
                         if self.heap.alloc_since_gc >= self.heap.gc_threshold {
-                            self.run_gc(base + (fp->max_regs as <u32>), cur_closure, cur_this);
+                            self.run_gc(base + (m->protos[cur_proto].max_regs as <u32>), cur_closure, cur_this);
                         }
                         if let jfn = self.active_jit() {
                             if pc != self.skipped_loop && cur_async_frame == FREE_NONE && !self.track_ic && self.interrupt_fn == null && (op == OP_JMP || !self.has_open_upval_ge(base + (a as <u32>))) {
                                 JsVal jret = JS_UNDEFINED;
-                                u32 rel = pc - fp->code_off;
+                                u32 rel = pc - m->protos[cur_proto].code_off;
                                 u32 budget = self.jit_budget(base);
-                                i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, regs, &self.heap, ic_all, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
+                                i32 jrc = jfn(self.jit_ctx, m, cur_proto, rel, R, regs, &self.heap, self.ic_cache, cur_closure, self.globals, self.globals_len, cur_this, &jret, budget);
                                 if jrc == 0 {
                                     self.close_upvals(base);
                                     if self.frame_depth <= stop_depth { return jret; }
@@ -5595,13 +5620,11 @@ pub struct VmIsolate {
                                     CallFrame* cf = &self.frames[self.frame_depth];
                                     cur_this = self.finish_call(cf, jret, cur_this);
                                     cur_proto = cf->proto_idx; cur_closure = cf->closure_id;
-                                    fp = &protos[cur_proto]; pc = cf->pc; base = cf->base; R = &regs[base];
-                                    ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                                    atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                                    pc = cf->pc; base = cf->base; R = &regs[base];
                                 } else if jrc == JIT_SKIP_SITE {
                                     self.skipped_loop = pc;
                                 } else if jrc > 0 {
-                                    pc = fp->code_off + ((jrc - 1) as <u32>);
+                                    pc = m->protos[cur_proto].code_off + ((jrc - 1) as <u32>);
                                 }
                             }
                         }
@@ -5622,22 +5645,22 @@ pub struct VmIsolate {
                 case OP_CALL_DIRECT:
                     u8 pidx = ((ins >> 16) & 0xFFu) as <u8>;
                     u8 argc = ((ins >> 24) & 0xFFu) as <u8>;
-                    JsVal sloppy_this = (protos[pidx].flags & FN_FLAG_STRICT) == 0 && self.global_obj != NO_PROTO ? val_obj(self.global_obj) : JS_UNDEFINED;
-                    if (protos[pidx].flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR)) != 0 {
+                    JsVal sloppy_this = (m->protos[pidx].flags & FN_FLAG_STRICT) == 0 && self.global_obj != NO_PROTO ? val_obj(self.global_obj) : JS_UNDEFINED;
+                    if (m->protos[pidx].flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR)) != 0 {
                         u32 abase = base + (a as <u32>) + (argc as <u32>) + 2;
                         R[a] = self.start_async_call(pidx as <u32>, NO_CLOSURE, sloppy_this, &R[(a as <u32>) + 1], argc, abase);
                     } else {
                         i32 jrc_d = -1;
                         if let jfn = self.active_jit() {
-                            if self.skipped_entry != (pidx as <u32>) && !self.track_ic && self.interrupt_fn == null && (protos[pidx].flags & (~FN_FLAG_STRICT)) == 0 && argc == protos[pidx].arity {
-                                const FnProto* cfp = &protos[pidx];
+                            if self.skipped_entry != (pidx as <u32>) && !self.track_ic && self.interrupt_fn == null && (m->protos[pidx].flags & (~FN_FLAG_STRICT)) == 0 && argc == m->protos[pidx].arity {
+                                const FnProto* cfp = &m->protos[pidx];
                                 u32 cbase = base + (a as <u32>) + 1;
                                 if cbase + (cfp->max_regs as <u32>) + 64 < VM_REG_STACK_SIZE {
                                     JsVal* cR = &regs[cbase];
                                     for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                     JsVal jret = JS_UNDEFINED;
                                     u32 budget = self.jit_budget(cbase);
-                                    jrc_d = jfn(self.jit_ctx, m, pidx as <u32>, 0, cR, regs, &self.heap, ic_all, NO_CLOSURE, self.globals, self.globals_len, sloppy_this, &jret, budget);
+                                    jrc_d = jfn(self.jit_ctx, m, pidx as <u32>, 0, cR, regs, &self.heap, self.ic_cache, NO_CLOSURE, self.globals, self.globals_len, sloppy_this, &jret, budget);
                                     if jrc_d == JIT_SKIP_SITE { self.skipped_entry = pidx as <u32>; }
                                     if jrc_d == 0 {
                                         R[a] = jret;
@@ -5652,26 +5675,21 @@ pub struct VmIsolate {
                         nf->pc = pc; nf->base = base; nf->ret_slot = base + (a as <u32>);
                         nf->this_val = cur_this; nf->constructed_obj = JS_UNDEFINED; nf->is_construct = false; nf->is_super_call = false;
                         nf->new_target = JS_UNDEFINED; nf->argc = argc;
-                        nf->args_val = (protos[pidx].flags & FN_FLAG_HAS_ARGS) != 0
+                        nf->args_val = (m->protos[pidx].flags & FN_FLAG_HAS_ARGS) != 0
                             ? self.copy_arguments(&R[(a as <u32>) + 1], argc) : JS_UNDEFINED;
                         self.frame_depth += 1;
                         cur_proto = pidx as <u32>;
                         cur_closure = NO_CLOSURE;
                         cur_this = sloppy_this;
-                        fp = &protos[cur_proto];
                         base = base + (a as <u32>) + 1;
                         R = &regs[base];
-                        { u32 nsp = base + (fp->max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
+                        { u32 nsp = base + (m->protos[cur_proto].max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
                         if jrc_d > 0 {
-                            pc = fp->code_off + ((jrc_d - 1) as <u32>);
+                            pc = m->protos[cur_proto].code_off + ((jrc_d - 1) as <u32>);
                         } else {
-                            for (u8 k = argc; k < fp->max_regs; k++) { R[k] = JS_UNDEFINED; }
-                            if (fp->flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, fp->arity, argc); }
-                            pc = fp->code_off;
-                        }
-                        if fp->ic_count != 0 {
-                            ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                            atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                            for (u8 k = argc; k < m->protos[cur_proto].max_regs; k++) { R[k] = JS_UNDEFINED; }
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, m->protos[cur_proto].arity, argc); }
+                            pc = m->protos[cur_proto].code_off;
                         }
                     }
 
@@ -5703,7 +5721,7 @@ pub struct VmIsolate {
                                 t_clo = raw & (~FUNC_CLOSURE_BIT);
                                 t_proto = self.heap.closures[t_clo].proto_idx;
                             }
-                            const FnProto* cfp = &protos[t_proto];
+                            const FnProto* cfp = &m->protos[t_proto];
                             JsVal call_this = receiver;
                             if op == OP_CALL && (cfp->flags & FN_FLAG_STRICT) == 0 && self.global_obj != NO_PROTO {
                                 call_this = val_obj(self.global_obj);
@@ -5721,7 +5739,7 @@ pub struct VmIsolate {
                                             for (u8 k = argc; k < cfp->max_regs; k++) { cR[k] = JS_UNDEFINED; }
                                             JsVal jret = JS_UNDEFINED;
                                             u32 budget = self.jit_budget(cbase);
-                                            jrc_c = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, &self.heap, ic_all, t_clo, self.globals, self.globals_len, call_this, &jret, budget);
+                                            jrc_c = jfn(self.jit_ctx, m, t_proto, 0, cR, regs, &self.heap, self.ic_cache, t_clo, self.globals, self.globals_len, call_this, &jret, budget);
                                             if jrc_c == JIT_SKIP_SITE { self.skipped_entry = t_proto; }
                                             if jrc_c == 0 {
                                                 R[a] = jret;
@@ -5743,27 +5761,20 @@ pub struct VmIsolate {
                                 cur_closure = t_clo;
                                 cur_proto = t_proto;
                                 cur_this = call_this;
-                                fp = cfp;
                                 base = base + (a as <u32>) + 1;
                                 R = &regs[base];
-                                { u32 nsp = base + (fp->max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
+                                { u32 nsp = base + (m->protos[cur_proto].max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
                                 if jrc_c > 0 {
-                                    pc = fp->code_off + ((jrc_c - 1) as <u32>);
+                                    pc = m->protos[cur_proto].code_off + ((jrc_c - 1) as <u32>);
                                 } else {
-                                    for (u8 k = argc; k < fp->max_regs; k++) { R[k] = JS_UNDEFINED; }
-                                    if (fp->flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, fp->arity, argc); }
-                                    pc = fp->code_off;
-                                }
-                                if fp->ic_count != 0 {
-                                    ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                                    atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                                    for (u8 k = argc; k < m->protos[cur_proto].max_regs; k++) { R[k] = JS_UNDEFINED; }
+                                    if (m->protos[cur_proto].flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, m->protos[cur_proto].arity, argc); }
+                                    pc = m->protos[cur_proto].code_off;
                                 }
                             }
                         }
-                    } else if val_is_obj(fv) {
-                        R[a] = self.call_value_at(fv, receiver, &R[(a as <u32>) + 1], argc, base + (a as <u32>) + (argc as <u32>) + 2);
                     } else {
-                        R[a] = JS_UNDEFINED;
+                        R[a] = self.call_value_at(fv, receiver, &R[(a as <u32>) + 1], argc, base + (a as <u32>) + (argc as <u32>) + 2);
                     }
 
                 case OP_RET, OP_RET_UNDEF, OP_FINALLY_END, OP_LEAVE, OP_DELEGATE_END:
@@ -5797,22 +5808,17 @@ pub struct VmIsolate {
                     cur_this = self.finish_call(cf, ret_v, cur_this);
                     cur_proto = cf->proto_idx;
                     cur_closure = cf->closure_id;
-                    fp = &protos[cur_proto];
                     pc = cf->pc;
                     base = cf->base;
                     R = &regs[base];
-                    if fp->ic_count != 0 {
-                        ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                        atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
-                    }
                     continue;
 
                 case OP_LOADK:
-                    R[a] = consts[(ins >> 16) & 0xFFFFu];
+                    R[a] = m->consts[(ins >> 16) & 0xFFFFu];
                     continue;
 
                 case OP_LOAD_BIGINT:
-                    R[a] = self.to_bigint(consts[dec_bx(ins)], true);
+                    R[a] = self.to_bigint(m->consts[dec_bx(ins)], true);
 
                 case OP_LOADI:
                     R[a] = val_i32((((ins >> 16) & 0xFFFFu) as <i32>) - SBX_BIAS);
@@ -5856,7 +5862,7 @@ pub struct VmIsolate {
                     continue;
 
                 case OP_JMP_FALSE:
-                    if !val_truthy(R[a]) { pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>; }
+                    if !self.truthy(R[a]) { pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>; }
                     continue;
 
                 case OP_GET_ELEM:
@@ -5884,7 +5890,7 @@ pub struct VmIsolate {
                     } else {
                         u32 ka = self.property_key(vi);
                         if self.has_exception || self.heap.mem.oom { break; }
-                        R[a] = self.get_prop_full(va, ka, base + (fp->max_regs as <u32>) + 8);
+                        R[a] = self.get_prop_full(va, ka, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     }
 
                 case OP_SET_ELEM:
@@ -5897,7 +5903,7 @@ pub struct VmIsolate {
                             if val_is_arr(va) {
                                 JsArray* arr = &self.heap.arrs[val_as_u32(va)];
                                 if arr->indexed_props != 0 || arr->fixed_length != 0 {
-                                    self.write_element(val_as_u32(va), self.val_to_key_atom(vi), idx as <u32>, vv, (fp->flags & FN_FLAG_STRICT) != 0);
+                                    self.write_element(val_as_u32(va), self.val_to_key_atom(vi), idx as <u32>, vv, (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0);
                                 } else {
                                     if (idx as <u32>) < arr->len { arr->data[idx as <u32>] = vv; }
                                     else { self.heap.arr_set(val_as_u32(va), idx as <u32>, vv); }
@@ -5921,7 +5927,7 @@ pub struct VmIsolate {
                     } else {
                         u32 ka = self.property_key(vi);
                         if self.has_exception || self.heap.mem.oom { break; }
-                        self.set_prop_full(va, ka, vv, base + (fp->max_regs as <u32>) + 8, (fp->flags & FN_FLAG_STRICT) != 0);
+                        self.set_prop_full(va, ka, vv, base + (m->protos[cur_proto].max_regs as <u32>) + 8, (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0);
                     }
 
                 case OP_NEW_OBJ:
@@ -6016,7 +6022,7 @@ pub struct VmIsolate {
                     if val_is_func(ctor_v) {
                         u32 raw = val_as_u32(ctor_v);
                         u32 cp = (raw & FUNC_CLOSURE_BIT) != 0 ? self.heap.closures[raw & (~FUNC_CLOSURE_BIT)].proto_idx : raw;
-                        cname = protos[cp].name_atom;
+                        cname = m->protos[cp].name_atom;
                     }
                     u32 cid = self.heap.new_class(ctor_v, parent_cid, cname, 0);
                     if extra_parent_proto != NO_PROTO && cid < self.heap.classes_len {
@@ -6030,7 +6036,7 @@ pub struct VmIsolate {
                     u8 ic_idx = ((ins >> 24) & 0xFFu) as <u8>;
                     if val_is_class(cv) {
                         u32 cid = val_as_u32(cv) & (~FUNC_CLASS_BIT);
-                        self.heap.obj_set_prop_direct(self.heap.classes[cid].proto_obj, atom_base[ic_idx], mv);
+                        self.heap.obj_set_prop_direct(self.heap.classes[cid].proto_obj, m->ic_atoms[cache_start + ic_idx], mv);
                     }
 
                 case OP_CONSTRUCT:
@@ -6068,19 +6074,16 @@ pub struct VmIsolate {
                                 cur_closure = NO_CLOSURE;
                                 cur_proto = craw;
                             }
-                            fp = &protos[cur_proto];
-                            if (fp->flags & FN_FLAG_HAS_ARGS) != 0 {
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_ARGS) != 0 {
                                 self.frames[self.frame_depth - 1].args_val = self.copy_arguments(&R[(a as <u32>) + 1], argc);
                             }
                             cur_this = inst;
                             base = base + (a as <u32>) + 1;
                             R = &regs[base];
-                            { u32 nsp = base + (fp->max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
-                            for (u8 k = argc; k < fp->max_regs; k++) { R[k] = JS_UNDEFINED; }
-                            if (fp->flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, fp->arity, argc); }
-                            pc = fp->code_off;
-                            ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                            atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                            { u32 nsp = base + (m->protos[cur_proto].max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
+                            for (u8 k = argc; k < m->protos[cur_proto].max_regs; k++) { R[k] = JS_UNDEFINED; }
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, m->protos[cur_proto].arity, argc); }
+                            pc = m->protos[cur_proto].code_off;
                         }
                     } else if val_is_func(cv) {
                         u32 raw = val_as_u32(cv);
@@ -6088,7 +6091,7 @@ pub struct VmIsolate {
                             R[a] = self.call_native(raw & (~FUNC_NATIVE_BIT), cv, &R[(a as <u32>) + 1], argc, cv);
                         } else {
                             u32 target_proto = (raw & FUNC_CLOSURE_BIT) != 0 ? self.heap.closures[raw & (~FUNC_CLOSURE_BIT)].proto_idx : raw;
-                            if target_proto >= m->protos_len || (protos[target_proto].flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR)) != 0 {
+                            if target_proto >= m->protos_len || (m->protos[target_proto].flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR)) != 0 {
                                 self.throw_type_error("Function is not a constructor"); break;
                             }
                             u32 fproto = self.ensure_func_prototype(cv);
@@ -6115,19 +6118,16 @@ pub struct VmIsolate {
                                 cur_closure = NO_CLOSURE;
                                 cur_proto = raw;
                             }
-                            fp = &protos[cur_proto];
-                            if (fp->flags & FN_FLAG_HAS_ARGS) != 0 {
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_ARGS) != 0 {
                                 self.frames[self.frame_depth - 1].args_val = self.copy_arguments(&R[(a as <u32>) + 1], argc);
                             }
                             cur_this = inst;
                             base = base + (a as <u32>) + 1;
                             R = &regs[base];
-                            { u32 nsp = base + (fp->max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
-                            for (u8 k = argc; k < fp->max_regs; k++) { R[k] = JS_UNDEFINED; }
-                            if (fp->flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, fp->arity, argc); }
-                            pc = fp->code_off;
-                            ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                            atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                            { u32 nsp = base + (m->protos[cur_proto].max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
+                            for (u8 k = argc; k < m->protos[cur_proto].max_regs; k++) { R[k] = JS_UNDEFINED; }
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, m->protos[cur_proto].arity, argc); }
+                            pc = m->protos[cur_proto].code_off;
                         }
                     } else if val_is_obj(cv) {
                         R[a] = self.construct_value_at(cv, &R[(a as <u32>) + 1], argc, base + (a as <u32>) + (argc as <u32>) + 4);
@@ -6193,18 +6193,15 @@ pub struct VmIsolate {
                                 cur_closure = NO_CLOSURE;
                                 cur_proto = craw;
                             }
-                            fp = &protos[cur_proto];
-                            if (fp->flags & FN_FLAG_HAS_ARGS) != 0 {
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_ARGS) != 0 {
                                 self.frames[self.frame_depth - 1].args_val = self.copy_arguments(&R[first], argc);
                             }
                             base = base + first;
                             R = &regs[base];
-                            { u32 nsp = base + (fp->max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
-                            for (u8 k = argc; k < fp->max_regs; k++) { R[k] = JS_UNDEFINED; }
-                            if (fp->flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, fp->arity, argc); }
-                            pc = fp->code_off;
-                            ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                            atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
+                            { u32 nsp = base + (m->protos[cur_proto].max_regs as <u32>) + 8u; if nsp > self.reg_sp { self.reg_sp = nsp; } }
+                            for (u8 k = argc; k < m->protos[cur_proto].max_regs; k++) { R[k] = JS_UNDEFINED; }
+                            if (m->protos[cur_proto].flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, m->protos[cur_proto].arity, argc); }
+                            pc = m->protos[cur_proto].code_off;
                         }
                     }
 
@@ -6215,7 +6212,7 @@ pub struct VmIsolate {
                     if val_is_class(parent) {
                         JsClass* cls = &self.heap.classes[val_as_u32(parent) & (~FUNC_CLASS_BIT)];
                         u32 oid = op == OP_SUPER_STATIC ? cls->static_obj : cls->proto_obj;
-                        R[a] = self.get_prop_with_recv(val_obj(oid), R[a], atom, base + (fp->max_regs as <u32>) + 8);
+                        R[a] = self.get_prop_with_recv(val_obj(oid), R[a], atom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     } else {
                         R[a] = JS_UNDEFINED;
                     }
@@ -6227,18 +6224,18 @@ pub struct VmIsolate {
                         u32 scid = val_as_u32(sv) & (~FUNC_CLASS_BIT);
                         u32 oid = self.heap.classes[scid].proto_obj;
                         JsObject* proto = &self.heap.objs[oid];
-                        IcEntry* ic = &ic_base[ic_idx];
+                        IcEntry* ic = &self.ic_cache[cache_start + ic_idx];
                         if proto->aux == null && proto->shape_id == ic->shape_id {
                             R[a] = self.heap.obj_read_slot(proto, ic->slot_idx);
                         } else {
-                            u32 atom = atom_base[ic_idx];
+                            u32 atom = m->ic_atoms[cache_start + ic_idx];
                             i32 slot = proto->aux == null ? self.heap.shape_lookup(proto->shape_id, atom) : -1;
                             if slot >= 0 {
                                 ic->shape_id = proto->shape_id;
                                 ic->slot_idx = slot as <u16>;
                                 R[a] = self.heap.obj_read_slot(proto, ic->slot_idx);
                             } else {
-                                R[a] = self.get_prop_with_recv(val_obj(oid), cur_this, atom, base + (fp->max_regs as <u32>) + 8);
+                                R[a] = self.get_prop_with_recv(val_obj(oid), cur_this, atom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                             }
                         }
                     } else {
@@ -6319,7 +6316,7 @@ pub struct VmIsolate {
                         JsVal[2] eargs;
                         eargs[0] = val_promise_resolver(pid, false);
                         eargs[1] = val_promise_resolver(pid, true);
-                        u32 scratch = base + (fp->max_regs as <u32>) + 2;
+                        u32 scratch = base + (m->protos[cur_proto].max_regs as <u32>) + 2;
                         self.has_exception = false;
                         self.exception_val = JS_UNDEFINED;
                         _ = self.call_value_at(exec_v, JS_UNDEFINED, &eargs[0], 2, scratch);
@@ -6336,7 +6333,7 @@ pub struct VmIsolate {
                     if cur_async_frame == FREE_NONE {
                         R[a] = av;
                     } else {
-                        if !self.suspend_frame(cur_async_frame, base, pc, a, fp->max_regs, stop_try_depth, FRAME_AWAIT) {
+                        if !self.suspend_frame(cur_async_frame, base, pc, a, m->protos[cur_proto].max_regs, stop_try_depth, FRAME_AWAIT) {
                             return JS_UNDEFINED;
                         }
                         self.await_value(cur_async_frame, av);
@@ -6375,7 +6372,7 @@ pub struct VmIsolate {
                     continue;
 
                 case OP_NOT:
-                    R[a] = val_bool(!val_truthy(R[(ins >> 16) & 0xFFu]));
+                    R[a] = val_bool(!self.truthy(R[(ins >> 16) & 0xFFu]));
                     continue;
 
                 case OP_LE:
@@ -6393,7 +6390,7 @@ pub struct VmIsolate {
                     continue;
 
                 case OP_JMP_TRUE:
-                    if val_truthy(R[a]) { pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>; }
+                    if self.truthy(R[a]) { pc = ((pc as <i32>) + dec_sbx(ins)) as <u32>; }
                     continue;
 
                 case OP_NEW_ARR:
@@ -6419,11 +6416,11 @@ pub struct VmIsolate {
                                 R[a] = val_i32(self.heap.maps[mid].size as <i32>);
                             } else {
                                 u32 satom = self.intern_key_bytes("size".ptr as <const u8*>, 4);
-                                R[a] = self.get_prop_full(va, satom, base + (fp->max_regs as <u32>) + 8);
+                                R[a] = self.get_prop_full(va, satom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                             }
                         } else {
                             u32 satom = self.intern_key_bytes("size".ptr as <const u8*>, 4);
-                            R[a] = self.get_prop_full(va, satom, base + (fp->max_regs as <u32>) + 8);
+                            R[a] = self.get_prop_full(va, satom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                         }
                     } else if mode == 1 {
                         if val_is_typed(va) {
@@ -6431,7 +6428,7 @@ pub struct VmIsolate {
                             R[a] = val_i32(t->byte_len as <i32>);
                         } else {
                             u32 batom = self.intern_key_bytes("byteLength".ptr as <const u8*>, 10);
-                            R[a] = self.get_prop_full(va, batom, base + (fp->max_regs as <u32>) + 8);
+                            R[a] = self.get_prop_full(va, batom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                         }
                     } else if val_is_arr(va) {
                         R[a] = val_i32(self.heap.arrs[val_as_u32(va)].len as <i32>);
@@ -6444,7 +6441,7 @@ pub struct VmIsolate {
                         R[a] = val_i32(utf16_length(sp as <const u8*>, sl) as <i32>);
                     } else {
                         u32 latom = self.intern_key_bytes("length".ptr as <const u8*>, 6);
-                        R[a] = self.get_prop_full(va, latom, base + (fp->max_regs as <u32>) + 8);
+                        R[a] = self.get_prop_full(va, latom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     }
 
                 case OP_JMP_NOT_NULLISH:
@@ -6602,7 +6599,7 @@ pub struct VmIsolate {
 
                 case OP_CLOSURE, OP_FRESH_CLOSURE:
                     u16 pidx = ((ins >> 16) & 0xFFFFu) as <u16>;
-                    const FnProto* cp = &protos[pidx];
+                    const FnProto* cp = &m->protos[pidx];
                     if cp->upval_count == 0 && op != OP_FRESH_CLOSURE {
                         R[a] = val_func(pidx as <u32>);
                     } else {
@@ -6611,7 +6608,7 @@ pub struct VmIsolate {
                         JsClosure* cl = &self.heap.closures[cid];
                         u32* dst_uv = cl->upval_ptr();
                         for (u16 k = 0; k < cp->upval_count; k++) {
-                            const UpvalDesc* ud = &uv_descs[cp->upval_base + (k as <u32>)];
+                            const UpvalDesc* ud = &m->upvals[cp->upval_base + (k as <u32>)];
                             if ud->is_local == CAPTURE_CONTEXT {
                                 u32 uid = self.heap.new_upval(0);
                                 if self.heap.mem.oom { return JS_UNDEFINED; }
@@ -6652,7 +6649,7 @@ pub struct VmIsolate {
                     } else if op == OP_SET_GLOBAL {
                         if flags == BIND_CONST {
                             self.throw_type_error("Assignment to constant variable");
-                        } else if flags == 0 && (fp->flags & FN_FLAG_STRICT) != 0 &&
+                        } else if flags == 0 && (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 &&
                                   (self.global_obj == NO_PROTO || !self.heap.obj_has_prop(self.global_obj, atom)) {
                             self.exception_val = self.named_error("ReferenceError", "Assignment to undeclared variable");
                             self.has_exception = true;
@@ -6666,7 +6663,7 @@ pub struct VmIsolate {
                     } else {
                         JsVal gv = self.globals[gidx];
                         if gv == JS_UNDEFINED && flags <= BIND_VAR && self.global_obj != NO_PROTO {
-                            gv = self.get_prop_full(val_obj(self.global_obj), atom, base + (fp->max_regs as <u32>) + 8);
+                            gv = self.get_prop_full(val_obj(self.global_obj), atom, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                         }
                         if gv == JS_UNDEFINED && flags == 0 && atom != ATOM_TY_UNDEFINED && !self.has_exception {
                             u32 len = m->atom_len(atom);
@@ -6764,11 +6761,11 @@ pub struct VmIsolate {
                     JsVal ov = R[(ins >> 16) & 0xFFu];
                     u8 ic_idx = ((ins >> 24) & 0xFFu) as <u8>;
                     if val_is_obj(ov) {
-                        R[a] = val_bool(self.heap.obj_delete_prop(val_as_u32(ov), atom_base[ic_idx]));
-                        if R[a] == JS_FALSE && (fp->flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
+                        R[a] = val_bool(self.heap.obj_delete_prop(val_as_u32(ov), m->ic_atoms[cache_start + ic_idx]));
+                        if R[a] == JS_FALSE && (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
                     } else if val_is_arr(ov) {
-                        R[a] = val_bool(self.delete_array_prop(val_as_u32(ov), atom_base[ic_idx]));
-                        if R[a] == JS_FALSE && (fp->flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
+                        R[a] = val_bool(self.delete_array_prop(val_as_u32(ov), m->ic_atoms[cache_start + ic_idx]));
+                        if R[a] == JS_FALSE && (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
                     } else {
                         R[a] = JS_TRUE;
                     }
@@ -6780,12 +6777,12 @@ pub struct VmIsolate {
                         u32 ka = self.property_key(kv);
                         if self.has_exception || self.heap.mem.oom { break; }
                         R[a] = val_bool(self.heap.obj_delete_prop(val_as_u32(ov), ka));
-                        if R[a] == JS_FALSE && (fp->flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
+                        if R[a] == JS_FALSE && (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
                     } else if val_is_arr(ov) {
                         u32 ka = self.property_key(kv);
                         if self.has_exception || self.heap.mem.oom { break; }
                         R[a] = val_bool(self.delete_array_prop(val_as_u32(ov), ka));
-                        if R[a] == JS_FALSE && (fp->flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
+                        if R[a] == JS_FALSE && (m->protos[cur_proto].flags & FN_FLAG_STRICT) != 0 { self.throw_type_error("Cannot delete property"); }
                     } else {
                         R[a] = JS_TRUE;
                     }
@@ -6802,41 +6799,41 @@ pub struct VmIsolate {
                     u8 ic_idx = ((ins >> 24) & 0xFFu) as <u8>;
                     if val_is_class(cv) {
                         u32 cid = val_as_u32(cv) & (~FUNC_CLASS_BIT);
-                        self.heap.obj_set_prop_direct(self.heap.classes[cid].static_obj, atom_base[ic_idx], mv);
+                        self.heap.obj_set_prop_direct(self.heap.classes[cid].static_obj, m->ic_atoms[cache_start + ic_idx], mv);
                     }
 
                 case OP_DEF_GETTER:
                     if val_is_obj(R[a]) {
-                        self.heap.obj_define_accessor(val_as_u32(R[a]), atom_base[(ins >> 24) & 0xFFu], false, R[(ins >> 16) & 0xFFu]);
+                        self.heap.obj_define_accessor(val_as_u32(R[a]), m->ic_atoms[cache_start + (ins >> 24)], false, R[(ins >> 16) & 0xFFu]);
                     }
 
                 case OP_DEF_SETTER:
                     if val_is_obj(R[a]) {
-                        self.heap.obj_define_accessor(val_as_u32(R[a]), atom_base[(ins >> 24) & 0xFFu], true, R[(ins >> 16) & 0xFFu]);
+                        self.heap.obj_define_accessor(val_as_u32(R[a]), m->ic_atoms[cache_start + (ins >> 24)], true, R[(ins >> 16) & 0xFFu]);
                     }
 
                 case OP_DEF_CLASS_GET:
                     if val_is_class(R[a]) {
                         u32 cid = val_as_u32(R[a]) & (~FUNC_CLASS_BIT);
-                        self.heap.obj_define_accessor(self.heap.classes[cid].proto_obj, atom_base[(ins >> 24) & 0xFFu], false, R[(ins >> 16) & 0xFFu]);
+                        self.heap.obj_define_accessor(self.heap.classes[cid].proto_obj, m->ic_atoms[cache_start + (ins >> 24)], false, R[(ins >> 16) & 0xFFu]);
                     }
 
                 case OP_DEF_CLASS_SET:
                     if val_is_class(R[a]) {
                         u32 cid = val_as_u32(R[a]) & (~FUNC_CLASS_BIT);
-                        self.heap.obj_define_accessor(self.heap.classes[cid].proto_obj, atom_base[(ins >> 24) & 0xFFu], true, R[(ins >> 16) & 0xFFu]);
+                        self.heap.obj_define_accessor(self.heap.classes[cid].proto_obj, m->ic_atoms[cache_start + (ins >> 24)], true, R[(ins >> 16) & 0xFFu]);
                     }
 
                 case OP_DEF_STATIC_GET:
                     if val_is_class(R[a]) {
                         u32 cid = val_as_u32(R[a]) & (~FUNC_CLASS_BIT);
-                        self.heap.obj_define_accessor(self.heap.classes[cid].static_obj, atom_base[(ins >> 24) & 0xFFu], false, R[(ins >> 16) & 0xFFu]);
+                        self.heap.obj_define_accessor(self.heap.classes[cid].static_obj, m->ic_atoms[cache_start + (ins >> 24)], false, R[(ins >> 16) & 0xFFu]);
                     }
 
                 case OP_DEF_STATIC_SET:
                     if val_is_class(R[a]) {
                         u32 cid = val_as_u32(R[a]) & (~FUNC_CLASS_BIT);
-                        self.heap.obj_define_accessor(self.heap.classes[cid].static_obj, atom_base[(ins >> 24) & 0xFFu], true, R[(ins >> 16) & 0xFFu]);
+                        self.heap.obj_define_accessor(self.heap.classes[cid].static_obj, m->ic_atoms[cache_start + (ins >> 24)], true, R[(ins >> 16) & 0xFFu]);
                     }
 
                 case OP_DEF_COMP_METHOD:
@@ -6921,13 +6918,13 @@ pub struct VmIsolate {
                     u8 action = op;
                     u32 key = 0;
                     if op < OP_PRIVATE_KEY {
-                        key = atom_base[ins >> 24] | (m->legacy_private_keys ? 0 : ATOM_PRIVATE_BIT);
+                        key = m->ic_atoms[cache_start + (ins >> 24)] | (m->legacy_private_keys ? 0 : ATOM_PRIVATE_BIT);
                         action = OP_PRIV_READ + (op - OP_GET_PRIV);
                     } else {
                         key = val_as_u32(R[ins >> 24]);
                     }
                     JsVal vb = R[(ins >> 16) & 255u];
-                    u32 scratch = base + (fp->max_regs as <u32>) + 8;
+                    u32 scratch = base + (m->protos[cur_proto].max_regs as <u32>) + 8;
                     if action == OP_PRIV_READ || action == OP_PRIV_HAS {
                         R[a] = self.private_access(action, vb, key, JS_UNDEFINED, scratch);
                     } else {
@@ -6973,7 +6970,7 @@ pub struct VmIsolate {
                     if self.with_depth > 0 { self.with_depth -= 1; }
 
                 case OP_RETHROW:
-                    if val_truthy(R[a]) {
+                    if self.truthy(R[a]) {
                         self.exception_val = R[(ins >> 16) & 0xFFu];
                         self.has_exception = true;
                     }
@@ -6985,7 +6982,7 @@ pub struct VmIsolate {
                         u32 scid = val_as_u32(sv) & (~FUNC_CLASS_BIT);
                         u32 ka = self.property_key(kv);
                         if self.has_exception || self.heap.mem.oom { break; }
-                        R[a] = self.get_prop_full(val_obj(self.heap.classes[scid].proto_obj), ka, base + (fp->max_regs as <u32>) + 8);
+                        R[a] = self.get_prop_full(val_obj(self.heap.classes[scid].proto_obj), ka, base + (m->protos[cur_proto].max_regs as <u32>) + 8);
                     } else { R[a] = JS_UNDEFINED; }
 
                 case OP_GEN_START, OP_YIELD, OP_YIELD_DELEGATE:
@@ -6994,7 +6991,7 @@ pub struct VmIsolate {
                     }
                     u8 state = op == OP_GEN_START ? FRAME_START : (op == OP_YIELD ? FRAME_YIELD : FRAME_DELEGATE);
                     JsVal yielded = op == OP_GEN_START ? JS_UNDEFINED : R[dec_b(ins)];
-                    _ = self.suspend_frame(cur_async_frame, base, pc, a, fp->max_regs, stop_try_depth, state);
+                    _ = self.suspend_frame(cur_async_frame, base, pc, a, m->protos[cur_proto].max_regs, stop_try_depth, state);
                     return yielded;
 
                 case OP_CLOSE_UPVALS:
@@ -7022,11 +7019,8 @@ pub struct VmIsolate {
                 cur_proto = th->proto_idx;
                 cur_closure = th->closure_id;
                 cur_this = th->this_val;
-                fp = &protos[cur_proto];
                 pc = th->catch_pc;
                 R = &regs[base];
-                ic_base = ic_all != null ? &ic_all[fp->ic_base] : null;
-                atom_base = ic_atoms != null ? &ic_atoms[fp->ic_base] : null;
                 R[th->err_reg] = self.exception_val;
                 if th->cleanup != 0 { R[(th->err_reg as <u32>) + 1] = val_i32(1); }
                 self.has_exception = false;
