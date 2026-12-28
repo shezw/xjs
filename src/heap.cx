@@ -59,6 +59,7 @@ pub let u8 OBJ_KIND_RE_ITER  = 13;
 pub let u8 OBJ_KIND_INDEX_ITER = 14;
 pub let u8 OBJ_KIND_BOXED_STRING = 15;
 pub let u8 OBJ_KIND_BOXED_PRIMITIVE = 16;
+pub let u8 OBJ_KIND_REVOKER = 17;
 
 pub let u8 PROP_WRITABLE     = 1;
 pub let u8 PROP_ENUMERABLE   = 2;
@@ -140,7 +141,7 @@ pub struct JsObjectAux {
     u8           extensible = 1;
     u8           has_accessor = 0;
     u8           has_deleted = 0;
-    u8           pad = 0;
+    u8           null_proto = 0;
     u32          weak_next = FREE_NONE; // Only used while tracing a WeakRef.
     JsVal        aux_val0 = 0;   // Proxy target / Bound fn / WeakRef target / RegExp pattern
     JsVal        aux_val1 = 0;   // Proxy handler / Bound this / RegExp flags
@@ -199,12 +200,48 @@ pub struct JsArray {
     u32      next_free = 0xFFFFFFFFu;
     u8       arguments_object = 0;
 
-    const fn has(u32 idx) -> bool {
-        return idx < self.len && self.data[idx] != JS_HOLE_V;
+    // Sparse storage uses the same allocation as dense elements. Slot 0
+    // holds the count, followed by sorted (u32 index, JsVal value) pairs.
+    // indexed_props also blocks the JIT's dense element path.
+    u8       sparse = 0;
+
+    const fn lower_bound(u32 index) -> u32 {
+        u32 lo = 0;
+        u32 hi = self.data[0] as <u32>;
+        while lo < hi {
+            u32 mid = lo + (hi - lo) / 2;
+            if (self.data[2 * mid + 1] as <u32>) < index { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        return lo;
     }
 
+    const fn next_index(u32 start) -> u32 {
+        if self.sparse == 0 { return start; }
+        u32 pos = self.lower_bound(start);
+        return pos < (self.data[0] as <u32>) ? (self.data[2 * pos + 1] as <u32>) : FREE_NONE;
+    }
+
+    const fn element(u32 idx) -> JsVal {
+        if idx >= self.len { return JS_HOLE_V; }
+        if self.sparse == 0 { return self.data[idx]; }
+        u32 pos = self.lower_bound(idx);
+        if pos < (self.data[0] as <u32>) && (self.data[2 * pos + 1] as <u32>) == idx {
+            return self.data[2 * pos + 2];
+        }
+        return JS_HOLE_V;
+    }
+
+    const fn has(u32 idx) -> bool { return self.element(idx) != JS_HOLE_V; }
+
     const fn get(u32 idx) -> JsVal {
-        return self.has(idx) ? self.data[idx] : JS_UNDEFINED;
+        JsVal value = self.element(idx);
+        return value == JS_HOLE_V ? JS_UNDEFINED : value;
+    }
+
+    fn truncate(u32 len) {
+        if self.sparse != 0 && len < self.len { self.data[0] = self.lower_bound(len) as <JsVal>; }
+        self.len = len;
     }
 }
 
@@ -1592,7 +1629,7 @@ pub struct IsolateHeap {
         }
         JsArray* a = &self.arrs[id];
         a->len = 0; a->cap = 0; a->data = null; a->prop_obj = NO_PROTO;
-        a->indexed_props = 0; a->fixed_length = 0; a->joining = 0; a->arguments_object = 0;
+        a->indexed_props = 0; a->sparse = 0; a->fixed_length = 0; a->joining = 0; a->arguments_object = 0;
         a->gc_state = SLOT_LIVE; a->next_free = FREE_NONE;
         if init_cap > 0 {
             if let dp = self.mem.alloc((init_cap as <usize>) * sizeof<JsVal>()) {
@@ -1604,6 +1641,11 @@ pub struct IsolateHeap {
     }
 
     fn new_array_len(u32 len) -> u32 {
+        if len > 65536 {
+            u32 id = self.new_array(0);
+            if !self.mem.oom { self.arr_set(id, len - 1, JS_HOLE_V); }
+            return id;
+        }
         u32 id = self.new_array(len);
         if self.mem.oom || self.arrs == null { return 0; }
         JsArray* a = &self.arrs[id];
@@ -1630,9 +1672,63 @@ pub struct IsolateHeap {
         return false;
     }
 
+    // Keep the dense path for ordinary growth. A large hole must not
+    // allocate or initialize every element up to a 32-bit index.
+    fn make_sparse(JsArray* a) -> bool {
+        u32 n = 0;
+        for (u32 i = 0; i < a->len; i++) {
+            if a->data[i] != JS_HOLE_V { n += 1; }
+        }
+        if n >= 0x7FFFFFFFu { self.mem.oom = true; return false; }
+        if a->prop_obj == NO_PROTO { a->prop_obj = self.new_object(); }
+        if self.mem.oom { return false; }
+        JsArray tmp;
+        if !self.arr_reserve(&tmp, n * 2) { return false; }
+        tmp.data[0] = n as <JsVal>;
+        u32 dst = 1;
+        for (u32 i = 0; i < a->len; i++) {
+            if a->data[i] == JS_HOLE_V { continue; }
+            tmp.data[dst++] = i as <JsVal>;
+            tmp.data[dst++] = a->data[i];
+        }
+        if let data = a->data { self.mem.free_sized(data as <void*>, (a->cap as <usize>) * sizeof<JsVal>()); }
+        a->data = tmp.data;
+        a->cap = tmp.cap;
+        a->sparse = 1;
+        a->indexed_props = 1;
+        return true;
+    }
+
+    fn sparse_write(JsArray* a, u32 idx, JsVal v) {
+        u32 n = a->data[0] as <u32>;
+        u32 pos = a->lower_bound(idx);
+        u32 key = pos * 2 + 1;
+        if pos < n && (a->data[key] as <u32>) == idx {
+            if v != JS_HOLE_V { a->data[key + 1] = v; return; }
+            if pos + 1 < n {
+                memmove(&a->data[key], &a->data[key + 2], ((n - pos - 1) as <usize>) * 2 * sizeof<JsVal>());
+            }
+            a->data[0] = (n - 1) as <JsVal>;
+        } else if v != JS_HOLE_V {
+            if n >= 0x7FFFFFFFu { self.mem.oom = true; return; }
+            if n * 2 + 2 >= a->cap && !self.arr_reserve(a, n * 2 + 2) { return; }
+            if pos < n {
+                memmove(&a->data[key + 2], &a->data[key], ((n - pos) as <usize>) * 2 * sizeof<JsVal>());
+            }
+            a->data[key] = idx as <JsVal>;
+            a->data[key + 1] = v;
+            a->data[0] = (n + 1) as <JsVal>;
+        }
+        if idx >= a->len { a->len = idx + 1; }
+    }
+
     fn arr_push(u32 arr_id, JsVal v) {
         if self.mem.oom || arr_id >= self.arrs_len { return; }
         JsArray* a = &self.arrs[arr_id];
+        if a->sparse != 0 {
+            if a->len != FREE_NONE { self.sparse_write(a, a->len, v); }
+            return;
+        }
         if a->len >= a->cap && !self.arr_reserve(a, a->len) { return; }
         a->data[a->len] = v;
         a->len += 1;
@@ -1641,6 +1737,11 @@ pub struct IsolateHeap {
     fn arr_set(u32 arr_id, u32 idx, JsVal v) {
         if self.mem.oom || arr_id >= self.arrs_len { return; }
         JsArray* a = &self.arrs[arr_id];
+        if idx == FREE_NONE { return; }
+        if a->sparse != 0 || (idx >= a->len && idx - a->len >= 65536) {
+            if a->sparse != 0 || self.make_sparse(a) { self.sparse_write(a, idx, v); }
+            return;
+        }
         if idx >= a->cap && !self.arr_reserve(a, idx) { return; }
         if idx >= a->len {
             for (u32 i = a->len; i < idx; i++) { a->data[i] = JS_HOLE_V; }
@@ -2963,7 +3064,10 @@ pub struct IsolateHeap {
             } else if val_is_arr(v) {
                 JsArray* a = &self.arrs[val_as_u32(v)];
                 if a->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(a->prop_obj)); }
-                if a->len > 0 { self.gc_mark_slots(a->data as <const JsVal*>, a->len); }
+                if a->sparse != 0 {
+                    u32 n = a->data[0] as <u32>;
+                    for (u32 i = 0; i < n; i++) { self.gc_mark_val(a->data[2 * i + 2]); }
+                } else if a->len > 0 { self.gc_mark_slots(a->data as <const JsVal*>, a->len); }
             } else if val_is_closure(v) {
                 JsClosure* c = &self.closures[val_as_u32(v) & (~FUNC_CLOSURE_BIT)];
                 if c->prop_obj != NO_PROTO { self.gc_mark_val(val_obj(c->prop_obj)); }

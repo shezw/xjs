@@ -1041,6 +1041,22 @@ static void test_value_lifetimes(void) {
     assert(xjs_obj_delete(vm, sparse, xjs_i32(2)));
     assert(!xjs_obj_has(vm, sparse, xjs_i32(2)));
     assert(xjs_arr_len(vm, sparse) == 4);
+    xjs_pin(vm, sparse);
+    assert(xjs_arr_set_len(vm, sparse, UINT32_MAX));
+    assert(xjs_arr_set(vm, sparse, UINT32_MAX - 1, xjs_string(vm, "tail", 4)));
+    assert(!xjs_arr_set(vm, sparse, UINT32_MAX, xjs_i32(9)));
+    assert(!xjs_arr_push(vm, sparse, xjs_i32(9)));
+    for (uint32_t i = 32; i != 0; i--)
+        assert(xjs_arr_set(vm, sparse, i * 100000, xjs_i32((int32_t)i)));
+    xjs_gc_collect(vm);
+    size_t tail_size = 0;
+    const char *tail = xjs_as_cstr(vm, xjs_arr_get(vm, sparse, UINT32_MAX - 1), &tail_size);
+    assert(tail && tail_size == 4 && memcmp(tail, "tail", 4) == 0);
+    assert(xjs_arr_set_len(vm, sparse, 100001));
+    assert(xjs_arr_set_len(vm, sparse, UINT32_MAX));
+    assert(xjs_as_i32(xjs_arr_get(vm, sparse, 100000)) == 1);
+    assert(xjs_is_undefined(xjs_arr_get(vm, sparse, UINT32_MAX - 1)));
+    xjs_unpin(vm, sparse);
     const char *too_big = "2n ** 1000000000n;";
     assert(xjs_eval(vm, too_big, strlen(too_big), NULL) == XJS_ERR_OOM);
     assert(ta.peak_bytes <= cfg.memory_limit);

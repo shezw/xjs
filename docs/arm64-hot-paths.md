@@ -124,7 +124,7 @@ The custom allocator and `xjs_stats` agreed on each peak. Destruction left zero 
 
 The sum of the 15 per-script medians over 11 alternating CLI runs fell from 174.61 to 164.87 ms. In a separate 31-run check the VDOM median rose from 15.00 to 15.71 ms (+4.7%). JSON fell from 21.72 to 16.53 ms (−23.9%). The class tree was flat at 8.82 → 8.84 ms. The size-optimized runtime's ARM64 `__text` grew by 584 bytes to 68,612 bytes.
 
-The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. At `f997238` the writer kept XJB3 for modules without that opcode. The [current writer](../README.md#building-and-verifying) selects XJB3 through XJB8 according to the instructions used.
+The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. At `f997238` the writer kept XJB3 for modules without that opcode. The [current writer](../README.md#building-and-verifying) selects XJB3 through XJB9 according to the instructions used.
 
 ## Reusing one VM
 

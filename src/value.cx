@@ -139,6 +139,10 @@ pub fn val_f64(f64 d) -> JsVal {
     return bits;
 }
 
+pub fn val_u32(u32 n) -> JsVal {
+    return n <= 0x7FFFFFFFu ? val_i32(n as <i32>) : val_f64(n as <f64>);
+}
+
 pub fn val_num(f64 d) -> JsVal {
     if d >= -2147483648.0 && d <= 2147483647.0 {
         i32 iv = d as <i32>;

@@ -366,13 +366,13 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     def_fn(vm, ta_proto, "join", 1, fn_TypedProto_join, NULL);
     def_fn(vm, ta_proto, "toLocaleString", 0, fn_TypedProto_join, (void *)1);
     xjs_obj_define_prop(vm, ta_proto, mk_str(vm, "values"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
-                        xjs_iterator_builtin(XJS_ITER_VALUES), xjs_undefined(), xjs_undefined());
+                        xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_VALUES), "values", 0), xjs_undefined(), xjs_undefined());
     xjs_obj_define_prop(vm, ta_proto, mk_str(vm, "keys"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
-                        xjs_iterator_builtin(XJS_ITER_KEYS), xjs_undefined(), xjs_undefined());
+                        xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_KEYS), "keys", 0), xjs_undefined(), xjs_undefined());
     xjs_obj_define_prop(vm, ta_proto, mk_str(vm, "entries"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
-                        xjs_iterator_builtin(XJS_ITER_ENTRIES), xjs_undefined(), xjs_undefined());
+                        xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_ENTRIES), "entries", 0), xjs_undefined(), xjs_undefined());
     xjs_obj_define_prop(vm, ta_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
-                        xjs_iterator_builtin(XJS_ITER_VALUES), xjs_undefined(), xjs_undefined());
+                        xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_VALUES), "values", 0), xjs_undefined(), xjs_undefined());
     static const struct { const char *name; uint8_t kind; } ta_list[12] = {
         {"Uint8Array", 0}, {"Int32Array", 1}, {"Float32Array", 2}, {"Float64Array", 3},
         {"Uint32Array", 4}, {"Int8Array", 5}, {"Uint8ClampedArray", 6}, {"Int16Array", 7},

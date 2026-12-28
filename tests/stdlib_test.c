@@ -61,6 +61,12 @@ static XjsVal eval_aster_builtin_file(XjsVm *vm, const char *path) {
     return fn;
 }
 
+static XjsVal collect_now(XjsVm *vm, void *data, XjsVal receiver, int argc, const XjsVal *argv) {
+    (void)data; (void)receiver; (void)argc; (void)argv;
+    xjs_gc_collect(vm);
+    return xjs_undefined();
+}
+
 int main(void) {
     XjsConfig cfg = {0};
     cfg.quiet_print = true;
@@ -230,6 +236,46 @@ int main(void) {
         "[add.call({base:1},2,3), add.apply({base:2},[3,4]), bound(7)].join(',');",
         "6,9,22");
 
+    assert(xjs_set_global(vm, "collectNow", xjs_new_native_function(vm, collect_now, NULL)));
+    run_check(vm, "Revocation during a proxy lookup",
+        "(() => {"
+        "let revoke;const pair=Proxy.revocable(new Proxy(Object.freeze({x:9}),{"
+        "getOwnPropertyDescriptor(t,k){collectNow();return Reflect.getOwnPropertyDescriptor(t,k);}}),"
+        "{get(){revoke();return 8;}});revoke=pair.revoke;"
+        "let n=0;try{pair.proxy.x;}catch(e){if(e instanceof TypeError)n++;}"
+        "revoke();try{Object.keys(pair.proxy);}catch(e){if(e instanceof TypeError)n++;}"
+        "const callable=Proxy.revocable(function(){},{});callable.revoke();"
+        "try{callable.proxy();}catch(e){if(e instanceof TypeError)n++;}"
+        "return [n,typeof callable.proxy].join('|');})()", "3|function");
+
+    run_check(vm, "Proxy keys, receiver and invariants",
+        "(() => {"
+        "const t={a:1,b:2}, sym=Symbol('k');t[sym]=4;"
+        "const p=new Proxy(t,{ownKeys(){return [sym,'b','a'];}});"
+        "const keys=Reflect.ownKeys(p);let n=0;"
+        "try{Object.keys(new Proxy(t,{ownKeys(){return ['a','a'];}}));}catch(e){if(e instanceof TypeError)n++;}"
+        "Object.preventExtensions(t);"
+        "try{Reflect.ownKeys(new Proxy(t,{ownKeys(){return ['a','b'];}}));}catch(e){if(e instanceof TypeError)n++;}"
+        "let a=[,],r;Object.setPrototypeOf(a,new Proxy({},{set(t,k,v,o){r=o;return true;}}));a[0]=1;"
+        "return [keys[0]===sym,Object.keys(p).join(),n,r===a,Object.hasOwn(a,0)].join('|');})()",
+        "true|b,a|2|true|false");
+
+    run_check(vm, "Construct through wrapper chains",
+        "(() => {"
+        "class Sub extends Array {get marker(){return 7;}}"
+        "const Wrapped=new Proxy(new Proxy(Array.bind(null,1),{}),{});"
+        "const a=Reflect.construct(Wrapped,[2],Sub);"
+        "const f=(function add(a,b,c){}).bind(null,1);"
+        "return [Array.isArray(a),a instanceof Sub,a.marker,a.join(),f.length,f.name].join('|');})()",
+        "true|true|7|1,2|2|bound add");
+
+    run_check(vm, "Lexical with and strict direct eval",
+        "(() => {let probes=0;const p=new Proxy({x:2},{has(t,k){probes++;return k in t;}});"
+        "function read(){with(p){return x;}}"
+        "function direct(){'use strict';try{eval('with({}){}');}catch(e){return e instanceof SyntaxError;}}"
+        "return [read(),probes,direct(),typeof (0,eval)('with({}){}')].join('|');})()",
+        "2|2|true|undefined");
+
     run_check(vm, "Symbol+Proxy+Reflect",
         "var s = Symbol('tag');"
         "var target = { a: 1, [s]: 99 };"
@@ -272,6 +318,14 @@ int main(void) {
         "var j = JSON.parse('{\"x\":42}'); j.x;",
         "42");
     run_check(vm, "Promise.all result after drain", "res_str;", "[1,2]");
+
+    run_check(vm, "Promise result elements bypass inherited setters",
+        "var setterCount=0, settledValue;"
+        "Object.defineProperty(Array.prototype,'0',{configurable:true,set(v){setterCount++;}});"
+        "Promise.allSettled([17]).then(a=>{settledValue=a[0].value;});"
+        "setterCount;", "0");
+    run_check(vm, "Promise own elements after drain",
+        "delete Array.prototype[0];[setterCount,settledValue].join('|');", "0|17");
 
     run_check(vm, "Date+Error subclass",
         "var d = new Date(Date.UTC(2026, 0, 15, 12, 30, 0));"

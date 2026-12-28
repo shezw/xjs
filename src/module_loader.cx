@@ -610,7 +610,7 @@ pub struct ModuleLoader {
     fn emit_bundle(StrBuf* out) {
         out->push("\"use strict\";\n(function(){\n");
         out->push("const @ns=[],@fn=[],@jobs=[],@seen=[];\n");
-        out->push("const @freeze=o=>Object.freeze(o),@all=a=>Promise.all(a);\n");
+        out->push("const @freeze=o=>Object.freeze(Object.setPrototypeOf(o,null)),@all=a=>Promise.all(a);\n");
         if self.dynamic { out->push("const @failed=[],@errors=[];\n"); }
         out->push("function @start(i){\n");
         if self.dynamic { out->push("if(@failed[i])throw @errors[i];\n"); }

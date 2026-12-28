@@ -31,14 +31,14 @@ substantial gaps, including built-ins, property descriptors and early errors.
 | Area | Examples | Where to check |
 |---|---|---|
 | Language | `let`/`const`, closures, arrow functions, classes, prototypes, exceptions | [Closures](bench/cases/09_closures_hof.js), [classes](bench/cases/10_class_dom_tree.js), [exceptions](bench/cases/11_try_catch_error.js) |
-| Semantics | UTF-16 string indexing, `BigInt` arithmetic, sparse arrays, `const` writes, temporal dead zones and strict mode | [Script regressions](tests/semantics.py) |
+| Semantics | UTF-16 string indexing, `BigInt` arithmetic, sparse arrays, `const` writes, temporal dead zones and strict mode and lexical `with` | [Script regressions](tests/semantics.py) |
 | Modern syntax | Templates, destructuring, spread, rest and default parameters, `?.`, `??`, `for…of` | [Syntax and collections](bench/cases/15_modern_es_collections.js) |
 | Data | Arrays, strings, `Map`, `Set`, typed arrays, JSON | [Array methods](bench/cases/13_array_str_hof.js), [typed arrays](bench/cases/12_typed_array_dsp.js), [JSON](bench/cases/07_aster_json.js) |
 | Async and modules | Promises, thenables, `async`/`await`, microtasks, live imports, re-exports and top-level `await` | [Task ordering](bench/cases/14_async_promise.js), [Module tests](tests/modules.py) |
 | Errors and properties | `Error.cause`, `AggregateError`, `Object.defineProperty`, `Reflect.ownKeys`, `Symbol` | [Script regressions](tests/semantics.py) |
 | Iteration and cleanup | Generators, `yield*` delegation, async generators, `for await…of`, iterator cleanup, `using` and `await using` | [Generator and iterator tests](tests/semantics.py) |
 | Optional RegExp engine | Named groups, UTF-16 match indices with `d`, `matchAll`, `replaceAll`, `search` and `split` | [RegExp tests](tests/regexp.py) |
-| C host with `xjs_install_stdlib(vm)` | RegExp engine, `Proxy`, `Date`, `DataView`, `Promise.withResolvers` | [Standard library tests](tests/stdlib_test.c) |
+| C host with `xjs_install_stdlib(vm)` | RegExp engine, revocable `Proxy`, `Reflect`, `Date`, `DataView`, `Promise.withResolvers` | [Standard library tests](tests/stdlib_test.c) |
 
 The CLI has a smaller set of built-ins than a host with the optional library.
 Hosts supply platform APIs such as the DOM and timers, and drive microtasks with
@@ -235,14 +235,15 @@ from `undefined`. End a script with `void 0;` to keep only explicit log output
 when comparing it with `xjs run`. This matters for scripts ending in
 a Promise expression.
 
-Both bytecode readers accept XJB3 through XJB8. The compiler uses the
+Both bytecode readers accept XJB3 through XJB9. The compiler uses the
 earliest compatible header. XJB4 adds integer-literal addition. XJB5 adds
 checked bindings, strict functions, BigInt literals, array elisions and the
 separate subtraction opcode. XJB6 covers runtime private names, class field
 initialization, lexical captures of call context, forwarding `super` calls
 and module completion. XJB7 adds generator suspension, iterator closing and
 `finally` control flow. XJB8 adds iterator-based destructuring, object rest,
-computed property key conversion and explicit resource management.
+computed property key conversion and explicit resource management. XJB9
+adds lexical `with` environments and strict direct `eval` selection.
 **Upgrade readers before deploying new bundles.**
 Older readers reject newer headers. Recompile existing sources to pick up
 compiler fixes such as private identity, constructor forwarding and generator resumption.
@@ -285,7 +286,7 @@ build/hot_paths
 
 [The regression runner](tests/semantics.py) checks the CLI, `--no-jit`,
 `c_host_test --eval` with the standard library, and compilation followed by
-`xjs-rt`. It checks selected XJB3 through XJB8 headers. The [module
+`xjs-rt`. It checks selected XJB3 through XJB9 headers. The [module
 runner](tests/modules.py) also runs `xjs run-bc` and hides the original
 files before running bytecode. Syntax errors must fail at compile time.
 All three Python runners accept `--build DIR` for an isolated build. Omit `--reference`

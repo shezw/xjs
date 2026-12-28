@@ -26,13 +26,24 @@ static inline XjsVal xjs_stdlib_ctor(XjsVm *vm, const char *name, uint8_t length
 
 /* Share ECMAScript conversions and descriptor checks with the standalone VM. */
 bool xjs_is_arguments(XjsVm *vm, XjsVal value);
+XjsVal xjs_apply_list(XjsVm *vm, XjsVal fn, XjsVal receiver, XjsVal arguments, bool construct);
+bool xjs_reflect_prevent(XjsVm *vm, XjsVal target);
+XjsVal xjs_proxy_create(XjsVm *vm, XjsVal target, XjsVal handler, bool revocable);
+bool xjs_array_is_array(XjsVm *vm, XjsVal value);
 bool xjs_is_callable(XjsVm *vm, XjsVal value);
 XjsVal xjs_builtin_name(XjsVm *vm, XjsVal callable);
 bool xjs_is_constructor(XjsVm *vm, XjsVal value);
 XjsVal xjs_typed_from_items(XjsVm *vm, uint8_t kind, XjsVal src);
 XjsVal xjs_array_from_builtin(void);
-enum { XJS_ITER_VALUES, XJS_ITER_KEYS, XJS_ITER_ENTRIES, XJS_ITER_STRING };
+enum {
+    XJS_ITER_VALUES, XJS_ITER_KEYS, XJS_ITER_ENTRIES, XJS_ITER_STRING,
+    XJS_MAP_VALUES, XJS_MAP_KEYS, XJS_MAP_ENTRIES,
+    XJS_SET_VALUES, XJS_SET_KEYS, XJS_SET_ENTRIES,
+    XJS_TYPED_VALUES, XJS_TYPED_KEYS, XJS_TYPED_ENTRIES
+};
 XjsVal xjs_iterator_builtin(uint8_t mode);
+XjsVal xjs_register_eval(XjsVm *vm, XjsNativeFn fn);
+XjsStatus xjs_eval_source(XjsVm *vm, const char *source, size_t len, XjsVal *result, bool strict);
 XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool typed_only);
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
 XjsVal xjs_string_trim(XjsVm *vm, XjsVal text, bool start, bool end);

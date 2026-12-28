@@ -618,6 +618,37 @@ CASES = {
         d.length=2;d.length=6;console.log(4 in d, d[4]===undefined);
     """, 'false true true false 1,2,3 4\n[null,null,null,3] ,1,1,1 true 1\n'
          'false false 0,2 [1,null,3]\n1,3 7 2 ,2,,2\nfalse true 5 4\nfalse true'),
+    "sparse-u32": ("""
+        const a=[1,,3], end=4294967294;
+        a[end]={v:7}; a[70000]=4; a[4294967295]=5;
+        function len(t) { return t.length; }
+        for(let i=0; i<2000; i++) if(len(a)!==4294967295) throw 'length';
+        console.log(a.length,a[end].v,a[1],Object.keys(a).join(','));
+        console.log(a.indexOf(4,69999),a.indexOf(a[end],end-1));
+        a.length=4; a.length=4294967295;
+        console.log(a[end],a.length,a[4294967295],Object.keys(a).join(','));
+        Object.defineProperty(a,'4294967294',{value:8});
+        console.log(Reflect.defineProperty(a,'length',{value:2}),a.length,a[end]);
+    """, '4294967295 7 undefined 0,2,70000,4294967294,4294967295\n70000 4294967294\n'
+         'undefined 4294967295 5 0,2,4294967295\nfalse 4294967295 8'),
+    "with-closure": ("""
+        function capture(x,o) {
+            with(o) {
+                let y=2;
+                return function(){x+=y;return x;};
+            }
+        }
+        const o={x:4,y:9},f=capture(10,o);
+        console.log(f(),o.x);
+        o[Symbol.unscopables]={x:true};
+        console.log(f(),o.x);
+        o[Symbol.unscopables].x=false;
+        console.log(f(),o.x);
+        const r={v:7,read(){return this.v;}};
+        with(r){ console.log(read()); delete v; }
+        console.log(r.v);
+        try{with(null){throw 0;}}catch(e){console.log(e instanceof TypeError);}
+    """, '6 6\n12 6\n8 8\n7\nundefined\ntrue'),
     "sparse-hot": ("""
         const a=[,1];
         function read(t,k){return t[k];}
@@ -1470,6 +1501,7 @@ FORMATS = {
     "iterable-pattern": b"XJB8",
     "object-rest-key": b"XJB8",
     "resource-unwind": b"XJB8",
+    "with-closure": b"XJB9",
 }
 
 
