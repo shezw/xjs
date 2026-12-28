@@ -139,27 +139,27 @@ The table below compares engines on the same M4.
 
 [15 scripts](bench/cases/) · QuickJS 2026-06-04 · Node.js 26.3.0 (V8 14.6.202.34-node.20).
 All 15 outputs matched across both XJS modes, QuickJS and both Node modes.
-Times are the **best of three fresh runs in milliseconds**. The two ratios
-divide QuickJS time by the respective JIT time before rounding. A ratio
-above 1× means that JIT finished faster than QuickJS.
+Times are the **best of three fresh runs in milliseconds**. Both ratios use
+the timer readings before rounding. In **QJS / XJS JIT**, a value above 1×
+favors XJS. In **XJS / V8 (JIT)**, a value below 1× favors XJS.
 
-| Workload | XJS interpreter | XJS ARM64 JIT | QuickJS | V8 JIT | QJS / XJS JIT | QJS / V8 JIT |
+| Workload | XJS interpreter | XJS ARM64 JIT | QuickJS | V8 JIT | QJS / XJS JIT | XJS / V8 (JIT) |
 |---|---:|---:|---:|---:|---:|---:|
-| [Integer loop](bench/cases/01_tight_loop.js) | 64.14 | 16.38 | 80.29 | 9.01 | 4.90× | 8.92× |
-| [Recursive Fibonacci (32)](bench/cases/02_fib32.js) | 131.93 | 15.03 | 93.78 | 16.66 | 6.24× | 5.63× |
-| [Object property updates](bench/cases/03_obj_ic_prop.js) | 44.00 | 9.78 | 30.76 | 6.60 | 3.15× | 4.66× |
-| [Sieve (200,000)](bench/cases/04_sieve200k.js) | 8.66 | 3.48 | 9.00 | 7.64 | 2.59× | 1.18× |
-| [Floating-point physics](bench/cases/05_physics_f64.js) | 187.54 | 53.98 | 150.12 | 21.52 | 2.78× | 6.98× |
-| [VDOM build and diff](bench/cases/06_aster_vdom.js) | 17.66 | 18.57 | 23.08 | 10.77 | 1.24× | 2.14× |
-| [JSON round trips](bench/cases/07_aster_json.js) | 17.11 | 16.64 | 37.62 | 15.53 | 2.26× | 2.42× |
-| [2D transforms](bench/cases/08_aster_numeric.js) | 18.79 | 4.09 | 11.50 | 4.56 | 2.81× | 2.52× |
-| [Closures and callbacks](bench/cases/09_closures_hof.js) | 10.85 | 7.47 | 7.73 | 5.62 | 1.04× | 1.37× |
-| [Class-based DOM tree](bench/cases/10_class_dom_tree.js) | 9.49 | 8.48 | 9.74 | 5.75 | 1.15× | 1.69× |
-| [Exceptions](bench/cases/11_try_catch_error.js) | 3.45 | 3.53 | 12.16 | 27.07 | 3.45× | 0.45× |
-| [Typed array DSP](bench/cases/12_typed_array_dsp.js) | 5.50 | 1.33 | 5.90 | 5.91 | 4.43× | 1.00× |
-| [Array and string methods](bench/cases/13_array_str_hof.js) | 1.25 | 1.27 | 1.72 | 4.50 | 1.36× | 0.38× |
-| [Async and Promises](bench/cases/14_async_promise.js) | 0.58 | 0.57 | 2.45 | 5.90 | 4.27× | 0.41× |
-| [Modern syntax, Map and Set](bench/cases/15_modern_es_collections.js) | 0.80 | 0.85 | 0.70 | 7.02 | 0.83× | 0.10× |
+| [Integer loop](bench/cases/01_tight_loop.js) | 64.14 | 16.38 | 80.29 | 9.01 | 4.90× | 1.82× |
+| [Recursive Fibonacci (32)](bench/cases/02_fib32.js) | 131.93 | 15.03 | 93.78 | 16.66 | 6.24× | 0.90× |
+| [Object property updates](bench/cases/03_obj_ic_prop.js) | 44.00 | 9.78 | 30.76 | 6.60 | 3.15× | 1.48× |
+| [Sieve (200,000)](bench/cases/04_sieve200k.js) | 8.66 | 3.48 | 9.00 | 7.64 | 2.59× | 0.46× |
+| [Floating-point physics](bench/cases/05_physics_f64.js) | 187.54 | 53.98 | 150.12 | 21.52 | 2.78× | 2.51× |
+| [VDOM build and diff](bench/cases/06_aster_vdom.js) | 17.66 | 18.57 | 23.08 | 10.77 | 1.24× | 1.72× |
+| [JSON round trips](bench/cases/07_aster_json.js) | 17.11 | 16.64 | 37.62 | 15.53 | 2.26× | 1.07× |
+| [2D transforms](bench/cases/08_aster_numeric.js) | 18.79 | 4.09 | 11.50 | 4.56 | 2.81× | 0.90× |
+| [Closures and callbacks](bench/cases/09_closures_hof.js) | 10.85 | 7.47 | 7.73 | 5.62 | 1.04× | 1.33× |
+| [Class-based DOM tree](bench/cases/10_class_dom_tree.js) | 9.49 | 8.48 | 9.74 | 5.75 | 1.15× | 1.47× |
+| [Exceptions](bench/cases/11_try_catch_error.js) | 3.45 | 3.53 | 12.16 | 27.07 | 3.45× | 0.13× |
+| [Typed array DSP](bench/cases/12_typed_array_dsp.js) | 5.50 | 1.33 | 5.90 | 5.91 | 4.43× | 0.23× |
+| [Array and string methods](bench/cases/13_array_str_hof.js) | 1.25 | 1.27 | 1.72 | 4.50 | 1.36× | 0.28× |
+| [Async and Promises](bench/cases/14_async_promise.js) | 0.58 | 0.57 | 2.45 | 5.90 | 4.27× | 0.10× |
+| [Modern syntax, Map and Set](bench/cases/15_modern_es_collections.js) | 0.80 | 0.85 | 0.70 | 7.02 | 0.83× | 0.12× |
 
 [`bench/compare.sh`](bench/compare.sh) times the script body inside each engine.
 XJS includes JIT compilation and the microtask drain. The timers exclude process
