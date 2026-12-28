@@ -28,6 +28,7 @@ typedef struct {
     int (*compile)(XjsReCode *, const uint8_t *, size_t, int);
     int (*run)(const XjsReCode *, uint8_t **, const uint8_t *, int, int, int);
     void (*release)(XjsReCode *);
+    int (*identifier)(uint32_t, int);
 } XjsReDriver;
 struct XjsReCode {
     const XjsReDriver *driver;
@@ -64,6 +65,8 @@ static inline int xjs_rx_canonical(uint8_t *dst, int flags) {
 
 #ifdef XJS_WITH_REGEXP
 #include "libregexp.h"
+#include "cutils.h"
+#include "libunicode.h"
 #include <setjmp.h>
 /* libregexp supplies just the new size. Prefix each block for the size-aware
  * host allocator. A parser allocation failure must stop emission immediately,
@@ -197,13 +200,25 @@ static int xjs_lre_run(const XjsReCode *code, uint8_t **caps, const uint8_t *dat
 static void xjs_lre_release(XjsReCode *code) {
     xjs_re_storage(code, (XjsReBlock *)code->program - 1, 0);
 }
+static int xjs_lre_identifier(uint32_t cp, int first) {
+    return first ? lre_js_is_ident_first(cp) : lre_js_is_ident_next(cp);
+}
 static inline void *xjs_rx_default(void) {
-    static XjsReDriver driver = {xjs_lre_compile, xjs_lre_run, xjs_lre_release};
+    static XjsReDriver driver = {xjs_lre_compile, xjs_lre_run, xjs_lre_release, xjs_lre_identifier};
     return &driver;
 }
 #else
 static inline void *xjs_rx_default(void) { return NULL; }
 #endif
+
+/* Reuse the optional backend's Unicode tables for non-ASCII identifiers.
+ * The compact compiler keeps its broad non-ASCII fallback. */
+static inline int xjs_rx_identifier(void *ctx, uint32_t cp, int first) {
+    if (!ctx) ctx = xjs_rx_default();
+    const XjsReDriver *driver = (const XjsReDriver *)ctx;
+    if (driver && driver->identifier) return driver->identifier(cp, first);
+    return cp != 0xfffd && (!first || (cp != 0x200c && cp != 0x200d));
+}
 
 /* Embedded builds can receive a driver at xjs_install_stdlib time. A
  * standalone runtime has no such entry point. Let the linker drop execution

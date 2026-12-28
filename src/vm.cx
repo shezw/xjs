@@ -674,6 +674,13 @@ pub struct VmIsolate {
         return !self.has_exception && !self.heap.mem.oom;
     }
 
+    // > and >= reuse the < and <= encodings with B and C reversed.
+    // The compiler keeps the original left operand in the destination.
+    fn relational_pair(u32 ins, JsVal* b, JsVal* c) -> bool {
+        if (ins >> 24) == ((ins >> 8) & 0xFFu) { return self.primitive_pair(dec_op(ins), c, b); }
+        return self.primitive_pair(dec_op(ins), b, c);
+    }
+
     fn numeric_primitive(JsVal v, bool default_hint = false) -> JsVal {
         if self.object_like(v) { v = self.to_primitive(v, false, default_hint); }
         if val_is_symbol(v) { self.throw_type_error("Cannot convert a Symbol to a number"); return JS_UNDEFINED; }
@@ -868,7 +875,8 @@ pub struct VmIsolate {
         if raw == null { return JS_UNDEFINED; }
         const u8* p = raw as <const u8*>;
         bool aggregate = n == 14 && memcmp(p, "AggregateError", 14) == 0;
-        if !aggregate && !(n == 14 && memcmp(p, "ReferenceError", 14) == 0)
+        bool suppressed = n == 15 && memcmp(p, "SuppressedError", 15) == 0;
+        if !aggregate && !suppressed && !(n == 14 && memcmp(p, "ReferenceError", 14) == 0)
             && !(n == 11 && memcmp(p, "SyntaxError", 11) == 0)
             && !(n == 8 && memcmp(p, "URIError", 8) == 0)
             && !(n == 9 && memcmp(p, "EvalError", 9) == 0) { return JS_UNDEFINED; }
@@ -877,7 +885,7 @@ pub struct VmIsolate {
                 return val_class(i);
             }
         }
-        u32 id = self.heap.new_class(JS_UNDEFINED, CLASS_ID_ERROR, atom, aggregate ? 2 : 1);
+        u32 id = self.heap.new_class(JS_UNDEFINED, CLASS_ID_ERROR, atom, aggregate ? 2 : (suppressed ? 3 : 1));
         self.init_error_proto(id);
         return val_class(id);
     }
@@ -979,9 +987,10 @@ pub struct VmIsolate {
     fn init_error(u32 class_id, u32 oid, const JsVal* args, u8 argc) -> JsVal {
         u32 name = self.heap.classes[class_id].name_atom;
         bool aggregate = self.heap.classes[class_id].is_builtin_error == 2;
-        u32 mi = aggregate ? 1 : 0;
+        bool suppressed = self.heap.classes[class_id].is_builtin_error == 3;
+        u32 mi = aggregate ? 1 : (suppressed ? 2 : 0);
         JsVal message = argc > mi ? args[mi] : JS_UNDEFINED;
-        JsVal options = argc > mi + 1 ? args[mi + 1] : JS_UNDEFINED;
+        JsVal options = !suppressed && argc > mi + 1 ? args[mi + 1] : JS_UNDEFINED;
         // Conversion and option getters can re-enter the VM and trigger GC.
         u32 root = self.reg_sp;
         if root + 2 >= VM_REG_STACK_SIZE { self.has_error = true; return JS_UNDEFINED; }
@@ -997,6 +1006,10 @@ pub struct VmIsolate {
                 JsVal cause = self.get_prop_full(options, key, self.reg_sp + 8);
                 if !self.has_exception { self.heap.define_hidden(oid, key, cause); }
             }
+        }
+        if suppressed && !self.has_exception && !self.heap.mem.oom {
+            self.heap.define_hidden(oid, self.intern_key_bytes("error".ptr as <const u8*>, 5), argc > 0 ? args[0] : JS_UNDEFINED);
+            self.heap.define_hidden(oid, self.intern_key_bytes("suppressed".ptr as <const u8*>, 10), argc > 1 ? args[1] : JS_UNDEFINED);
         }
         if aggregate && !self.has_exception && !self.heap.mem.oom {
             u32 aid = self.heap.new_array(4);
@@ -1754,7 +1767,7 @@ pub struct VmIsolate {
             self.builtin_slot(proto, ATOM_SYM_BIT | SYM_TO_PRIMITIVE, self.native_method(NATIVE_SYMBOL_PRIMITIVE, "[Symbol.toPrimitive]", 1), PROP_CONFIGURABLE);
             self.heap.obj_define_accessor(proto, self.intern_key_bytes("description".ptr as <const u8*>, 11), false,
                                           self.native_method(NATIVE_SYMBOL_DESC, "get description", 0), false);
-            for (u32 i = 0; i <= SYM_MATCH_ALL && i < self.heap.symbols_len; i++) {
+            for (u32 i = 0; i <= SYM_ASYNC_DISPOSE && i < self.heap.symbols_len; i++) {
                 const u8*? name = null; u32 length = 0;
                 self.get_str_slice(self.heap.symbols[i].desc, &name, &length);
                 if length > 7 { self.builtin_slot(po, self.intern_key_bytes(&name[7], length - 7), val_symbol(i), 0); }
@@ -3586,7 +3599,10 @@ pub struct VmIsolate {
         if self.has_exception { return; }
         if !self.object_like(it[0]) { self.throw_type_error("Invalid iterator"); return; }
         it[1] = self.get_prop_full(it[0], self.intern_key_bytes("next".ptr as <const u8*>, 4), self.reg_sp + 8);
-        if !self.has_exception && !self.callable(it[1]) { self.throw_type_error("Invalid iterator next method"); }
+        // The getter runs at acquisition. Check callability at the first
+        // step, so an empty binding can close without ever calling next.
+        // Reserve integer cursors and undefined for builtins and array-likes.
+        if !self.has_exception && !self.callable(it[1]) { it[1] = JS_NULL; }
     }
 
     fn default_iteration(JsVal src) -> JsVal {
@@ -3723,15 +3739,59 @@ pub struct VmIsolate {
         out[0] = self.call_value_at(fn_v, it[0], &arg, argc, self.reg_sp + 8);
     }
 
-    fn iterator_read(JsVal* it, JsVal* out, bool delegated) {
+    fn iterator_read(JsVal* it, JsVal* out, bool delegated, bool elision = false) {
         if val_is_i32(it[1]) { return; }
         if !self.object_like(out[0]) { self.throw_type_error("Invalid iterator result"); return; }
         if delegated && val_as_u32(it[4]) == 3 { self.throw_type_error("Iterator has no throw method"); return; }
         JsVal done = self.get_prop_full(out[0], self.intern_key_bytes("done".ptr as <const u8*>, 4), self.reg_sp + 8);
         if self.has_exception { return; }
         out[1] = val_bool(self.truthy(done));
-        if !delegated && out[1] == JS_TRUE { out[0] = JS_UNDEFINED; return; }
+        if elision || (!delegated && out[1] == JS_TRUE) { out[0] = JS_UNDEFINED; return; }
         out[0] = self.get_prop_full(out[0], self.intern_key_bytes("value".ptr as <const u8*>, 5), self.reg_sp + 8);
+    }
+
+    fn acquire_resource(JsVal* resource, JsVal value, bool async_mode) {
+        resource[0] = value; resource[1] = JS_UNDEFINED; resource[2] = JS_FALSE;
+        if value == JS_NULL || value == JS_UNDEFINED { return; }
+        if !self.object_like(value) { self.throw_type_error("Expected a disposable object"); return; }
+        if async_mode {
+            resource[1] = self.get_prop_full(value, ATOM_SYM_BIT | SYM_ASYNC_DISPOSE, self.reg_sp + 8);
+            if self.has_exception || self.heap.mem.oom { return; }
+            if resource[1] != JS_UNDEFINED && resource[1] != JS_NULL { resource[2] = JS_TRUE; }
+        }
+        if resource[2] == JS_FALSE {
+            resource[1] = self.get_prop_full(value, ATOM_SYM_BIT | SYM_DISPOSE, self.reg_sp + 8);
+        }
+        if !self.has_exception && !self.heap.mem.oom && !self.callable(resource[1]) {
+            self.throw_type_error("Missing disposal method");
+        }
+    }
+
+    fn suppressed_error(JsVal error, JsVal pending) -> JsVal {
+        JsVal[2] args;
+        args[0] = error; args[1] = pending;
+        JsVal cls = self.error_constructor(self.intern_key_bytes("SuppressedError".ptr as <const u8*>, 15));
+        if !val_is_class(cls) || self.heap.mem.oom { return JS_UNDEFINED; }
+        return self.make_builtin_error(val_as_u32(cls) & (~FUNC_CLASS_BIT), &args[0], 2);
+    }
+
+    // A pattern keeps done in it[3] and the step record in it[4..5].
+    // Failure in next/done/value finishes the record without IteratorClose.
+    // Failure in a subsequent default or store still needs the close handler.
+    fn iterator_take(JsVal* it, JsVal* target, u8 mode) {
+        *target = mode == 2 ? val_arr(self.heap.new_array(4)) : JS_UNDEFINED;
+        while it[3] != JS_TRUE && !self.heap.mem.oom && !self.has_error {
+            it[3] = JS_TRUE;
+            self.iterator_step(it, &it[4], false);
+            if self.has_exception || self.heap.mem.oom { return; }
+            self.iterator_read(it, &it[4], false, mode == 1);
+            if self.has_exception || self.heap.mem.oom || it[5] == JS_TRUE { return; }
+            it[3] = JS_FALSE;
+            if mode == 1 { return; }
+            if mode == 0 { *target = it[4]; return; }
+            self.heap.arr_push(val_as_u32(*target), it[4]);
+            if self.heap.alloc_since_gc >= self.heap.gc_threshold { self.run_gc(self.reg_sp, NO_CLOSURE, JS_UNDEFINED); }
+        }
     }
 
     fn iterator_close(JsVal* it, bool throwing, bool async_iter) {
@@ -5202,7 +5262,7 @@ pub struct VmIsolate {
             }
             if n == 3 && memcmp(p, "for", 3) == 0 { return val_native_func(NATIVE_SYMBOL_FOR); }
             if n == 6 && memcmp(p, "keyFor", 6) == 0 { return val_native_func(NATIVE_SYMBOL_KEY); }
-            for (u32 i = 0; i <= SYM_MATCH_ALL && i < self.heap.symbols_len; i++) {
+            for (u32 i = 0; i <= SYM_ASYNC_DISPOSE && i < self.heap.symbols_len; i++) {
                 const u8*? name = null; u32 length = 0;
                 self.get_str_slice(self.heap.symbols[i].desc, &name, &length);
                 if length == n + 7 && memcmp(p, &name[7], n as <usize>) == 0 { return val_symbol(i); }
@@ -5619,6 +5679,49 @@ pub struct VmIsolate {
             }
         }
         self.heap.obj_set_prop_direct(oid, atom, value);
+        if self.heap.objs[oid].hidden_slots != 0 {
+            i32 slot = self.heap.shape_lookup(self.heap.objs[oid].shape_id, atom);
+            self.heap.objs[oid].hidden_slots &= ~hidden_slot_bit(slot);
+        }
+    }
+
+    // CopyDataProperties snapshots keys first. A getter may change the
+    // enumerability or existence of any subsequent property.
+    fn copy_data_properties(JsVal dst, JsVal src, JsVal excluded) {
+        if !val_is_obj(dst) || (!val_is_str(src) && !val_is_obj(src) && !val_is_arr(src) &&
+            !val_is_typed(src) && !val_is_func(src)) { return; }
+        if excluded == JS_UNDEFINED && val_is_obj(src) &&
+           self.heap.objs[val_as_u32(src)].aux == null && self.heap.objs[val_as_u32(dst)].aux == null &&
+           self.heap.objs[val_as_u32(dst)].hidden_slots == 0 {
+            self.heap.obj_spread_from(self.mod as <const SharedModule*>, val_as_u32(dst), val_as_u32(src));
+            return;
+        }
+        JsVal keys = self.own_property_names(src, val_is_str(src) ? NATIVE_OBJECT_NAMES : NATIVE_OWN_KEYS);
+        if !val_is_arr(keys) || self.heap.mem.oom || self.has_exception { return; }
+        self.heap.pin_val(keys);
+        defer self.heap.unpin_val(keys);
+        u32 list = val_as_u32(keys);
+        u32 count = self.heap.arrs[list].len;
+        u32 n = val_is_arr(excluded) ? self.heap.arrs[val_as_u32(excluded)].len : 0;
+        for (u32 i = 0; i < count && !self.heap.mem.oom; i++) {
+            JsVal key = self.heap.arrs[list].get(i);
+            u32 j = 0;
+            while j < n && !self.val_equals(key, self.heap.arrs[val_as_u32(excluded)].get(j)) { j += 1; }
+            if j < n { continue; }
+            u32 atom = self.val_to_key_atom(key);
+            if val_is_str(src) {
+                if self.index_atom(atom) == UTF_END { continue; }
+            } else {
+                JsPropDesc attr;
+                JsVal data = JS_UNDEFINED;
+                if !self.read_own_descriptor(src, self.property_object(src, false), atom, &attr, &data) ||
+                    (attr.flags & PROP_ENUMERABLE) == 0 { continue; }
+            }
+            JsVal v = self.get_prop_full(src, atom, self.reg_sp + 8);
+            if self.has_exception || self.heap.mem.oom { return; }
+            self.define_class_field(dst, atom, v);
+            if self.has_exception { return; }
+        }
     }
 
     pub fn append_own_keys(u32 out_id, u32 oid, bool non_enum, u8 symbols) {
@@ -5976,13 +6079,18 @@ pub struct VmIsolate {
                             i32 next_i = val_as_i32(vi) + 1;
                             R[a] = val_i32(next_i);
                             repeat = next_i < val_as_i32(vl);
-                        } else if val_is_bigint(vi) || val_is_bigint(vl) {
-                            R[a] = val_is_bigint(vi) ? self.big_binary(OP_ADD, vi, val_bigint(1)) : val_num(self.val_to_f64(vi) + 1.0);
-                            repeat = self.big_compare(R[a], vl) < 0;
                         } else {
-                            f64 next_f = self.val_to_f64(vi) + 1.0;
-                            R[a] = val_num(next_f);
-                            repeat = next_f < self.val_to_f64(vl);
+                            if !val_is_num(vi) {
+                                vi = self.numeric_primitive(vi);
+                                if self.has_exception || self.heap.mem.oom { break; }
+                            }
+                            JsVal next = val_is_bigint(vi) ? self.big_binary(OP_ADD, vi, val_bigint(1))
+                                                         : val_num(self.val_to_f64(vi) + 1.0);
+                            if self.has_exception || self.heap.mem.oom { break; }
+                            R[a] = next;
+                            if !val_is_num(vl) && !self.primitive_pair(OP_LT, &next, &vl) { break; }
+                            if val_is_bigint(next) || val_is_bigint(vl) { repeat = self.big_compare(next, vl) < 0; }
+                            else { repeat = self.val_to_f64(next) < self.val_to_f64(vl); }
                         }
                         if !repeat { continue; }
                     }
@@ -6259,7 +6367,7 @@ pub struct VmIsolate {
                 case OP_LT:
                     JsVal vb = R[(ins >> 16) & 0xFFu];
                     JsVal vc = R[(ins >> 24) & 0xFFu];
-                    if (!val_is_num(vb) || !val_is_num(vc)) && !self.primitive_pair(op, &vb, &vc) { break; }
+                    if (!val_is_num(vb) || !val_is_num(vc)) && !self.relational_pair(ins, &vb, &vc) { break; }
                     if val_is_i32(vb) && val_is_i32(vc) {
                         R[a] = val_bool(val_as_i32(vb) < val_as_i32(vc));
                     } else if val_is_str(vb) && val_is_str(vc) {
@@ -6805,7 +6913,7 @@ pub struct VmIsolate {
                 case OP_LE:
                     JsVal vb = R[(ins >> 16) & 0xFFu];
                     JsVal vc = R[(ins >> 24) & 0xFFu];
-                    if (!val_is_num(vb) || !val_is_num(vc)) && !self.primitive_pair(op, &vb, &vc) { break; }
+                    if (!val_is_num(vb) || !val_is_num(vc)) && !self.relational_pair(ins, &vb, &vc) { break; }
                     if val_is_i32(vb) && val_is_i32(vc) {
                         R[a] = val_bool(val_as_i32(vb) <= val_as_i32(vc));
                     } else if val_is_str(vb) && val_is_str(vc) {
@@ -6887,12 +6995,36 @@ pub struct VmIsolate {
                         _ = self.spread_into_array(val_as_u32(R[a]), R[(ins >> 16) & 0xFFu]);
                     }
 
-                case OP_OBJ_SPREAD:
-                    JsVal dst_o = R[a];
-                    JsVal src_o = R[(ins >> 16) & 0xFFu];
-                    if val_is_obj(dst_o) && val_is_obj(src_o) {
-                        self.heap.obj_spread_from(m, val_as_u32(dst_o), val_as_u32(src_o));
+                case OP_USING:
+                    self.acquire_resource(&R[a], R[dec_b(ins)], dec_c(ins) == 2);
+
+                case OP_DISPOSE:
+                    JsVal* resource = &R[dec_b(ins)];
+                    JsVal result = JS_UNDEFINED;
+                    if resource[1] != JS_UNDEFINED {
+                        JsVal dummy = JS_UNDEFINED;
+                        result = self.call_value_at(resource[1], resource[0], &dummy, 0, self.reg_sp + 8);
                     }
+                    R[a] = resource[2] == JS_TRUE ? result : JS_UNDEFINED;
+
+                case OP_SUPPRESS:
+                    JsVal error = R[dec_b(ins)];
+                    R[a] = R[a+1] == val_i32(1) ? self.suppressed_error(error, R[a]) : error;
+                    R[a+1] = val_i32(1);
+
+                case OP_REQUIRE_OBJECT:
+                    if R[a] == JS_NULL || R[a] == JS_UNDEFINED { self.throw_type_error("Cannot destructure null or undefined"); }
+
+                case OP_TO_KEY:
+                    u32 key = self.property_key(R[(ins >> 16) & 0xFFu]);
+                    if !self.has_exception && !self.heap.mem.oom { R[a] = self.key_atom_to_val(key); }
+
+                case OP_OBJ_REST:
+                    R[a] = val_obj(self.heap.new_object_with_proto(self.object_proto_obj));
+                    if !self.heap.mem.oom { self.copy_data_properties(R[a], R[(ins >> 16) & 0xFFu], R[ins >> 24]); }
+
+                case OP_OBJ_SPREAD:
+                    self.copy_data_properties(R[a], R[(ins >> 16) & 0xFFu], JS_UNDEFINED);
 
                 case OP_ARR_SLICE_FROM:
                     JsVal src_a = R[(ins >> 16) & 0xFFu];
@@ -6909,6 +7041,9 @@ pub struct VmIsolate {
 
                 case OP_ITER_OPEN:
                     self.open_iterator(&R[a], R[dec_b(ins)], (ins >> 24) != 0);
+
+                case OP_ITER_TAKE:
+                    self.iterator_take(&R[dec_b(ins)], &R[a], dec_c(ins));
 
                 case OP_ITER_STEP:
                     self.iterator_step(&R[dec_b(ins)], &R[a], (ins >> 24) != 0);

@@ -82,6 +82,8 @@ pub let u32 SYM_SPLIT                = 9;
 pub let u32 SYM_IS_CONCAT_SPREADABLE = 10;
 pub let u32 SYM_UNSCOPABLES          = 11;
 pub let u32 SYM_MATCH_ALL            = 12;
+pub let u32 SYM_DISPOSE              = 13;
+pub let u32 SYM_ASYNC_DISPOSE        = 14;
 
 pub type HostMarkFn       = fn(void*?, JsVal);
 pub type HostTraceFn      = fn(void*?, void*?, HostMarkFn, void*?);
@@ -697,7 +699,7 @@ pub struct IsolateHeap {
             return;
         }
 
-        // Pre-allocate well-known Symbols 0..12
+        // Pre-allocate well-known Symbols 0..14
         _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.iterator".ptr as <const u8*>, 15)), false);
         _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.asyncIterator".ptr as <const u8*>, 20)), false);
         _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.toStringTag".ptr as <const u8*>, 18)), false);
@@ -711,6 +713,8 @@ pub struct IsolateHeap {
         _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.isConcatSpreadable".ptr as <const u8*>, 25)), false);
         _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.unscopables".ptr as <const u8*>, 18)), false);
         _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.matchAll".ptr as <const u8*>, 15)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.dispose".ptr as <const u8*>, 14)), false);
+        _ = self.new_symbol(val_local_str(self.new_local_str("Symbol.asyncDispose".ptr as <const u8*>, 19)), false);
 
         u32 err_cid = self.new_class(JS_UNDEFINED, NO_CLASS, ATOM_ERROR, 1);
         _ = self.new_class(JS_UNDEFINED, err_cid, ATOM_TYPEERROR, 1);

@@ -26,6 +26,8 @@ static inline XjsVal xjs_stdlib_ctor(XjsVm *vm, const char *name, uint8_t length
 
 /* Share ECMAScript conversions and descriptor checks with the standalone VM. */
 bool xjs_is_arguments(XjsVm *vm, XjsVal value);
+bool xjs_is_callable(XjsVm *vm, XjsVal value);
+XjsVal xjs_builtin_name(XjsVm *vm, XjsVal callable);
 bool xjs_is_constructor(XjsVm *vm, XjsVal value);
 XjsVal xjs_typed_from_items(XjsVm *vm, uint8_t kind, XjsVal src);
 XjsVal xjs_array_from_builtin(void);

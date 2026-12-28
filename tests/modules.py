@@ -336,7 +336,12 @@ def check(name, source, expected, opt, root):
     if expected == SYNTAX:
         yield "compile", result if not bc.exists() else "wrote invalid bytecode"
         return
-    magic = b"XJB7" if name.startswith("generator-") or name == "namespace-write" else b"XJB6"
+    if name == "patterns":
+        magic = b"XJB8"
+    elif name.startswith("generator-") or name == "namespace-write":
+        magic = b"XJB7"
+    else:
+        magic = b"XJB6"
     if not result.startswith("Compiled ") or not bc.is_file() or bc.read_bytes()[:4] != magic:
         yield "compile", f"invalid module bytecode {result!r}"
         return

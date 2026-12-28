@@ -196,7 +196,7 @@ pub struct ModuleLoader {
         if (local && lx->cur.kind != TK_IDENT) || !lx->is_prop_name_tok(lx->cur.kind) {
             self.fail("expected an identifier in module declaration"); return MOD_NONE;
         }
-        u32 atom = self.m->intern_atom(&lx->src[lx->cur.start], lx->cur.len);
+        u32 atom = lx->current_atom();
         lx->next_token();
         return atom;
     }
@@ -258,6 +258,9 @@ pub struct ModuleLoader {
             u32 end = lx->pos;
             lx->next_token();
             if !imported && !lx->is_cur_kw("from") {
+                if lx->cur.kind != TK_SEMI && lx->cur.kind != TK_EOF && lx->cur.line == lx->cur.before {
+                    self.fail("missing export statement separator"); return end;
+                }
                 lx->pos = end;
                 lx->cur.kind = TK_RBRACE;
                 return end;
@@ -274,7 +277,7 @@ pub struct ModuleLoader {
 
     // Record names with a lookahead cursor. The actual declaration stays in
     // the body and gets normal block scoping, hoisting and TDZ checks.
-    fn declaration(u32 mid, Compiler* lx, bool is_default) -> bool {
+    fn declaration(u32 mid, Compiler* lx, bool is_default, u32* end) -> bool {
         Compiler look;
         look.src = lx->src;
         look.src_len = lx->src_len;
@@ -303,6 +306,15 @@ pub struct ModuleLoader {
             if look.cur.kind == TK_IDENT {
                 u32 name = self.take_name(&look, true);
                 self.bind(mid, false, is_default ? self.default_atom : name, name);
+                return false;
+            }
+            if is_default {
+                // Preserve the declaration grammar. An anonymous class or
+                // function can be followed by another statement on this line.
+                self.bind(mid, false, self.default_atom, self.m->intern_cstr("@value"));
+                self.mods[mid].body.push_bytes(&lx->src[lx->cur.start], look.cur.start - lx->cur.start);
+                self.mods[mid].body.push(" @value ");
+                *end = look.cur.start;
                 return false;
             }
         }
@@ -395,7 +407,7 @@ pub struct ModuleLoader {
                     line = lx->line;
                     lx->next_token();
                 }
-                if self.declaration(mid, lx, is_default) { node->body.push("const @value = "); }
+                if self.declaration(mid, lx, is_default, &end) { node->body.push("const @value = "); }
                 lx->pos = end; lx->line = line;
             }
             *copied = end;

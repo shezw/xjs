@@ -36,7 +36,7 @@ substantial gaps, including built-ins, property descriptors and early errors.
 | Data | Arrays, strings, `Map`, `Set`, typed arrays, JSON | [Array methods](bench/cases/13_array_str_hof.js), [typed arrays](bench/cases/12_typed_array_dsp.js), [JSON](bench/cases/07_aster_json.js) |
 | Async and modules | Promises, thenables, `async`/`await`, microtasks, live imports, re-exports and top-level `await` | [Task ordering](bench/cases/14_async_promise.js), [Module tests](tests/modules.py) |
 | Errors and properties | `Error.cause`, `AggregateError`, `Object.defineProperty`, `Reflect.ownKeys`, `Symbol` | [Script regressions](tests/semantics.py) |
-| Iteration | Generators, `yield*` delegation, async generators, `for await…of`, iterator cleanup | [Generator and iterator tests](tests/semantics.py) |
+| Iteration and cleanup | Generators, `yield*` delegation, async generators, `for await…of`, iterator cleanup, `using` and `await using` | [Generator and iterator tests](tests/semantics.py) |
 | Optional RegExp engine | Named groups, UTF-16 match indices with `d`, `matchAll`, `replaceAll`, `search` and `split` | [RegExp tests](tests/regexp.py) |
 | C host with `xjs_install_stdlib(vm)` | RegExp engine, `Proxy`, `Date`, `DataView`, `Promise.withResolvers` | [Standard library tests](tests/stdlib_test.c) |
 
@@ -53,8 +53,11 @@ parser retains its nesting limit of 64.
 
 Each evaluation of a class creates fresh private names. Private fields,
 methods and accessors check the receiver and stay out of public key lists.
-The compiler accepts up to 128 class members, subject to register and closure
-limits. Calls with spread and bound arguments support up to 255 values in
+The compiler stores up to 128 class members, subject to register and closure
+limits. A class containing only uninitialized private fields can declare more.
+The compiler checks every name for duplicates and emits one initialization
+check because no method or initializer can refer to individual fields.
+Calls with spread and bound arguments support up to 255 values in
 total. Larger argument lists throw `RangeError` at runtime. The C entry points
 `xjs_call` and `xjs_construct` return `XJS_ERR_INVALID` for counts outside
 `0..XJS_MAX_ARGS` or a nonzero count without an argument array.
@@ -232,13 +235,15 @@ from `undefined`. End a script with `void 0;` to keep only explicit log output
 when comparing it with `xjs run`. This matters for scripts ending in
 a Promise expression.
 
-Both bytecode readers accept XJB3 through XJB7. The compiler uses the
+Both bytecode readers accept XJB3 through XJB8. The compiler uses the
 earliest compatible header. XJB4 adds integer-literal addition. XJB5 adds
 checked bindings, strict functions, BigInt literals, array elisions and the
 separate subtraction opcode. XJB6 covers runtime private names, class field
 initialization, lexical captures of call context, forwarding `super` calls
 and module completion. XJB7 adds generator suspension, iterator closing and
-`finally` control flow. **Upgrade readers before deploying new bundles.**
+`finally` control flow. XJB8 adds iterator-based destructuring, object rest,
+computed property key conversion and explicit resource management.
+**Upgrade readers before deploying new bundles.**
 Older readers reject newer headers. Recompile existing sources to pick up
 compiler fixes such as private identity, constructor forwarding and generator resumption.
 
@@ -280,7 +285,7 @@ build/hot_paths
 
 [The regression runner](tests/semantics.py) checks the CLI, `--no-jit`,
 `c_host_test --eval` with the standard library, and compilation followed by
-`xjs-rt`. It checks selected XJB3 through XJB7 headers. The [module
+`xjs-rt`. It checks selected XJB3 through XJB8 headers. The [module
 runner](tests/modules.py) also runs `xjs run-bc` and hides the original
 files before running bytecode. Syntax errors must fail at compile time.
 All three Python runners accept `--build DIR` for an isolated build. Omit `--reference`

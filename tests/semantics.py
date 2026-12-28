@@ -996,6 +996,110 @@ CASES = {
     "yield-outside": ("function f(){yield 1;}", None),
     "yield-parameter": ("function* g(x=yield 1){}", None),
     "yield-star-empty": ("function* g(){yield*;}", None),
+    "resource-unwind": ("""
+        function run() {
+            const log=[];
+            function obj(s){return {[Symbol.dispose](){log.push(s);}};}
+            function ret(){using a=obj('a'),b=obj('b');return 7;}
+            log.push(ret());
+            for(using x=obj('c');;){break;}
+            for(using x of [obj('d'),obj('e')]){if(log.length===4)continue;break;}
+            try{using x={[Symbol.dispose](){throw 'outer';}};throw 'inner';}
+            catch(e){log.push(e.name,e.error,e.suppressed);}
+            console.log(log.join('|'));
+        }
+        run();
+        async function work() {
+            await using x={[Symbol.dispose](){console.log('sync');}};
+            await using y={[Symbol.asyncDispose](){return Promise.resolve().then(()=>console.log('async'));}};
+            console.log('body');
+        }
+        void work().then(()=>console.log('done'));
+    """, "b|a|7|c|d|e|SuppressedError|outer|inner\nbody\nasync\nsync\ndone"),
+    "resource-duplicate": ("for(using x of []){var x;}", None),
+    "resource-unbraced": ("if(true) using x=null;", None),
+    "nested-label-function": ("outer: inner: function f(){} console.log(f());", "undefined"),
+    "invalid-loop-label-function": ("while(false) label: function f(){}", None),
+    "invalid-loop-decl": ("for(;false;)function f(){}", None),
+    "invalid-let-yield": ("function* f(){let\nyield 0;}", None),
+    "iterable-pattern": ("""
+        let log="";
+        const values={
+          [Symbol.iterator](){return this;},
+          next(){log+="n";return {value:7};},
+          return(){log+="r";return {};}
+        };
+        let [,a]=values; let []=values;
+        const [s,...t]="😀ab";
+        console.log(a,log,s,t.join());
+        const [[x,y]=[3,4],{k:z=9}={}]=[];
+        console.log(x+y+z);
+        for(var [i,j,k]=[1,2,3];i<2;i++)console.log(i,j,k);
+    """, "7 nnrr 😀 a,b\n16\n1 2 3"),
+    "pattern-abrupt": ("""
+        let closed=0;
+        const it={
+          [Symbol.iterator](){return this;},
+          next(){return {value:undefined};},
+          return(){closed++;throw 'return';}
+        };
+        function fail(){throw 'init';}
+        try{let [x=fail()]=it;}catch(e){console.log(e,closed);}
+        it.next=()=>({get value(){throw 'value';}});
+        try{let [x]=it;}catch(e){console.log(e,closed);}
+        it.next=()=>({value:3});
+        try{let [,]=it;}catch(e){console.log(e,closed);}
+        function* g(){[{}[yield 'ref']]=it;}
+        const h=g();console.log(h.next().value);
+        try{h.return(0);}catch(e){console.log(e,closed);}
+    """, "init 1\nvalue 1\nreturn 2\nref\nreturn 3"),
+    "object-rest-key": ("""
+        let log="", target={};
+        const s=Symbol("skip"),t=Symbol("copy");
+        const key={[Symbol.toPrimitive](){log+="k";return s;}};
+        const o={get [s](){log+="g";return 2;},get x(){log+="x";delete o.y;return 3;},y:5,[t]:7};
+        function ref(){log+="r";return "a";}
+        ({[key]:target[ref()],...target.more}=o);
+        console.log(log,target.a,target.more[s],target.more.x,target.more.y,target.more[t]);
+        const {0:first,...tail}="abc";
+        console.log(first,tail[0],tail[1],tail[2]);
+        try{const {[ref()]:q}=null;}catch(e){console.log(e.name,log);}
+    """, "krgx 2 undefined 3 undefined 7\na undefined b c\nTypeError krgx"),
+    "spread-descriptors": ("""
+        let log="";
+        const src={get a(){log+="a";return 4;},get b(){log+="b";return 5;}};
+        const dst={set a(v){log+="bad";},...src};
+        dst.a++;
+        console.log(log,dst.a,dst.b);
+        const {1n:b, 2.5:c, ...tail}={1n:8,2.5:9,k:7};
+        console.log(b,c,tail[1],tail.k);
+    """, "ab 5 5\n8 9 undefined 7"),
+    "identifier-spellings": (r"""
+        class A { #\u0078=3; \u0061(){return this.#x;} }
+        let {br\u0065ak:q}={break:42};
+        let \u{10400}=7;
+        console.log(new A().a(),q,𐐀);
+    """, "3 42 7"),
+    "private-field-list": (
+        "const shared={};class A{constructor(){return shared;}}class B extends A{" +
+        "".join(f"#f{i};" for i in range(300)) +
+        "}console.log(new B()===shared);try{new B();}catch(e){console.log(e.name);}",
+        "true\nTypeError"),
+    "private-list-duplicate": ("class C{" + "".join(f"#f{i};" for i in range(300)) + r"#\u00661;}", None),
+    "escaped-keyword": (r"let \u0069f=3;", None),
+    "escaped-surrogate": (r"let \u{D800}=3;", None),
+    "rest-optional-comma": ("const {x,...y,}={};", None),
+    "missing-separator": ("let x=1 let y=2;", None),
+    "throw-newline": ("function g(){throw\n 3;}", None),
+    "relational-hooks": ("""
+        let log="";
+        const a={valueOf(){log+="a";return 3;}},b={valueOf(){log+="b";return 2;}};
+        console.log(a>b,a>=b,log);
+        function f(n){let j=0;for(let i=0;i<n;i++)j++;return j;}
+        console.log(f(b),log);
+        function g(){const t=()=>arguments;[arguments]=[5];return t();}
+        console.log(g());
+    """, "true true abab\n2 ababbbb\n5"),
     "iterator-break": ("""
         let a=[];
         function* g(){try{a.push('a');yield 1;a.push('bad');yield 2;}finally{a.push('closed');}}
@@ -1363,6 +1467,9 @@ FORMATS = {
     "generator-delegate": b"XJB7",
     "async-generator-order": b"XJB7",
     "iterator-break": b"XJB7",
+    "iterable-pattern": b"XJB8",
+    "object-rest-key": b"XJB8",
+    "resource-unwind": b"XJB8",
 }
 
 

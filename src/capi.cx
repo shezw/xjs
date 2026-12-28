@@ -1023,6 +1023,33 @@ pub fn xjs_new_native_ctor(XjsVm*? vm_opt, XjsNativeFn fn_ptr, void*? user_data,
 
 // Reflect.construct validates both target and newTarget without invoking
 // either one. Bound functions and proxies forward the target's capability.
+pub fn xjs_is_callable(XjsVm*? vm_opt, XjsVal value) -> bool {
+    if vm_opt == null { return false; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.callable(value);
+}
+
+// Source text is not retained by XJS. Function.prototype.toString uses
+// the original built-in name without invoking an observable name getter.
+pub fn xjs_builtin_name(XjsVm*? vm_opt, XjsVal fn_v) -> XjsVal {
+    if vm_opt == null || !val_is_func(fn_v) { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    u32 raw = val_as_u32(fn_v);
+    u32 name = FREE_NONE;
+    if val_is_class(fn_v) {
+        name = vm->iso.heap.classes[raw & (~FUNC_CLASS_BIT)].name_atom;
+    } else if (raw & FUNC_NATIVE_BIT) != 0 {
+        u32 nid = raw & (~FUNC_NATIVE_BIT);
+        if nid >= HOST_NATIVE_BASE && nid - HOST_NATIVE_BASE < vm->iso.heap.host_native_count {
+            u16 atom = vm->iso.heap.host_natives[nid - HOST_NATIVE_BASE].name_atom;
+            if atom != 65535 { name = atom; }
+        } else if let entry = vm->iso.heap.builtin_entry(nid, false) {
+            name = entry->name_atom;
+        }
+    }
+    return name == FREE_NONE ? JS_UNDEFINED : vm->iso.key_atom_to_val(name);
+}
+
 pub fn xjs_is_constructor(XjsVm*? vm_opt, XjsVal value) -> bool {
     if vm_opt == null { return false; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;

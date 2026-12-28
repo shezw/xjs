@@ -11,6 +11,8 @@ extern "C" include "xjs_regex.h";
 
 import value;
 import utf16;
+import bigint;
+import mem;
 import bytecode;
 
 // ─── Token Kinds ──────────────────────────────────────────────────────────────
@@ -105,6 +107,7 @@ let i32 TK_BIT_XOR_EQ = 115;
 let i32 TK_AND_EQ     = 116;
 let i32 TK_OR_EQ      = 117;
 let i32 TK_NULLISH_EQ = 118;
+let i32 TK_ESCAPED_WORD = 119; // IdentifierName only
 
 let i32 TK_EQ         = 70;
 let i32 TK_NE         = 71;
@@ -131,6 +134,7 @@ struct Token {
     u32   start = 0;
     u32   len = 0;
     i32   line = 1;
+    i32   before = 1; // line of the previous token, before whitespace and comments
     i64   ival = 0;
     f64   fval = 0.0;
 
@@ -219,6 +223,11 @@ struct LoopPatch {
     bool  is_break = true;
 }
 
+let u8 STMT_LIST = 0;
+let u8 STMT_SINGLE = 1;
+let u8 STMT_BRANCH = 2;
+let u8 STMT_LABEL = 3;
+
 struct LoopCtx {
     u8            handler_depth = 0;
     bool          iterator = false;
@@ -296,6 +305,7 @@ struct FuncScope {
     u32           spill_count = 0;
     u32           spill_cap = 0;
     u8            spill_reg = 255;
+    u8            eval_result = 255;
     u32           callee_init = 0;
     NestedFn*?    nested_fns = null;
     u32           hoisted_fn_count = 0;
@@ -304,6 +314,7 @@ struct FuncScope {
     u32           loop_depth = 0;
     u8            handler_depth = 0;
     bool          in_body = false;
+    u32[64]       resource_handlers;
     u32           anonymous_start = 0;
     u32           anonymous_end = 0;
     u32           anonymous_proto = 0;
@@ -333,7 +344,7 @@ struct FuncScope {
         self.scope_depth = 0;
         self.local_count = 0;
         self.spill_count = 0;
-        self.spill_reg = 255; self.callee_init = 0;
+        self.spill_reg = 255; self.callee_init = 0; self.eval_result = 255;
         self.hoisted_fn_count = 0;
         self.loop_depth = 0;
         self.handler_depth = 0;
@@ -532,6 +543,7 @@ pub struct Compiler {
     u32 atom_Map = 0;
     u32 atom_Set = 0;
     u32 atom_arguments = 0;
+    u32 arguments_seen = 0;
 
     fn is_cur_async() -> bool {
         return self.cur.kind == TK_IDENT && self.match_kw(self.cur.start, self.cur.len, "async");
@@ -542,14 +554,14 @@ pub struct Compiler {
     }
 
     fn is_prop_name_tok(i32 k) -> bool {
-        return k == TK_IDENT || (k >= TK_LET && k <= TK_THIS)
+        return k == TK_IDENT || k == TK_ESCAPED_WORD || (k >= TK_LET && k <= TK_THIS)
             || (k >= TK_SUPER && k <= TK_AWAIT)
             || (k >= TK_IN && k <= TK_EXPORT);
     }
 
     fn intern_priv_atom(u32 start, u32 len) -> u32 {
         if self.class_priv_depth == 0 { self.fail("private name outside class"); return 0; }
-        return self.mod->intern_atom(&self.src[start], len);
+        return self.intern_escaped_str(start, len);
     }
 
     fn fs() -> FuncScope* {
@@ -610,40 +622,130 @@ pub struct Compiler {
         return memcmp((&self.src[start]) as <const void*>, kw.ptr as <const void*>, kw.len) == 0;
     }
 
+    // Keep byte offsets for lookahead and diagnostics, but compare escaped
+    // identifiers by their decoded spelling throughout the compiler.
+    fn current_atom() -> u32 {
+        if self.cur.ival > 0 && (self.cur.kind == TK_IDENT || self.cur.kind == TK_ESCAPED_WORD ||
+                                 self.cur.kind == TK_PRIV_IDENT) {
+            return (self.cur.ival - 1) as <u32>;
+        }
+        return self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+    }
+
+    fn identifier_escape() -> u32 {
+        self.pos += 1;
+        if self.pos >= self.src_len || self.src[self.pos] != 117 { return UTF_END; }
+        self.pos += 1;
+        bool braces = self.pos < self.src_len && self.src[self.pos] == 123;
+        if braces { self.pos += 1; }
+        u32 begin = self.pos; u32 cp = 0;
+        while self.pos < self.src_len && (braces || self.pos - begin < 4) {
+            i32 digit = self.hex_val(self.src[self.pos]);
+            if digit < 0 { break; }
+            if cp > 0x10FFFu { return UTF_END; }
+            cp = (cp << 4) | (digit as <u32>); self.pos += 1;
+        }
+        if braces {
+            if self.pos == begin || self.pos >= self.src_len || self.src[self.pos] != 125 { return UTF_END; }
+            self.pos += 1;
+        } else if self.pos - begin != 4 { return UTF_END; }
+        return cp;
+    }
+
+    fn scan_identifier() -> bool {
+        u32 begin = self.pos;
+        bool escaped = false;
+        while self.pos < self.src_len {
+            u8 c = self.src[self.pos];
+            bool first = self.pos == begin;
+            if c < 128 && c != 92 {
+                if !self.is_ident_part(c) { break; }
+                self.pos += 1;
+                continue;
+            }
+            u32 cp = 0;
+            if c == 92 {
+                escaped = true;
+                cp = self.identifier_escape();
+            } else {
+                u32 next = self.pos;
+                cp = utf8_next(self.src as <const u8*>, self.src_len, &next);
+                if js_whitespace(cp) { break; }
+                self.pos = next;
+            }
+            if cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu) || js_whitespace(cp) ||
+               (cp < 128 ? (cp == 64 || !(first ? self.is_ident_start(cp as <u8>) : self.is_ident_part(cp as <u8>)))
+                         : xjs_rx_identifier(self.regexp_driver, cp, first ? 1 : 0) == 0) {
+                self.fail("invalid identifier character"); break;
+            }
+        }
+        return escaped;
+    }
+
+    fn match_atom(u32 atom, str word) -> bool {
+        return self.mod->atom_len(atom) == word.len && memcmp(self.mod->atom_ptr(atom), word.ptr, word.len) == 0;
+    }
+
+    fn escaped_keyword(u32 atom, bool strict = false) -> bool {
+        u32 n = self.mod->atom_len(atom);
+        if n > 10 || n < 2 { return false; }
+        char[13] word;
+        word[0] = ' '; memcpy(&word[1], self.mod->atom_ptr(atom), n as <usize>);
+        word[n+1] = ' '; word[n+2] = 0 as <char>;
+        if strstr(" break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with ", &word[0]) != null { return true; }
+        if self.sp >= 0 {
+            if (strict || self.fs()->strict) && strstr(" implements interface let package private protected public static yield ", &word[0]) != null { return true; }
+            if self.fs()->is_generator && strstr(" yield ", &word[0]) != null { return true; }
+            if (self.fs()->is_async || self.module_count != 0) && strstr(" await ", &word[0]) != null { return true; }
+        }
+        return false;
+    }
+
+    fn skip_comment(bool block) {
+        while self.pos < self.src_len {
+            u8 c = self.src[self.pos];
+            if block && c == 42 && self.pos + 1 < self.src_len && self.src[self.pos + 1] == 47 {
+                self.pos += 2; return;
+            }
+            bool separator = c == 0xE2u && self.pos + 2 < self.src_len && self.src[self.pos+1] == 0x80u &&
+                             (self.src[self.pos+2] == 0xA8u || self.src[self.pos+2] == 0xA9u);
+            if c == 10 || c == 13 || separator {
+                if !block { return; }
+                self.line += 1;
+                self.pos += separator ? 3 : 1;
+                if c == 13 && self.pos < self.src_len && self.src[self.pos] == 10 { self.pos += 1; }
+            } else { self.pos += 1; }
+        }
+        if block { self.fail("unterminated comment"); }
+    }
+
     fn skip_ws_and_comments() {
         while self.pos < self.src_len {
             u8 c = self.src[self.pos];
-            if c == ' ' as <u8> || c == '\t' as <u8> || c == '\r' as <u8> || c == 0x0Cu || c == 0x0Bu {
+            if c == ' ' as <u8> || c == '\t' as <u8> || c == 0x0Cu || c == 0x0Bu {
                 self.pos += 1;
+            } else if c == 13 {
+                self.pos += 1;
+                if self.pos >= self.src_len || self.src[self.pos] != 10 { self.line += 1; }
             } else if c == '\n' as <u8> {
                 self.pos += 1;
                 self.line += 1;
-            } else if c == 0xC2u && self.pos + 1 < self.src_len && self.src[self.pos + 1] == 0xA0u {
-                self.pos += 2;
-            } else if c == 0xE2u && self.pos + 2 < self.src_len && self.src[self.pos + 1] == 0x80u
-                      && (self.src[self.pos + 2] == 0xA8u || self.src[self.pos + 2] == 0xA9u) {
-                self.pos += 3;
-                self.line += 1;
-            } else if c == 0xEFu && self.pos + 2 < self.src_len && self.src[self.pos + 1] == 0xBBu && self.src[self.pos + 2] == 0xBFu {
-                self.pos += 3;
+            } else if c >= 128 {
+                u32 next = self.pos;
+                u32 cp = utf8_next(self.src as <const u8*>, self.src_len, &next);
+                if !js_whitespace(cp) { break; }
+                if cp == 0x2028u || cp == 0x2029u { self.line += 1; }
+                self.pos = next;
             } else if c == '<' as <u8> && self.pos + 3 < self.src_len && self.src[self.pos + 1] == '!' as <u8>
                       && self.src[self.pos + 2] == '-' as <u8> && self.src[self.pos + 3] == '-' as <u8> {
                 self.pos += 4;
-                while self.pos < self.src_len && self.src[self.pos] != '\n' as <u8> { self.pos += 1; }
+                self.skip_comment(false);
             } else if c == '#' as <u8> && self.pos == 0 && self.pos + 1 < self.src_len && self.src[self.pos + 1] == '!' as <u8> {
-                while self.pos < self.src_len && self.src[self.pos] != '\n' as <u8> { self.pos += 1; }
-            } else if c == '/' as <u8> && self.pos + 1 < self.src_len && self.src[self.pos + 1] == '/' as <u8> {
+                self.skip_comment(false);
+            } else if c == '/' as <u8> && self.pos + 1 < self.src_len &&
+                     (self.src[self.pos + 1] == '/' as <u8> || self.src[self.pos + 1] == '*' as <u8>) {
                 self.pos += 2;
-                while self.pos < self.src_len && self.src[self.pos] != '\n' as <u8> { self.pos += 1; }
-            } else if c == '/' as <u8> && self.pos + 1 < self.src_len && self.src[self.pos + 1] == '*' as <u8> {
-                self.pos += 2;
-                while self.pos + 1 < self.src_len {
-                    if self.src[self.pos] == '\n' as <u8> { self.line += 1; }
-                    if self.src[self.pos] == '*' as <u8> && self.src[self.pos + 1] == '/' as <u8> {
-                        self.pos += 2; break;
-                    }
-                    self.pos += 1;
-                }
+                self.skip_comment(self.src[self.pos - 1] == '*' as <u8>);
             } else { break; }
         }
     }
@@ -663,6 +765,7 @@ pub struct Compiler {
                 p += 1;
                 u32 fs = p;
                 while p < self.src_len && self.is_ident_part(self.src[p]) { p += 1; }
+                if p < self.src_len && self.src[p] == 92 { self.fail("escaped regular expression flag"); return false; }
                 *out_flags_start = fs;
                 *out_flags_len = p - fs;
                 self.pos = p;
@@ -682,6 +785,7 @@ pub struct Compiler {
     }
 
     fn next_token() {
+        self.cur.before = self.line;
         self.skip_ws_and_comments();
         if self.pos >= self.src_len {
             self.cur.write(TK_EOF, self.pos, 0, self.line);
@@ -796,18 +900,33 @@ pub struct Compiler {
             return;
         }
 
-        // Private class identifier `#foo`
-        if c == '#' as <u8> && self.pos + 1 < self.src_len && self.is_ident_start(self.src[self.pos + 1]) {
+        // Private class identifier including the leading '#'.
+        if c == '#' as <u8> && self.pos + 1 < self.src_len &&
+           (self.is_ident_start(self.src[self.pos + 1]) || self.src[self.pos + 1] == 92) {
             self.pos += 1;
-            while self.pos < self.src_len && self.is_ident_part(self.src[self.pos]) { self.pos += 1; }
-            self.cur.write(TK_PRIV_IDENT, start, self.pos - start, line);
+            bool escaped = self.scan_identifier();
+            u32 len = self.pos - start;
+            i64 data = 0;
+            if escaped && self.mod != null && !self.has_error {
+                u32 atom = self.intern_escaped_str(start, len);
+                data = (atom as <i64>) + 1;
+            }
+            self.cur.write(TK_PRIV_IDENT, start, len, line, data);
             self.prev_can_end_expr = true;
             return;
         }
 
-        if self.is_ident_start(c) {
-            while self.pos < self.src_len && self.is_ident_part(self.src[self.pos]) { self.pos += 1; }
+        if self.is_ident_start(c) || c == 92 {
+            bool escaped = self.scan_identifier();
             u32 len = self.pos - start;
+            if escaped && self.mod != null && !self.has_error {
+                u32 atom = self.intern_escaped_str(start, len);
+                i32 token = self.escaped_keyword(atom) ? TK_ESCAPED_WORD : TK_IDENT;
+                if atom == self.atom_arguments { self.arguments_seen += 1; }
+                self.cur.write(token, start, len, line, (atom as <i64>) + 1);
+                self.update_can_end_expr(token);
+                return;
+            }
             i32 kind = TK_IDENT;
             if      self.match_kw(start, len, "let")        { kind = TK_LET; }
             else if self.match_kw(start, len, "const")      { kind = TK_CONST; }
@@ -848,6 +967,8 @@ pub struct Compiler {
             else if self.match_kw(start, len, "debugger")   { kind = TK_DEBUGGER; }
             else if self.match_kw(start, len, "import")     { kind = TK_IMPORT; }
             else if self.match_kw(start, len, "export")     { kind = TK_EXPORT; }
+            else if self.match_kw(start, len, "enum")       { kind = TK_ESCAPED_WORD; }
+            if len == 9 && self.match_kw(start, len, "arguments") { self.arguments_seen += 1; }
             self.cur.write(kind, start, len, line);
             self.update_can_end_expr(kind);
             return;
@@ -1479,7 +1600,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
                     self.prescan_pattern_idents(kind);
                 } else if self.cur.kind == TK_IDENT {
-                    u32 a = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 a = self.current_atom();
                     self.predeclare_binding(a, kind);
                     self.next_token();
                 } else {
@@ -1500,7 +1621,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_DOTDOTDOT {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 a = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 a = self.current_atom();
                         self.predeclare_binding(a, kind);
                         self.next_token();
                     }
@@ -1518,9 +1639,9 @@ pub struct Compiler {
                         self.next_token();
                         self.prescan_pattern_idents(kind);
                     }
-                } else if self.is_prop_name_tok(self.cur.kind) || self.cur.kind == TK_STR || self.cur.kind == TK_INT {
+                } else if self.is_prop_name_tok(self.cur.kind) || self.cur.kind == TK_STR || self.cur.kind == TK_INT || self.cur.kind == TK_FLOAT || self.cur.kind == TK_BIGINT {
                     bool is_id = (self.cur.kind == TK_IDENT);
-                    u32 a = is_id ? self.mod->intern_atom(&self.src[self.cur.start], self.cur.len) : 0xFFFFFFFFu;
+                    u32 a = is_id ? self.current_atom() : 0xFFFFFFFFu;
                     self.next_token();
                     if self.cur.kind == TK_COLON {
                         self.next_token();
@@ -1540,8 +1661,8 @@ pub struct Compiler {
             if self.cur.kind == TK_RBRACE { self.next_token(); }
             return;
         }
-        if self.cur.kind == TK_IDENT {
-            u32 a = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+        if self.binding_identifier(kind == BIND_VAR) {
+            u32 a = self.current_atom();
             self.predeclare_binding(a, kind);
             self.next_token();
         }
@@ -1603,7 +1724,19 @@ pub struct Compiler {
         return strict;
     }
 
-    fn prescan_bindings(bool script, bool body, bool cases = false) {
+    // A label (or case) permits a declaration. A conditional expression's
+    // second arm must keep any named function expression local to itself.
+    fn preceding_token(bool top, u32* conditional) -> i32 {
+        if top && self.cur.kind == TK_QUEST { conditional[0] += 1; }
+        if top && self.cur.kind == TK_COLON {
+            if conditional[0] == 0 { return TK_SEMI; }
+            conditional[0] -= 1;
+        }
+        return self.cur.kind;
+    }
+
+    fn prescan_bindings(bool script, bool body) {
+        u32 before_args = self.arguments_seen;
         if !script && self.cur.kind != TK_LBRACE { return; }
         u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
         if !script { self.fs()->scope_depth += 1; }
@@ -1616,6 +1749,8 @@ pub struct Compiler {
         i32 pdepth = 0;
         i32 kdepth = 0;
         i32 prev_kind = TK_LBRACE;
+        bool control_head = false;
+        u32 conditional_depth = 0;
 
         while bdepth > 0 && self.cur.kind != TK_EOF && !self.has_error {
             if self.cur.kind == TK_BACKTICK {
@@ -1631,13 +1766,18 @@ pub struct Compiler {
                           && prev_kind != TK_PLUS && prev_kind != TK_MINUS && prev_kind != TK_VOID
                           && prev_kind != TK_TYPEOF && prev_kind != TK_NEW && prev_kind != TK_LPAREN
                           && prev_kind != TK_LBRACK && prev_kind != TK_ARROW);
-            bool at_body_top = bdepth == 1 && pdepth == 0 && kdepth == 0 && (can_decl || (cases && prev_kind == TK_COLON));
+            bool single = (prev_kind == TK_RPAREN && control_head) || prev_kind == TK_DO || prev_kind == TK_ELSE;
+            bool at_body_top = bdepth == 1 && pdepth == 0 && kdepth == 0 && !single && can_decl;
+            if pdepth == 0 && self.cur.kind != TK_LPAREN && !(prev_kind == TK_FOR && self.cur.kind == TK_AWAIT) {
+                control_head = self.cur.kind == TK_IF || self.cur.kind == TK_WHILE ||
+                               self.cur.kind == TK_FOR || self.cur.kind == TK_WITH;
+            }
 
             bool async_decl = false;
             if !script && at_body_top && self.is_cur_async() {
                 u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
-                if self.cur.kind == TK_FUNC { async_decl = true; }
+                if self.cur.kind == TK_FUNC && self.cur.line == st2.line { async_decl = true; }
                 else {
                     self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
@@ -1648,13 +1788,13 @@ pub struct Compiler {
                     self.next_token();
                     if self.cur.kind == TK_STAR { self.next_token(); }
                     if self.cur.kind == TK_IDENT {
-                        u32 fa = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 fa = self.current_atom();
                         self.predeclare_binding(fa, BIND_VAR);
                         self.record_hoisted_nested_fn(fn_st, async_decl);
                     }
                     self.pos = fn_sp; self.line = fn_sl; self.cur.copy_from(fn_st); self.prev_can_end_expr = fn_sce;
                 }
-                self.skip_function_decl();
+                self.skip_function_decl(true);
                 prev_kind = TK_RBRACE;
                 continue;
             }
@@ -1663,7 +1803,7 @@ pub struct Compiler {
             if !is_prop && self.cur.kind == TK_CLASS {
                 self.next_token();
                 if at_body_top && self.cur.kind == TK_IDENT {
-                    u32 ca = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 ca = self.current_atom();
                     self.predeclare_binding(ca, BIND_LET);
                     self.next_token();
                 }
@@ -1706,6 +1846,11 @@ pub struct Compiler {
                 continue;
             }
 
+            if at_body_top && !script && !is_prop {
+                u8 resource = self.using_kind();
+                if resource == 2 { self.next_token(); }
+                if resource != 0 { self.cur.kind = TK_CONST; }
+            }
             // Pre-declare `var` (anywhere in this function) and `let`/`const` (at body top)
             if !is_prop && (body && self.cur.kind == TK_VAR || (at_body_top && (self.cur.kind == TK_LET || self.cur.kind == TK_CONST))) {
                 u8 kind = self.cur.kind == TK_CONST ? BIND_CONST : (self.cur.kind == TK_VAR ? BIND_VAR : BIND_LET);
@@ -1713,8 +1858,8 @@ pub struct Compiler {
                 while self.cur.kind != TK_EOF {
                     if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
                         self.prescan_pattern_idents(kind);
-                    } else if self.cur.kind == TK_IDENT {
-                        u32 a = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    } else if self.binding_identifier(kind == BIND_VAR) {
+                        u32 a = self.current_atom();
                         self.predeclare_binding(a, kind);
                         self.next_token();
                     } else {
@@ -1737,8 +1882,18 @@ pub struct Compiler {
             else if self.cur.kind == TK_RPAREN { if pdepth > 0 { pdepth -= 1; } }
             else if self.cur.kind == TK_LBRACK { kdepth += 1; }
             else if self.cur.kind == TK_RBRACK { if kdepth > 0 { kdepth -= 1; } }
-            prev_kind = self.cur.kind;
+            prev_kind = self.preceding_token(bdepth == 1 && pdepth == 0 && kdepth == 0, &conditional_depth);
             self.next_token();
+        }
+
+        // In sloppy functions arguments is a mutable binding. Keep it in a
+        // normal local so a write (also in a pattern) is visible to arrows.
+        if !script && body && before_args != self.arguments_seen && !self.fs()->strict &&
+           !self.fs()->is_arrow && self.fs()->module_slot == 0 && !self.has_error &&
+           self.find_local(self.atom_arguments) < 0 && !self.find_spill_in(self.sp, self.atom_arguments) {
+            u8 reg = self.add_local(self.atom_arguments, false);
+            self.fs()->has_args = true;
+            _ = self.emit(enc_abc(OP_ARGUMENTS, reg, 0, 0));
         }
 
         // Resolve captures only once every binding in this block is known.
@@ -1881,7 +2036,7 @@ pub struct Compiler {
                     self.next_token();
                 }
             } else if self.cur.kind == TK_IDENT {
-                patom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                patom = self.current_atom();
                 self.next_token();
             } else {
                 return false;
@@ -2076,7 +2231,7 @@ pub struct Compiler {
         }
 
         if self.cur.kind == TK_IDENT {
-            u32 pa = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            u32 pa = self.current_atom();
             self.next_token();
             if self.cur.kind == TK_ARROW {
                 self.next_token();
@@ -2108,6 +2263,28 @@ pub struct Compiler {
         return false;
     }
 
+    fn numeric_property_name() -> u32 {
+        if self.cur.kind != TK_BIGINT {
+            char[64] text;
+            u32 n = js_number_text(&text[0], self.cur.kind == TK_INT ? self.cur.ival as <f64> : self.cur.fval);
+            return self.mod->intern_atom((&text[0]) as <const u8*>, n);
+        }
+        XjsMem scratch;
+        scratch.setup(null, null, null, null, 0);
+        BigDigits big;
+        defer big.release(&scratch);
+        if big.parse(&scratch, &self.src[self.cur.start], self.cur.len - 1, true) {
+            usize cap = (big.len as <usize>) * 32 + 2;
+            if let text = scratch.alloc(cap) {
+                defer scratch.free_sized(text, cap);
+                u32 len = big.format(&scratch, 10, text as <u8*>);
+                if len != 0 { return self.mod->intern_atom(text as <const u8*>, len); }
+            }
+        }
+        self.fail("invalid BigInt property name");
+        return 0;
+    }
+
     fn skip_class_group(i32 left, i32 right) {
         if self.cur.kind != left { self.fail("expected class member body"); return; }
         i32 depth = 1;
@@ -2129,7 +2306,7 @@ pub struct Compiler {
             i32 k = self.cur.kind;
             if depth == 0 && (k == TK_SEMI || k == TK_RBRACE) { break; }
             if depth == 0 && can_end && prev_line < self.cur.line &&
-                (self.is_prop_name_tok(k) || k == TK_PRIV_IDENT || k == TK_STR || k == TK_INT) { break; }
+                (self.is_prop_name_tok(k) || k == TK_PRIV_IDENT || k == TK_STR || k == TK_INT || k == TK_FLOAT || k == TK_BIGINT) { break; }
             if k == TK_BACKTICK { self.skip_template_literal(); }
             else if k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK { depth += 1; }
             else if k == TK_RPAREN || k == TK_RBRACE || k == TK_RBRACK {
@@ -2175,19 +2352,17 @@ pub struct Compiler {
             self.skip_class_group(TK_LBRACK, TK_RBRACK);
         } else if self.cur.kind == TK_PRIV_IDENT {
             item->is_priv = true;
-            if self.match_kw(self.cur.start, self.cur.len, "#constructor") { self.fail("invalid private name"); return; }
             item->atom = self.intern_priv_atom(self.cur.start, self.cur.len);
+            if item->atom == self.mod->intern_cstr("#constructor") { self.fail("invalid private name"); return; }
             self.next_token();
         } else if self.cur.kind == TK_STR {
             item->atom = self.intern_escaped_str(self.cur.start, self.cur.len);
             self.next_token();
-        } else if self.cur.kind == TK_INT {
-            char[32] buf;
-            i32 n = snprintf(&buf[0], 32, "%lld", self.cur.ival);
-            item->atom = self.mod->intern_atom((&buf[0]) as <const u8*>, n as <u32>);
+        } else if self.cur.kind == TK_INT || self.cur.kind == TK_FLOAT || self.cur.kind == TK_BIGINT {
+            item->atom = self.numeric_property_name();
             self.next_token();
         } else if self.is_prop_name_tok(self.cur.kind) {
-            item->atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            item->atom = self.current_atom();
             self.next_token();
         } else { self.fail("expected method or field name"); return; }
         if item->is_static && item->atom == self.mod->intern_cstr("prototype") {
@@ -2354,6 +2529,46 @@ pub struct Compiler {
         }
     }
 
+    // A class whose entire body is uninitialized private instance fields
+    // has no lexical read or write of any field. One brand on the receiver
+    // is sufficient to reject initializing the same instance twice. Check
+    // every declared name before coalescing, including escaped duplicates.
+    fn private_field_list(ClassMember* first) -> bool {
+        if self.cur.kind != TK_PRIV_IDENT { return false; }
+        u32 start = self.cur.start; i32 line = self.cur.line;
+        u32 count = 0;
+        while self.cur.kind == TK_PRIV_IDENT && !self.has_error {
+            self.next_token();
+            count += 1;
+            if self.cur.kind != TK_SEMI && self.cur.kind != TK_RBRACE && self.cur.line == self.cur.before { break; }
+            while self.cur.kind == TK_SEMI { self.next_token(); }
+        }
+        bool only = self.cur.kind == TK_RBRACE && count > 1;
+        self.seek_member(start, line);
+        if !only || self.has_error { return false; }
+
+        usize limit = (self.mod->atoms_len as <usize>) + (count as <usize>);
+        void*? raw = calloc((limit + 7) / 8, 1);
+        if raw == null { self.fail("out of memory scanning private fields"); return false; }
+        defer free(raw as <void*>);
+        u8* seen = raw as <u8*>;
+        for (u32 i = 0; i < count && !self.has_error; i++) {
+            u32 key = self.current_atom();
+            if key >= limit || self.match_atom(key, "#constructor") { self.fail("invalid private name"); return false; }
+            u8 bit = (1u << (key & 7)) as <u8>;
+            if (seen[key >> 3] & bit) != 0 { self.fail("duplicate private member"); return false; }
+            seen[key >> 3] |= bit;
+            if i == 0 {
+                ClassMember item;
+                item.atom = key; item.kind = MEMBER_FIELD; item.is_priv = true;
+                *first = item;
+            }
+            self.next_token();
+            while self.cur.kind == TK_SEMI { self.next_token(); }
+        }
+        return !self.has_error;
+    }
+
     fn compile_class_common(bool is_expr, u8 dst_reg) {
         u32 start = self.cur_code_len();
         u32 ctor_proto = 0;
@@ -2361,7 +2576,10 @@ pub struct Compiler {
         u32 cname = self.mod->intern_cstr("");
         bool named = self.cur.kind == TK_IDENT;
         if named {
-            cname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            cname = self.current_atom();
+            if self.escaped_keyword(cname, true) || cname == self.atom_arguments || self.match_atom(cname, "eval") {
+                self.fail("invalid class name"); return;
+            }
             self.next_token();
         } else if !is_expr { self.fail("expected class name"); return; }
         if self.class_priv_depth >= 16 { self.fail("class nesting too deep"); return; }
@@ -2401,6 +2619,11 @@ pub struct Compiler {
         u32 ctor = 0xFFFFFFFFu;
         bool instance_init = false;
         bool static_init = false;
+        if self.private_field_list(&items[0]) {
+            self.declare_private(items, 0);
+            count = 1;
+            instance_init = true;
+        }
         while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
             if self.cur.kind == TK_SEMI { self.next_token(); continue; }
             if count >= 128 { self.fail("too many class members"); return; }
@@ -2539,6 +2762,9 @@ pub struct Compiler {
     }
 
     fn emit_store_ident(u32 name_atom, u8 val_reg) {
+        if self.module_count != 0 && name_atom == self.mod->intern_cstr("@meta") {
+            self.fail("import.meta is not an assignment target"); return;
+        }
         self.check_strict_name(name_atom);
         u8 flags = self.binding_flags(name_atom);
         if (flags & BIND_PENDING) != 0 {
@@ -2582,23 +2808,127 @@ pub struct Compiler {
         _ = self.emit(enc_abx(OP_SET_GLOBAL, val_reg, gidx));
     }
 
-    fn compile_assign_target(u8 val_reg) {
+    // Parse the optional default before emitting a nested binding. Its
+    // initializer supplies the input to the whole inner pattern.
+    fn nested_pattern(u8 value, bool assign, bool is_const, bool rest) {
+        u32 pos = self.cur.start; i32 line = self.cur.line;
+        if self.cur.kind == TK_LBRACK { self.skip_class_group(TK_LBRACK, TK_RBRACK); }
+        else { self.skip_class_group(TK_LBRACE, TK_RBRACE); }
+        if self.cur.kind == TK_ASSIGN {
+            if rest { self.fail("rest cannot have an initializer"); return; }
+            self.next_token();
+            u32 skip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, value, 0));
+            self.compile_assign_into(value);
+            self.patch_jmp(skip, self.cur_code_len());
+        }
+        u32 after = self.pos; i32 al = self.line; Token at; at.copy_from(self.cur); bool ce = self.prev_can_end_expr;
+        self.seek_member(pos, line);
+        if assign { self.compile_assign_pattern(value); }
+        else { self.compile_binding_pattern(value, is_const); }
+        self.pos = after; self.line = al; self.cur.copy_from(at); self.prev_can_end_expr = ce;
+    }
+
+    fn pattern_default(u8 value, u32 name, bool rest) {
+        if self.cur.kind != TK_ASSIGN { return; }
+        if rest { self.fail("rest cannot have an initializer"); return; }
+        self.next_token();
+        u32 skip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, value, 0));
+        if name == 0xFFFFFFFFu { self.compile_assign_into(value); }
+        else { self.compile_named_assign(value, name); }
+        self.patch_jmp(skip, self.cur_code_len());
+    }
+
+    fn array_pattern(u8 src, bool assign, bool is_const) {
+        self.next_token();
+        // The iterator window and completion record survive nested patterns,
+        // default initializers, suspension, and abrupt assignments.
+        u8 mark = self.fs()->reg_top;
+        u8 iter = self.alloc_reg();
+        _ = self.alloc_reg(); // next
+        _ = self.alloc_reg(); // protocol
+        u8 done = self.alloc_reg();
+        _ = self.alloc_reg(); // result
+        _ = self.alloc_reg(); // result.done
+        u8 completion = self.alloc_reg();
+        u8 mode = self.alloc_reg();
+        if self.has_error { return; }
+        _ = self.emit(enc_abc(OP_ITER_OPEN, iter, src, 0));
+        _ = self.emit(enc_abc(OP_LOAD_PRIM, done, 2, 0));
+        u32 cleanup = self.emit(enc_asbx(OP_FINALLY_PUSH, completion, 0));
+        self.fs()->handler_depth += 1;
+        if self.fs()->handler_depth > 64 { self.fail("too many nested handlers"); return; }
+        while self.cur.kind != TK_RBRACK && self.cur.kind != TK_EOF && !self.has_error {
+            if self.cur.kind == TK_COMMA {
+                _ = self.emit(enc_abc(OP_ITER_TAKE, completion, iter, 1));
+                self.next_token();
+                continue;
+            }
+            bool rest = self.cur.kind == TK_DOTDOTDOT;
+            if rest { self.next_token(); }
+            u8 take = rest ? 2 : 0;
+            if assign {
+                u8 value = self.alloc_reg();
+                self.compile_assign_target(value, iter, take);
+                self.free_regs_to(value);
+            } else if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
+                u8 value = self.alloc_reg();
+                _ = self.emit(enc_abc(OP_ITER_TAKE, value, iter, take));
+                self.nested_pattern(value, false, is_const, rest);
+                self.free_regs_to(value);
+            } else {
+                if self.cur.kind != TK_IDENT { self.fail("expected array binding"); return; }
+                u32 atom = self.current_atom();
+                self.next_token();
+                u8 value = self.pattern_tmp(atom, is_const);
+                _ = self.emit(enc_abc(OP_ITER_TAKE, value, iter, take));
+                self.pattern_default(value, atom, rest);
+                self.init_pattern(atom, value);
+            }
+            if rest || self.cur.kind != TK_COMMA { break; }
+            self.next_token();
+        }
+        self.expect(TK_RBRACK, "expected ']' after array pattern");
+        _ = self.emit(enc_abc(OP_TRY_POP, 0, 0, 0));
+        self.fs()->handler_depth -= 1;
+        _ = self.emit(enc_asbx(OP_LOADI, mode, 0));
+        self.patch_jmp(cleanup, self.cur_code_len());
+        u32 skip = self.emit(enc_asbx(OP_JMP_TRUE, done, 0));
+        _ = self.emit(enc_abc(OP_ITER_CLOSE, iter, mode, 0));
+        self.patch_jmp(skip, self.cur_code_len());
+        _ = self.emit(enc_abc(OP_FINALLY_END, completion, 0, 0));
+        self.free_regs_to(mark);
+    }
+
+    // Assignment references (including their computed keys) are evaluated
+    // before taking the next value. A nested pattern consumes the value first.
+    fn assign_value(u8 val, u8 src, u8 operand, u8 op, u32 name) {
+        if src != 255 { _ = self.emit(enc_abc(op, val, src, operand)); }
+        self.pattern_default(val, name, op == OP_OBJ_REST || (op == OP_ITER_TAKE && operand == 2));
+    }
+
+    fn compile_assign_target(u8 val_reg, u8 src = 255, u8 operand = 0, u8 op = OP_ITER_TAKE) {
         if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
-            self.compile_assign_pattern(val_reg);
-            return;
+            // An object/array literal followed by a member access forms a
+            // reference, evaluated before the corresponding iterator step.
+            u32 pos = self.cur.start; i32 line = self.cur.line;
+            if self.cur.kind == TK_LBRACK { self.skip_class_group(TK_LBRACK, TK_RBRACK); }
+            else { self.skip_class_group(TK_LBRACE, TK_RBRACE); }
+            bool member = self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK;
+            self.seek_member(pos, line);
+            if !member {
+                if op == OP_OBJ_REST { self.fail("invalid rest assignment target"); return; }
+                if src != 255 { _ = self.emit(enc_abc(op, val_reg, src, operand)); }
+                self.nested_pattern(val_reg, true, false, op == OP_ITER_TAKE && operand == 2);
+                return;
+            }
         }
         // Check plain identifier vs member expression `obj.prop` / `obj[k]`
         u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
         if self.cur.kind == TK_IDENT {
-            u32 vatom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            u32 vatom = self.current_atom();
             self.next_token();
-            if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
-                if self.cur.kind == TK_ASSIGN {
-                    self.next_token();
-                    u32 js = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, val_reg, 0));
-                    self.compile_assign_into(val_reg);
-                    self.patch_jmp(js, self.cur_code_len());
-                }
+            if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN {
+                self.assign_value(val_reg, src, operand, op, vatom);
                 self.emit_store_ident(vatom, val_reg);
                 return;
             }
@@ -2607,6 +2937,9 @@ pub struct Compiler {
         u8 mark = self.fs()->reg_top;
         u8 obj_r = self.alloc_reg();
         self.compile_primary_into(obj_r);
+        while self.cur.kind == TK_LPAREN && !self.has_error {
+            self.compile_call_args_or_spread(obj_r, 0xFF, false, false, obj_r);
+        }
         while self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK {
             if self.cur.kind == TK_DOT {
                 self.next_token();
@@ -2614,27 +2947,17 @@ pub struct Compiler {
                     u32 patom = self.intern_priv_atom(self.cur.start, self.cur.len);
                     self.next_token();
                     if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
-                        if self.cur.kind == TK_ASSIGN {
-                            self.next_token();
-                            u32 js = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, val_reg, 0));
-                            self.compile_assign_into(val_reg);
-                            self.patch_jmp(js, self.cur_code_len());
-                        }
+                        self.assign_value(val_reg, src, operand, op, 0xFFFFFFFFu);
                         self.emit_private(OP_PRIV_WRITE, obj_r, val_reg, patom);
                         self.free_regs_to(mark);
                         return;
                     }
                     self.emit_private(OP_PRIV_READ, obj_r, obj_r, patom);
                 } else if self.is_prop_name_tok(self.cur.kind) {
-                    u32 patom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 patom = self.current_atom();
                     self.next_token();
                     if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
-                        if self.cur.kind == TK_ASSIGN {
-                            self.next_token();
-                            u32 js = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, val_reg, 0));
-                            self.compile_assign_into(val_reg);
-                            self.patch_jmp(js, self.cur_code_len());
-                        }
+                        self.assign_value(val_reg, src, operand, op, 0xFFFFFFFFu);
                         self.emit_set_prop_atom(obj_r, val_reg, patom);
                         self.free_regs_to(mark);
                         return;
@@ -2647,12 +2970,7 @@ pub struct Compiler {
                 self.compile_expr_into(kr);
                 self.expect(TK_RBRACK, "expected ']'");
                 if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
-                    if self.cur.kind == TK_ASSIGN {
-                        self.next_token();
-                        u32 js = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, val_reg, 0));
-                        self.compile_assign_into(val_reg);
-                        self.patch_jmp(js, self.cur_code_len());
-                    }
+                    self.assign_value(val_reg, src, operand, op, 0xFFFFFFFFu);
                     _ = self.emit(enc_abc(OP_SET_ELEM, obj_r, kr, val_reg));
                     self.free_regs_to(mark);
                     return;
@@ -2664,68 +2982,112 @@ pub struct Compiler {
         self.fail("invalid destructuring assignment target");
     }
 
-    // Assign destructuring pattern `[a, b] = src_reg` or `{a, b: c} = src_reg` (to existing vars or members!)
-    fn compile_assign_pattern(u8 src_reg) {
-        if self.cur.kind == TK_LBRACK {
-            self.next_token();
-            u8 idx = 0;
-            while self.cur.kind != TK_RBRACK && self.cur.kind != TK_EOF && !self.has_error {
-                if self.cur.kind == TK_COMMA { idx += 1; self.next_token(); continue; }
-                if self.cur.kind == TK_DOTDOTDOT {
-                    self.next_token();
-                    u8 mark = self.fs()->reg_top;
-                    u8 tmp = self.alloc_reg();
-                    _ = self.emit(enc_abc(OP_ARR_SLICE_FROM, tmp, src_reg, idx));
-                    self.compile_assign_target(tmp);
-                    self.free_regs_to(mark);
-                    break;
-                }
-                u8 mark = self.fs()->reg_top;
-                u8 ireg = self.alloc_reg();
-                u8 vreg = self.alloc_reg();
-                _ = self.emit(enc_asbx(OP_LOADI, ireg, idx as <i32>));
-                _ = self.emit(enc_abc(OP_GET_ELEM, vreg, src_reg, ireg));
-                self.compile_assign_target(vreg);
-                self.free_regs_to(mark);
-                idx += 1;
-                if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
-            }
-            self.expect(TK_RBRACK, "expected ']'");
-            return;
-        }
-        if self.cur.kind == TK_LBRACE {
-            self.next_token();
-            while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
-                if !self.is_prop_name_tok(self.cur.kind) && self.cur.kind != TK_STR {
-                    self.fail("expected key in object destructuring assignment"); return;
-                }
-                u32 katom = self.cur.kind == TK_STR
-                    ? self.intern_escaped_str(self.cur.start, self.cur.len)
-                    : self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                u32 vatom = katom;
+    // Allocate the exclusion list only for object patterns with rest.
+    fn object_pattern_has_rest() -> bool {
+        u32 pos = self.cur.start; i32 line = self.cur.line;
+        self.next_token();
+        while !self.has_error && self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF {
+            if self.cur.kind == TK_DOTDOTDOT { break; }
+            if self.cur.kind == TK_LBRACK { self.skip_class_group(TK_LBRACK, TK_RBRACK); }
+            else if self.cur.kind == TK_LBRACE { self.skip_class_group(TK_LBRACE, TK_RBRACE); }
+            else if self.cur.kind == TK_LPAREN { self.skip_class_group(TK_LPAREN, TK_RPAREN); }
+            else {
+                if self.cur.kind == TK_BACKTICK { self.skip_template_literal(); }
                 self.next_token();
-                u8 mark = self.fs()->reg_top;
-                u8 vreg = self.alloc_reg();
-                self.emit_get_prop_atom(vreg, src_reg, katom);
-                if self.cur.kind == TK_COLON {
-                    self.next_token();
-                    self.compile_assign_target(vreg);
-                    self.free_regs_to(mark);
-                    if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
-                    continue;
-                }
-                if self.cur.kind == TK_ASSIGN {
-                    self.next_token();
-                    u32 js = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, vreg, 0));
-                    self.compile_assign_into(vreg);
-                    self.patch_jmp(js, self.cur_code_len());
-                }
-                self.emit_store_ident(vatom, vreg);
-                self.free_regs_to(mark);
-                if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
             }
-            self.expect(TK_RBRACE, "expected '}'");
         }
+        bool rest = self.cur.kind == TK_DOTDOTDOT;
+        self.seek_member(pos, line);
+        return rest;
+    }
+
+    fn object_pattern(u8 src, bool assign, bool is_const) {
+        _ = self.emit(enc_abc(OP_REQUIRE_OBJECT, src, 0, 0));
+        u8 base = self.fs()->reg_top;
+        u8 exclude = 255;
+        if self.object_pattern_has_rest() {
+            exclude = self.alloc_reg();
+            _ = self.emit(enc_abc(OP_NEW_ARR, exclude, 4, 0));
+        }
+        self.next_token();
+        while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
+            u8 mark = self.fs()->reg_top;
+            if self.cur.kind == TK_DOTDOTDOT {
+                self.next_token();
+                if exclude == 255 { self.fail("invalid rest property"); return; }
+                if assign {
+                    u8 dest = self.alloc_reg();
+                    self.compile_assign_target(dest, src, exclude, OP_OBJ_REST);
+                } else {
+                    if self.cur.kind != TK_IDENT { self.fail("expected rest binding"); return; }
+                    u32 atom = self.current_atom();
+                    self.next_token();
+                    u8 dest = self.pattern_tmp(atom, is_const);
+                    _ = self.emit(enc_abc(OP_OBJ_REST, dest, src, exclude));
+                    self.init_pattern(atom, dest);
+                }
+                break;
+            }
+            bool shorthand = self.binding_identifier(false);
+            u32 name = 0xFFFFFFFFu;
+            u8 key = 255;
+            if self.cur.kind == TK_LBRACK {
+                self.next_token();
+                key = self.alloc_reg();
+                self.compile_assign_into(key);
+                self.expect(TK_RBRACK, "expected ']' in property name");
+                _ = self.emit(enc_abc(OP_TO_KEY, key, key, 0));
+            } else {
+                if self.cur.kind == TK_STR {
+                    name = self.intern_escaped_str(self.cur.start, self.cur.len);
+                } else if self.cur.kind == TK_INT || self.cur.kind == TK_FLOAT || self.cur.kind == TK_BIGINT {
+                    name = self.numeric_property_name();
+                } else if self.is_prop_name_tok(self.cur.kind) {
+                    name = self.current_atom();
+                } else { self.fail("expected property name in object pattern"); return; }
+                self.next_token();
+                if exclude != 255 || (assign && self.cur.kind == TK_COLON) {
+                    key = self.alloc_reg();
+                    _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(name))));
+                }
+            }
+            if exclude != 255 { _ = self.emit(enc_abc(OP_ARR_PUSH, exclude, key, 0)); }
+            bool named = self.cur.kind == TK_COLON;
+            if named { self.next_token(); }
+            else if !shorthand { self.fail("expected ':' in object pattern"); return; }
+
+            if named && assign {
+                u8 dest = self.alloc_reg();
+                self.compile_assign_target(dest, src, key, OP_GET_ELEM);
+            } else {
+                bool nested = named && (self.cur.kind == TK_LBRACE || self.cur.kind == TK_LBRACK);
+                u32 target = name;
+                if named && !nested {
+                    if self.cur.kind != TK_IDENT { self.fail("expected binding identifier"); return; }
+                    target = self.current_atom();
+                    self.next_token();
+                }
+                u8 dest = (assign || nested) ? self.alloc_reg() : self.pattern_tmp(target, is_const);
+                if key == 255 { self.emit_get_prop_atom(dest, src, name); }
+                else { _ = self.emit(enc_abc(OP_GET_ELEM, dest, src, key)); }
+                if nested { self.nested_pattern(dest, false, is_const, false); }
+                else {
+                    self.pattern_default(dest, target, false);
+                    if assign { self.emit_store_ident(target, dest); }
+                    else { self.init_pattern(target, dest); }
+                }
+            }
+            self.free_regs_to(mark);
+            if self.cur.kind != TK_COMMA { break; }
+            self.next_token();
+        }
+        self.expect(TK_RBRACE, "expected '}' after object pattern");
+        self.free_regs_to(base);
+    }
+
+    fn compile_assign_pattern(u8 src_reg) {
+        if self.cur.kind == TK_LBRACK { self.array_pattern(src_reg, true, false); }
+        else { self.object_pattern(src_reg, true, false); }
     }
 
     fn try_compile_destructure_assign(u8 dst) -> bool {
@@ -2855,6 +3217,7 @@ pub struct Compiler {
     }
 
     fn compile_assign_into(u8 dst) {
+        if self.cur.kind == TK_LET && !self.fs()->strict { self.cur.kind = TK_IDENT; }
         if self.cur.kind == TK_YIELD {
             if self.fs()->in_params { self.fail("yield in formal parameters"); return; }
             if !self.fs()->is_generator || !self.fs()->in_body { self.fail("yield outside generator body"); return; }
@@ -2887,7 +3250,7 @@ pub struct Compiler {
         u32 save_pos = self.pos; i32 save_line = self.line; Token save_tok; save_tok.copy_from(self.cur); bool save_ce = self.prev_can_end_expr;
 
         if self.cur.kind == TK_IDENT {
-            u32 name_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            u32 name_atom = self.current_atom();
             self.next_token();
             i32 op = self.cur.kind;
             if self.is_assign_op(op) {
@@ -3233,6 +3596,7 @@ pub struct Compiler {
     }
 
     fn compile_unary_into(u8 dst) {
+        if self.cur.kind == TK_LET && !self.fs()->strict { self.cur.kind = TK_IDENT; }
         if self.cur.kind == TK_AWAIT {
             if self.fs()->class_initializer { self.fail("await in class initializer"); return; }
             self.note_await();
@@ -3273,7 +3637,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_DOT {
                     self.next_token();
                     if !self.is_prop_name_tok(self.cur.kind) { self.fail("expected property name after '.'"); return; }
-                    u32 patom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 patom = self.current_atom();
                     self.next_token();
                     if self.cur.kind == TK_LPAREN {
                         self.next_token();
@@ -3329,13 +3693,13 @@ pub struct Compiler {
             self.next_token();
             if self.cur.kind == TK_IDENT {
                 u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
-                u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                u32 atom = self.current_atom();
                 self.next_token();
                 if self.cur.kind != TK_DOT && self.cur.kind != TK_QUEST_DOT && self.cur.kind != TK_LBRACK && self.cur.kind != TK_LPAREN {
                     if self.binding_flags(atom) == 0 && self.find_hoisted_fn(atom) < 0
                         && (self.is_eval_mode || (atom != ATOM_ERROR && atom != ATOM_TYPEERROR && atom != ATOM_RANGEERROR
                         && atom != self.atom_print && atom != self.atom_native_inc && atom != self.atom_queueMicrotask))
-                        && (atom != self.atom_arguments || self.scopes[self.arguments_owner() as <u32>].ptr->module_slot != 0) {
+                        && (atom != self.atom_arguments || self.scopes[self.arguments_owner() as <u32>].ptr->proto_idx == self.mod->entry_proto || self.scopes[self.arguments_owner() as <u32>].ptr->module_slot != 0) {
                         u16 gidx = self.mod->intern_global(atom);
                         _ = self.emit(enc_abx(OP_GET_GLOBAL_SAFE, dst, gidx));
                         _ = self.emit(enc_abc(OP_TYPEOF, dst, dst, 0));
@@ -3363,7 +3727,7 @@ pub struct Compiler {
                 return;
             }
             if self.cur.kind == TK_IDENT {
-                u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                u32 atom = self.current_atom();
                 u32 sp_n = self.pos; i32 sl_n = self.line; Token st_n; st_n.copy_from(self.cur); bool sce_n = self.prev_can_end_expr;
                 self.next_token();
                 bool followed_by_paren = (self.cur.kind == TK_LPAREN);
@@ -3461,7 +3825,7 @@ pub struct Compiler {
                         self.next_token();
                         self.emit_private(OP_PRIV_READ, call_base, call_base, patom);
                     } else if self.is_prop_name_tok(self.cur.kind) {
-                        u32 patom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 patom = self.current_atom();
                         self.next_token();
                         self.emit_get_prop_atom(call_base, call_base, patom);
                     } else {
@@ -3526,7 +3890,7 @@ pub struct Compiler {
             // Fast path for plain identifier `++i`, plus full member support `++state.index`, `++a[i]`, `++this.#n`
             if self.cur.kind == TK_IDENT {
                 u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
-                u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                u32 atom = self.current_atom();
                 self.next_token();
                 if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
                     self.emit_update_ident(atom, dst, delta, true);
@@ -3553,7 +3917,7 @@ pub struct Compiler {
                         }
                         self.emit_private(OP_PRIV_READ, obj_r, obj_r, patom);
                     } else if self.is_prop_name_tok(self.cur.kind) {
-                        u32 patom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 patom = self.current_atom();
                         self.next_token();
                         if self.cur.kind != TK_DOT && self.cur.kind != TK_LBRACK {
                             self.emit_get_prop_atom(dst, obj_r, patom);
@@ -3687,7 +4051,7 @@ pub struct Compiler {
                     self.expect(TK_RBRACK, "expected ']' after super[expr]");
                 } else {
                     if !self.is_prop_name_tok(self.cur.kind) { self.fail("expected property after super."); return; }
-                    u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 atom = self.current_atom();
                     self.next_token();
                     if !self.fs()->static_method && !self.fs()->is_arrow { ic = self.alloc_ic(atom); }
                     if ic == 255 {
@@ -3718,7 +4082,7 @@ pub struct Compiler {
         }
 
         if self.cur.kind == TK_IDENT {
-            u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            u32 atom = self.current_atom();
             u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
             self.next_token();
 
@@ -3768,7 +4132,7 @@ pub struct Compiler {
                 if atom == self.atom_Math {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 m_atom = self.current_atom();
                         u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
@@ -3796,7 +4160,7 @@ pub struct Compiler {
                 } else if atom == self.atom_JSON {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 m_atom = self.current_atom();
                         u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
@@ -3811,7 +4175,7 @@ pub struct Compiler {
                 } else if atom == self.atom_Object {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 m_atom = self.current_atom();
                         u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
@@ -3826,7 +4190,7 @@ pub struct Compiler {
                 } else if atom == self.atom_Array {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 m_atom = self.current_atom();
                         u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
@@ -3844,7 +4208,7 @@ pub struct Compiler {
                 } else if atom == self.atom_Promise {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 m_atom = self.current_atom();
                         u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
@@ -3862,7 +4226,7 @@ pub struct Compiler {
                 } else if atom == self.atom_console {
                     self.next_token();
                     if self.cur.kind == TK_IDENT {
-                        u32 m_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 m_atom = self.current_atom();
                         u32 spm = self.pos; i32 slm = self.line; Token stm; stm.copy_from(self.cur); bool scem = self.prev_can_end_expr;
                         self.next_token();
                         bool is_call = (self.cur.kind == TK_LPAREN);
@@ -3877,7 +4241,7 @@ pub struct Compiler {
                 }
             }
 
-            if self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS {
+            if (self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS) && self.cur.before == self.cur.line {
                 i8 delta = self.cur.kind == TK_PLUSPLUS ? 1 : -1;
                 self.next_token();
                 self.emit_update_ident(atom, dst, delta, false);
@@ -3926,7 +4290,7 @@ pub struct Compiler {
                         self.free_regs_to(mark);
                         continue;
                     }
-                    if self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS {
+                    if (self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS) && self.cur.before == self.cur.line {
                         i8 delta = self.cur.kind == TK_PLUSPLUS ? 1 : -1;
                         self.next_token();
                         u8 mark = self.fs()->reg_top;
@@ -3975,7 +4339,7 @@ pub struct Compiler {
                     self.fail("expected property name after '.'");
                     return;
                 }
-                u32 prop_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                u32 prop_atom = self.current_atom();
                 self.next_token();
 
                 if (prop_atom == self.atom_length || prop_atom == self.atom_byteLength || prop_atom == self.atom_size)
@@ -4032,7 +4396,7 @@ pub struct Compiler {
                 }
 
                 // Postfix property ++/--: `this.count++`
-                if self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS {
+                if (self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS) && self.cur.before == self.cur.line {
                     i8 delta = self.cur.kind == TK_PLUSPLUS ? 1 : -1;
                     self.next_token();
                     u8 mark = self.fs()->reg_top;
@@ -4105,7 +4469,7 @@ pub struct Compiler {
                     continue;
                 }
 
-                if self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS {
+                if (self.cur.kind == TK_PLUSPLUS || self.cur.kind == TK_MINUSMINUS) && self.cur.before == self.cur.line {
                     i8 delta = self.cur.kind == TK_PLUSPLUS ? 1 : -1;
                     self.next_token();
                     u8 cur_v = self.alloc_reg(); u8 nxt_v = self.alloc_reg();
@@ -4357,7 +4721,8 @@ pub struct Compiler {
                     explicit = true; break;
                 }
             }
-            if !explicit {
+            if !explicit && (self.scopes[owner as <u32>].ptr->proto_idx != self.mod->entry_proto ||
+               (self.is_eval_mode && self.mod->find_global(atom) < 0)) {
                 self.scopes[owner as <u32>].ptr->has_args = true;
                 self.emit_context(OP_ARGUMENTS, dst);
                 return;
@@ -4520,7 +4885,7 @@ pub struct Compiler {
                         if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
                         u32 fname = self.mod->intern_cstr("");
                         if self.cur.kind == TK_IDENT {
-                            fname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                            fname = self.current_atom();
                             self.next_token();
                         }
                         self.expect(TK_LPAREN, "expected '(' in async function expression");
@@ -4532,7 +4897,7 @@ pub struct Compiler {
                     }
                     self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
                 }
-                u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                u32 atom = self.current_atom();
                 bool contextual = self.is_cur_kw("yield");
                 i32 prev_line = self.cur.line;
                 self.next_token();
@@ -4549,7 +4914,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
                 u32 fname = self.mod->intern_cstr("");
                 if self.cur.kind == TK_IDENT {
-                    fname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    fname = self.current_atom();
                     self.next_token();
                 }
                 self.expect(TK_LPAREN, "expected '(' in function expression");
@@ -4617,17 +4982,12 @@ pub struct Compiler {
                     } else if self.cur.kind == TK_STR {
                         katom = self.intern_escaped_str(self.cur.start, self.cur.len);
                         self.next_token();
-                    } else if self.cur.kind == TK_INT {
-                        char[32] nbuf;
-                        i32 nlen = snprintf(&nbuf[0], 32, "%lld", self.cur.ival);
-                        katom = self.mod->intern_atom((&nbuf[0]) as <const u8*>, nlen as <u32>);
-                        self.next_token();
-                    } else if self.cur.kind == TK_FLOAT {
-                        katom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    } else if self.cur.kind == TK_INT || self.cur.kind == TK_FLOAT || self.cur.kind == TK_BIGINT {
+                        katom = self.numeric_property_name();
                         self.next_token();
                     } else if self.is_prop_name_tok(self.cur.kind) {
-                        is_ident_key = true;
-                        katom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        katom = self.current_atom();
+                        is_ident_key = self.binding_identifier(true) && !self.escaped_keyword(katom);
                         self.next_token();
                     } else {
                         self.fail("expected property key in object literal"); return;
@@ -4749,13 +5109,119 @@ pub struct Compiler {
         self.compile_scanned_block();
     }
 
+    fn binding_identifier(bool allow_let) -> bool {
+        if self.cur.kind == TK_LET { return allow_let && !self.fs()->strict; }
+        if self.cur.kind == TK_AWAIT {
+            return !self.fs()->is_async && !self.fs()->class_initializer && self.module_count == 0;
+        }
+        return self.cur.kind == TK_IDENT;
+    }
+
+    // Read the contextual declaration without consuming an identifier named
+    // using, including across a line terminator or in an ordinary call.
+    fn using_kind(bool loop = false) -> u8 {
+        if self.cur.kind != TK_AWAIT && !self.is_cur_kw("using") { return 0; }
+        u32 pos = self.pos; i32 line = self.line; Token tok; tok.copy_from(self.cur); bool ce = self.prev_can_end_expr;
+        u8 kind = 0;
+        if tok.kind == TK_AWAIT { self.next_token(); }
+        if self.is_cur_kw("using") && self.cur.line == tok.line {
+            self.next_token();
+            if self.cur.line == tok.line && self.binding_identifier(false) {
+                kind = tok.kind == TK_AWAIT ? 2 : 1;
+                // for (using of expr) iterates into an existing identifier,
+                // while for (using of = expr; ...) declares a resource.
+                if loop && kind == 1 && self.is_cur_kw("of") {
+                    self.next_token();
+                    if self.cur.kind != TK_ASSIGN { kind = 0; }
+                }
+            }
+        }
+        self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
+        return kind;
+    }
+
+    fn using_head(u8 kind) {
+        if kind == 2 {
+            if !self.fs()->is_async && self.fs()->module_slot == 0 { self.fail("await using outside async function"); return; }
+            self.note_await();
+            self.next_token();
+        }
+        self.next_token();
+    }
+
+    fn using_slots() -> u8 {
+        u8 resource = self.add_local(0xFFFFFFFFu, true);
+        _ = self.add_local(0xFFFFFFFFu, true); // cached dispose method
+        _ = self.add_local(0xFFFFFFFFu, true); // async method vs sync fallback
+        _ = self.add_local(0xFFFFFFFFu, true); // completion value
+        _ = self.add_local(0xFFFFFFFFu, true); // completion kind
+        return resource;
+    }
+
+    fn begin_using(u8 resource, u8 src, u8 kind) {
+        if self.has_error { return; }
+        if self.fs()->handler_depth >= 64 { self.fail("too many nested handlers"); return; }
+        _ = self.emit(enc_abc(OP_USING, resource, src, kind));
+        u32 pc = self.emit(enc_asbx(OP_FINALLY_PUSH, resource + 3, 0));
+        self.fs()->resource_handlers[self.fs()->handler_depth] = pc;
+        self.fs()->handler_depth += 1;
+    }
+
+    fn using_declaration(u8 kind, bool loop = false) {
+        self.using_head(kind);
+        if loop { self.prescan_loop_bindings(BIND_CONST); }
+        while !self.has_error {
+            if !self.binding_identifier(false) { self.fail("expected a resource binding"); return; }
+            u32 name = self.current_atom();
+            self.next_token();
+            self.expect(TK_ASSIGN, "missing resource initializer");
+            u8 resource = self.using_slots();
+            self.compile_named_assign(resource, name);
+            self.begin_using(resource, resource, kind);
+            self.emit_store_raw(name, resource);
+            self.finish_binding(name);
+            if self.cur.kind != TK_COMMA { break; }
+            self.next_token();
+        }
+        if !loop { self.finish_statement(); }
+    }
+
+    // Nested finally handlers unwind resources in reverse declaration order
+    // on normal exit, return, throw, break, continue and generator close.
+    fn end_resources(u8 outer) {
+        while self.fs()->handler_depth > outer && !self.has_error {
+            self.fs()->handler_depth -= 1;
+            u32 pc = self.fs()->resource_handlers[self.fs()->handler_depth];
+            u32 init = self.fs()->code_buf[pc - 1];
+            u8 resource = dec_a(init);
+            u8 result = self.alloc_reg();
+            _ = self.emit(enc_abc(OP_TRY_POP, 0, 0, 0));
+            _ = self.emit(enc_asbx(OP_LOADI, resource + 4, 0));
+            self.patch_jmp(pc, self.cur_code_len());
+            u32 catch_pc = self.emit(enc_asbx(OP_TRY_PUSH, result, 0));
+            _ = self.emit(enc_abc(OP_DISPOSE, result, resource, 0));
+            if dec_c(init) == 2 { _ = self.emit(enc_abc(OP_AWAIT, result, result, 0)); }
+            _ = self.emit(enc_abc(OP_TRY_POP, 0, 0, 0));
+            u32 skip = self.emit(enc_asbx(OP_JMP, 0, 0));
+            self.patch_jmp(catch_pc, self.cur_code_len());
+            _ = self.emit(enc_abc(OP_SUPPRESS, resource + 3, result, 0));
+            self.patch_jmp(skip, self.cur_code_len());
+            _ = self.emit(enc_abc(OP_FINALLY_END, resource + 3, 0, 0));
+            self.free_regs_to(result);
+        }
+    }
+
     fn compile_scanned_block() {
         self.expect(TK_LBRACE, "expected '{'");
         self.fs()->scope_depth += 1;
+        u8 outer = self.fs()->handler_depth;
         while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
-            self.compile_stmt();
+            u8 resource = self.using_kind();
+            if resource != 0 { self.using_declaration(resource); }
+            else { self.compile_stmt(); }
         }
         self.expect(TK_RBRACE, "expected '}'");
+        self.end_resources(outer);
         self.pop_scope_locals();
         self.fs()->scope_depth -= 1;
     }
@@ -4860,14 +5326,18 @@ pub struct Compiler {
             self.fs()->handler_depth -= 1;
             u32 jmp_over_catch = self.emit(enc_asbx(OP_JMP, 0, 0));
             self.patch_jmp(try_ins, self.cur_code_len());
+            self.clear_completion();
             self.next_token();
             self.fs()->scope_depth += 1;
             if self.cur.kind == TK_LPAREN {
                 self.next_token();
                 if self.cur.kind == TK_LBRACE || self.cur.kind == TK_LBRACK {
+                    u32 pat_pos = self.cur.start; i32 pat_line = self.cur.line;
+                    self.prescan_pattern_idents(BIND_LET);
+                    self.seek_member(pat_pos, pat_line);
                     self.compile_binding_pattern(err_reg, false);
                 } else if self.cur.kind == TK_IDENT {
-                    u32 eatom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 eatom = self.current_atom();
                     self.next_token();
                     u8 lreg = self.add_local(eatom, false);
                     if lreg != err_reg { _ = self.emit(enc_abc(OP_MOV, lreg, err_reg, 0)); }
@@ -4887,7 +5357,13 @@ pub struct Compiler {
             self.fs()->handler_depth -= 1;
             _ = self.emit(enc_asbx(OP_LOADI, err_reg + 1, 0));
             self.patch_jmp(final_ins, self.cur_code_len());
+            u8 saved = self.fs()->eval_result;
+            if saved != 255 {
+                self.fs()->eval_result = self.add_local(0xFFFFFFFFu, false);
+                self.clear_completion();
+            }
             self.compile_block();
+            self.fs()->eval_result = saved;
             _ = self.emit(enc_abc(OP_FINALLY_END, err_reg, 0, 0));
         }
         self.pop_scope_locals();
@@ -4903,7 +5379,7 @@ pub struct Compiler {
         u8 disc_reg = self.alloc_reg();
         self.compile_expr_into(disc_reg);
         self.expect(TK_RPAREN, "expected ')' after switch expr");
-        self.prescan_bindings(false, false, true);
+        self.prescan_bindings(false, false);
         // A later case may run without executing an earlier declaration.
         for (u32 i = 0; i < self.fs()->local_count; i++) {
             LocalVar* v = &self.fs()->locals[i];
@@ -4983,146 +5459,25 @@ pub struct Compiler {
     }
 
     fn compile_binding_pattern(u8 src_reg, bool is_const) {
-        if self.cur.kind == TK_LBRACK {
-            self.next_token();
-            u8 idx = 0;
-            while self.cur.kind != TK_RBRACK && self.cur.kind != TK_EOF && !self.has_error {
-                if self.cur.kind == TK_COMMA {
-                    idx += 1;
-                    self.next_token();
-                    continue;
-                }
-                if self.cur.kind == TK_DOTDOTDOT {
-                    self.next_token();
-                    if self.cur.kind != TK_IDENT { self.fail("expected rest identifier"); return; }
-                    u32 ratom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                    self.next_token();
-                    u8 lreg = self.pattern_tmp(ratom, is_const);
-                    _ = self.emit(enc_abc(OP_ARR_SLICE_FROM, lreg, src_reg, idx));
-                    self.init_pattern(ratom, lreg);
-                    break;
-                }
-                if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
-                    u8 tmp = self.add_local(0xFFFFFFFFu, true);
-                    u8 mark = self.fs()->reg_top;
-                    u8 ireg = self.alloc_reg();
-                    _ = self.emit(enc_asbx(OP_LOADI, ireg, idx as <i32>));
-                    _ = self.emit(enc_abc(OP_GET_ELEM, tmp, src_reg, ireg));
-                    self.free_regs_to(mark);
-                    self.compile_binding_pattern(tmp, is_const);
-                    if self.cur.kind == TK_ASSIGN {
-                        self.next_token();
-                        u8 dmark = self.fs()->reg_top;
-                        u8 dr = self.alloc_reg();
-                        self.compile_assign_into(dr);
-                        self.free_regs_to(dmark);
-                    }
-                    idx += 1;
-                    if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
-                    continue;
-                }
-                if self.cur.kind != TK_IDENT { self.fail("expected identifier in array destructuring"); return; }
-                u32 vatom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                self.next_token();
-                u8 lreg = self.pattern_tmp(vatom, is_const);
-                u8 mark = self.fs()->reg_top;
-                u8 ireg = self.alloc_reg();
-                _ = self.emit(enc_asbx(OP_LOADI, ireg, idx as <i32>));
-                _ = self.emit(enc_abc(OP_GET_ELEM, lreg, src_reg, ireg));
-                self.free_regs_to(mark);
-                if self.cur.kind == TK_ASSIGN {
-                    self.next_token();
-                    u32 jskip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, lreg, 0));
-                    self.compile_named_assign(lreg, vatom);
-                    self.patch_jmp(jskip, self.cur_code_len());
-                }
-                self.init_pattern(vatom, lreg);
-                idx += 1;
-                if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
-            }
-            self.expect(TK_RBRACK, "expected ']' in array destructuring");
-            return;
-        }
-        if self.cur.kind == TK_LBRACE {
-            self.next_token();
-            while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
-                if self.cur.kind == TK_DOTDOTDOT {
-                    self.next_token();
-                    if self.cur.kind != TK_IDENT { self.fail("expected rest identifier in object destructuring"); return; }
-                    u32 ratom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                    self.next_token();
-                    u8 lreg = self.pattern_tmp(ratom, is_const);
-                    _ = self.emit(enc_abc(OP_NEW_OBJ, lreg, 0, 0));
-                    _ = self.emit(enc_abc(OP_OBJ_SPREAD, lreg, src_reg, 0));
-                    self.init_pattern(ratom, lreg);
-                    if self.cur.kind == TK_COMMA { self.next_token(); }
-                    break;
-                }
-                bool is_comp = false;
-                u8 kreg = 0;
-                u32 katom = 0;
-                if self.cur.kind == TK_LBRACK {
-                    is_comp = true;
-                    self.next_token();
-                    kreg = self.alloc_reg();
-                    self.compile_expr_into(kreg);
-                    self.expect(TK_RBRACK, "expected ']'");
-                } else if self.cur.kind == TK_STR {
-                    katom = self.intern_escaped_str(self.cur.start, self.cur.len);
-                    self.next_token();
-                } else if self.cur.kind == TK_INT {
-                    char[32] nbuf;
-                    i32 nlen = snprintf(&nbuf[0], 32, "%lld", self.cur.ival);
-                    katom = self.mod->intern_atom((&nbuf[0]) as <const u8*>, nlen as <u32>);
-                    self.next_token();
-                } else if self.is_prop_name_tok(self.cur.kind) {
-                    katom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                    self.next_token();
-                } else {
-                    self.fail("expected property name in object destructuring"); return;
-                }
-                u32 vatom = katom;
-                if self.cur.kind == TK_COLON {
-                    self.next_token();
-                    if self.cur.kind == TK_LBRACE || self.cur.kind == TK_LBRACK {
-                        u8 tmp = self.add_local(0xFFFFFFFFu, true);
-                        if is_comp { _ = self.emit(enc_abc(OP_GET_ELEM, tmp, src_reg, kreg)); }
-                        else       { self.emit_get_prop_atom(tmp, src_reg, katom); }
-                        self.compile_binding_pattern(tmp, is_const);
-                        if self.cur.kind == TK_ASSIGN {
-                            self.next_token();
-                            u8 dm = self.fs()->reg_top; u8 dr = self.alloc_reg();
-                            self.compile_assign_into(dr);
-                            self.free_regs_to(dm);
-                        }
-                        if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
-                        continue;
-                    }
-                    if self.cur.kind != TK_IDENT { self.fail("expected target variable in object destructuring"); return; }
-                    vatom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
-                    self.next_token();
-                }
-                u8 lreg = self.pattern_tmp(vatom, is_const);
-                if is_comp { _ = self.emit(enc_abc(OP_GET_ELEM, lreg, src_reg, kreg)); }
-                else       { self.emit_get_prop_atom(lreg, src_reg, katom); }
-                if self.cur.kind == TK_ASSIGN {
-                    self.next_token();
-                    u32 jskip = self.emit(enc_asbx(OP_JMP_NOT_UNDEF, lreg, 0));
-                    self.compile_named_assign(lreg, vatom);
-                    self.patch_jmp(jskip, self.cur_code_len());
-                }
-                self.init_pattern(vatom, lreg);
-                if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
-            }
-            self.expect(TK_RBRACE, "expected '}' in object destructuring");
-            return;
-        }
-        if self.cur.kind != TK_IDENT { self.fail("expected identifier in binding"); return; }
-        u32 vatom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+        if self.cur.kind == TK_LBRACK { self.array_pattern(src_reg, false, is_const); return; }
+        if self.cur.kind == TK_LBRACE { self.object_pattern(src_reg, false, is_const); return; }
+        if !self.binding_identifier(false) { self.fail("expected identifier in binding"); return; }
+        u32 vatom = self.current_atom();
         self.next_token();
         u8 tmp = self.pattern_tmp(vatom, is_const);
         _ = self.emit(enc_abc(OP_MOV, tmp, src_reg, 0));
         self.init_pattern(vatom, tmp);
+    }
+
+    fn prescan_loop_bindings(u8 kind) {
+        u32 p = self.pos; i32 line = self.line; Token token; token.copy_from(self.cur); bool ce = self.prev_can_end_expr;
+        while !self.has_error {
+            self.prescan_pattern_idents(kind);
+            if self.cur.kind == TK_ASSIGN { self.next_token(); self.skip_decl_init_expr(); }
+            if self.cur.kind != TK_COMMA { break; }
+            self.next_token();
+        }
+        self.pos = p; self.line = line; self.cur.copy_from(token); self.prev_can_end_expr = ce;
     }
 
     fn compile_for_stmt() {
@@ -5134,16 +5489,18 @@ pub struct Compiler {
         self.expect(TK_LPAREN, "expected '(' after for");
         self.fs()->scope_depth += 1;
 
-        // Check for `for [await] ( [let|const|var] <pat> of/in <expr> )`
+        u8 using_mode = self.using_kind(true);
+        // Check for `for [await] ( [let|const|var|using] <pat> of/in <expr> )`
         {
             u32 sp0 = self.pos; i32 sl0 = self.line; Token st0; st0.copy_from(self.cur); bool sce0 = self.prev_can_end_expr;
-            bool has_decl = (self.cur.kind == TK_LET || self.cur.kind == TK_CONST || self.cur.kind == TK_VAR);
-            bool is_c = (self.cur.kind == TK_CONST);
-            if has_decl { self.next_token(); }
+            bool has_decl = (self.cur.kind == TK_LET || self.cur.kind == TK_CONST || self.cur.kind == TK_VAR || using_mode != 0);
+            bool is_c = (self.cur.kind == TK_CONST || using_mode != 0);
+            if using_mode != 0 { self.using_head(using_mode); }
+            else if has_decl { self.next_token(); }
             u32 pat_pos = self.cur.start; i32 pat_line = self.cur.line;
             bool is_for_of = false;
             bool is_for_in = false;
-            if self.cur.kind == TK_IDENT {
+            if self.binding_identifier(false) {
                 self.next_token();
                 if !has_decl {
                     while self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK {
@@ -5174,6 +5531,7 @@ pub struct Compiler {
                 else if self.cur.kind == TK_IN { is_for_in = true; }
             }
 
+            if using_mode != 0 && is_for_in { self.fail("invalid resource binding in for-in"); return; }
             if is_for_of || is_for_in {
                 u8 arr_reg = self.add_local(0xFFFFFFFFu, true);
                 bool lexical = has_decl && st0.kind != TK_VAR;
@@ -5216,6 +5574,8 @@ pub struct Compiler {
                 self.pos = pat_pos; self.line = pat_line;
                 self.next_token();
                 if lexical {
+                    self.prescan_pattern_idents(is_c ? BIND_CONST : BIND_LET);
+                    self.seek_member(pat_pos, pat_line);
                     self.compile_binding_pattern(elem_r, is_c);
                 } else if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
                     self.compile_assign_pattern(elem_r);
@@ -5227,7 +5587,10 @@ pub struct Compiler {
                 self.pending_label = my_label;
                 self.push_loop(0);
                 self.fs()->loops[self.fs()->loop_depth - 1].iterator = true;
-                self.compile_stmt();
+                u8 outer = self.fs()->handler_depth;
+                if using_mode != 0 { self.begin_using(self.using_slots(), elem_r, using_mode); }
+                self.compile_stmt(STMT_SINGLE);
+                self.end_resources(outer);
                 self.pop_scope_locals();
                 self.fs()->scope_depth -= 1;
                 u32 cont_target = self.cur_code_len();
@@ -5255,20 +5618,14 @@ pub struct Compiler {
         u32 protos_before = self.mod->protos_len;
         u8 idx_reg = 0; u32 idx_atom = 0;
 
-        if self.cur.kind == TK_LET || self.cur.kind == TK_VAR || self.cur.kind == TK_CONST {
+        u8 before_init = self.fs()->handler_depth;
+        if using_mode != 0 {
+            self.using_declaration(using_mode, true);
+        } else if self.cur.kind == TK_LET || self.cur.kind == TK_VAR || self.cur.kind == TK_CONST {
             bool is_c = (self.cur.kind == TK_CONST);
             is_let_for = (self.cur.kind == TK_LET || self.cur.kind == TK_CONST);
             self.next_token();
-            if is_let_for {
-                u32 p = self.pos; i32 line = self.line; Token token; token.copy_from(self.cur); bool ce = self.prev_can_end_expr;
-                while !self.has_error {
-                    self.prescan_pattern_idents(is_c ? BIND_CONST : BIND_LET);
-                    if self.cur.kind == TK_ASSIGN { self.next_token(); self.skip_decl_init_expr(); }
-                    if self.cur.kind != TK_COMMA { break; }
-                    self.next_token();
-                }
-                self.pos = p; self.line = line; self.cur.copy_from(token); self.prev_can_end_expr = ce;
-            }
+            if is_let_for { self.prescan_loop_bindings(is_c ? BIND_CONST : BIND_LET); }
             u32 decl_cnt = 0;
             while !self.has_error {
                 if self.cur.kind == TK_LBRACK || self.cur.kind == TK_LBRACE {
@@ -5284,12 +5641,13 @@ pub struct Compiler {
                     self.compile_assign_into(src_r);
                     u32 ap = self.pos; i32 al = self.line; Token at; at.copy_from(self.cur); bool ace = self.prev_can_end_expr;
                     self.pos = pat_pos; self.line = pat_line; self.next_token();
-                    self.compile_binding_pattern(src_r, is_c);
+                    if is_let_for { self.compile_binding_pattern(src_r, is_c); }
+                    else { self.compile_assign_pattern(src_r); }
                     self.pos = ap; self.line = al; self.cur.copy_from(at); self.prev_can_end_expr = ace;
                     is_fused_candidate = false;
                 } else {
                     if self.cur.kind != TK_IDENT { self.fail("expected loop variable name"); return; }
-                    u32 va = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 va = self.current_atom();
                     self.next_token();
                     bool init = self.cur.kind == TK_ASSIGN;
                     if !init && is_c { self.fail("const requires an initializer"); return; }
@@ -5319,7 +5677,7 @@ pub struct Compiler {
 
         if is_fused_candidate && self.cur.kind == TK_IDENT {
             u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
-            u32 cond_atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+            u32 cond_atom = self.current_atom();
             self.next_token();
             if cond_atom == idx_atom && self.cur.kind == TK_LT {
                 self.next_token();
@@ -5330,7 +5688,7 @@ pub struct Compiler {
                 if self.cur.kind == TK_INT {
                     limit_safe = true; limit_is_int = true; limit_ival = self.cur.ival; self.next_token();
                 } else if self.cur.kind == TK_IDENT {
-                    u32 latom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    u32 latom = self.current_atom();
                     i32 lidx = self.find_local(latom);
                     if lidx >= 0 && latom != idx_atom && !self.fs()->locals[lidx as <u32>].pending {
                         // Parameters and writable locals can change inside the
@@ -5344,7 +5702,7 @@ pub struct Compiler {
                     self.next_token();
                     bool step_is_inc1 = false;
                     if self.cur.kind == TK_IDENT {
-                        u32 satom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        u32 satom = self.current_atom();
                         self.next_token();
                         if satom == idx_atom {
                             if self.cur.kind == TK_PLUSPLUS { self.next_token(); step_is_inc1 = true; }
@@ -5352,7 +5710,7 @@ pub struct Compiler {
                     } else if self.cur.kind == TK_PLUSPLUS {
                         self.next_token();
                         if self.cur.kind == TK_IDENT {
-                            u32 satom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                            u32 satom = self.current_atom();
                             self.next_token();
                             if satom == idx_atom { step_is_inc1 = true; }
                         }
@@ -5373,7 +5731,7 @@ pub struct Compiler {
                         u32 body_start = self.cur_code_len();
                         self.pending_label = my_label;
                         self.push_loop(0);
-                        self.compile_stmt();
+                        self.compile_stmt(STMT_SINGLE);
                         u32 cont_target = self.cur_code_len();
                         if refresh_limit { _ = self.emit(enc_abc(OP_MOV, lim_reg, limit_src_reg, 0)); }
                         i32 back_off = (body_start as <i32>) - ((self.cur_code_len() as <i32>) + 1);
@@ -5418,7 +5776,7 @@ pub struct Compiler {
         self.patch_jmp(jmp_to_body, self.cur_code_len());
         self.pending_label = my_label;
         self.push_loop(step_start);
-        self.compile_stmt();
+        self.compile_stmt(STMT_SINGLE);
         // If this loop contains no nested function, it cannot capture a
         // per-iteration binding. Keep branch offsets intact for enclosing
         // compiled loops and skip the empty instruction in the interpreter.
@@ -5431,6 +5789,7 @@ pub struct Compiler {
         u32 break_target = self.cur_code_len();
         if exit_jmp != 0xFFFFFFFFu { self.patch_jmp(exit_jmp, break_target); }
         self.pop_loop(break_target, step_start);
+        self.end_resources(before_init);
         self.pop_scope_locals();
         self.fs()->scope_depth -= 1;
     }
@@ -5440,7 +5799,7 @@ pub struct Compiler {
         bool is_gen = false;
         if self.cur.kind == TK_STAR { is_gen = true; self.next_token(); }
         if self.cur.kind != TK_IDENT { self.fail("expected function name"); return; }
-        u32 fname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+        u32 fname = self.current_atom();
         self.next_token();
         self.expect(TK_LPAREN, "expected '(' after function name");
         ParamSpec[64] params; u8 total = 0; u8 arity = 0; bool has_rest = false;
@@ -5464,7 +5823,7 @@ pub struct Compiler {
         }
     }
 
-    fn try_label() -> bool {
+    fn try_label(bool restricted = false) -> bool {
         if self.cur.kind != TK_IDENT { return false; }
         u32 pos = self.pos;
         i32 line = self.line;
@@ -5478,16 +5837,58 @@ pub struct Compiler {
             return false;
         }
         self.next_token();
-        self.pending_label = self.mod->intern_atom(&self.src[name.start], name.len);
+        self.pending_label = self.intern_escaped_str(name.start, name.len);
         bool loop = self.cur.kind == TK_FOR || self.cur.kind == TK_WHILE
                  || self.cur.kind == TK_DO || self.cur.kind == TK_SWITCH;
         if !loop { self.push_loop_ext(0, true); }
-        self.compile_stmt();
+        self.compile_stmt(restricted ? STMT_SINGLE : STMT_LABEL);
         if !loop { self.pop_loop(self.cur_code_len(), 0); }
         return true;
     }
 
-    fn compile_stmt() {
+    fn finish_statement() {
+        if self.cur.kind == TK_SEMI { self.next_token(); return; }
+        if self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && self.cur.before == self.cur.line {
+            self.fail("missing statement separator");
+        }
+    }
+
+    fn clear_completion() {
+        if self.fs()->eval_result != 255 {
+            _ = self.emit(enc_abc(OP_LOAD_PRIM, self.fs()->eval_result, 0, 0));
+        }
+    }
+
+    fn compile_stmt(u8 context = STMT_LIST) {
+        bool single = context != STMT_LIST;
+        bool allow_function = context == STMT_BRANCH || context == STMT_LABEL;
+        // An unbraced body takes Statement, not StatementListItem. Annex B
+        // permits ordinary functions in sloppy if branches and labels.
+        if single && (self.cur.kind == TK_CLASS || self.cur.kind == TK_CONST ||
+                      (self.cur.kind == TK_LET && self.fs()->strict)) {
+            self.fail("declaration requires a block"); return;
+        }
+        if single && self.cur.kind == TK_FUNC {
+            if !allow_function || self.fs()->strict { self.fail("function declaration requires a block"); return; }
+            u32 pos = self.pos; i32 line = self.line; Token tok; tok.copy_from(self.cur); bool ce = self.prev_can_end_expr;
+            self.next_token();
+            if self.cur.kind == TK_STAR { self.fail("generator declaration requires a block"); return; }
+            self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
+        }
+        if self.cur.kind == TK_LET && !self.fs()->strict {
+            u32 pos = self.pos; i32 line = self.line; Token tok; tok.copy_from(self.cur); bool ce = self.prev_can_end_expr;
+            self.next_token();
+            if single && self.cur.kind == TK_LBRACK { self.fail("let pattern requires a block"); return; }
+            bool decl = !single && (self.binding_identifier(true) || self.cur.kind == TK_LBRACK ||
+                        self.cur.kind == TK_LBRACE || self.cur.kind == TK_YIELD || self.cur.kind == TK_AWAIT);
+            self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
+            if !decl { self.cur.kind = TK_IDENT; }
+        }
+        // A block or a declaration can complete with an empty value. Control
+        // statements instead start a new completion, initially undefined.
+        if self.cur.kind == TK_IF || self.cur.kind == TK_WHILE || self.cur.kind == TK_FOR ||
+           self.cur.kind == TK_DO || self.cur.kind == TK_SWITCH || self.cur.kind == TK_WITH ||
+           self.cur.kind == TK_TRY { self.clear_completion(); }
         switch self.cur.kind {
             case TK_LBRACE:
                 self.compile_block();
@@ -5511,7 +5912,7 @@ pub struct Compiler {
                 self.compile_expr_into(wr);
                 self.expect(TK_RPAREN, "expected ')' after with");
                 _ = self.emit(enc_abc(OP_WITH_PUSH, wr, 0, 0));
-                self.compile_stmt();
+                self.compile_stmt(STMT_SINGLE);
                 _ = self.emit(enc_abc(OP_WITH_POP, 0, 0, 0));
                 self.free_regs_to(mark);
             case TK_DO:
@@ -5521,7 +5922,7 @@ pub struct Compiler {
                 u32 body_start = self.cur_code_len();
                 self.pending_label = do_label;
                 self.push_loop(0);
-                self.compile_stmt();
+                self.compile_stmt(STMT_SINGLE);
                 u32 cond_pc = self.cur_code_len();
                 self.expect(TK_WHILE, "expected 'while' after do body");
                 self.expect(TK_LPAREN, "expected '(' after while");
@@ -5535,10 +5936,11 @@ pub struct Compiler {
                 self.pop_loop(self.cur_code_len(), cond_pc);
             case TK_THROW:
                 self.next_token();
+                if self.cur.line != self.cur.before { self.fail("line terminator after throw"); return; }
                 u8 mark = self.fs()->reg_top;
                 u8 er = self.alloc_reg();
                 self.compile_expr_into(er);
-                if self.cur.kind == TK_SEMI { self.next_token(); }
+                self.finish_statement();
                 _ = self.emit(enc_abc(OP_THROW, er, 0, 0));
                 self.free_regs_to(mark);
             case TK_LET, TK_CONST, TK_VAR:
@@ -5562,16 +5964,23 @@ pub struct Compiler {
                         u32 after_pos = self.pos; i32 after_line = self.line; Token after_tok; after_tok.copy_from(self.cur); bool after_ce = self.prev_can_end_expr;
                         self.pos = pat_pos; self.line = pat_line;
                         self.next_token();
-                        self.compile_binding_pattern(src_r, is_c);
+                        if is_v { self.compile_assign_pattern(src_r); }
+                        else { self.compile_binding_pattern(src_r, is_c); }
                         self.pos = after_pos; self.line = after_line; self.cur.copy_from(after_tok); self.prev_can_end_expr = after_ce;
-                        if self.fs()->local_count >= 180 { self.free_regs_to(dmark); }
+                        self.free_regs_to(dmark);
                     } else {
-                        if self.cur.kind != TK_IDENT { self.fail("expected variable identifier"); return; }
-                        u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                        if !self.binding_identifier(is_v) { self.fail("expected variable identifier"); return; }
+                        u32 atom = self.current_atom();
                         self.next_token();
                         bool has_init = self.cur.kind == TK_ASSIGN;
                         if is_c && !has_init { self.fail("const requires an initializer"); return; }
                         i32 ex = is_v ? self.find_local(atom) : self.find_local_at_depth(atom, self.fs()->scope_depth);
+                        // Default and destructured parameters use TDZ slots at
+                        // depth zero. A var in the body may redeclare them.
+                        if is_v && ex >= 0 && self.fs()->locals[ex as <u32>].lexical &&
+                           self.fs()->locals[ex as <u32>].depth != 0 {
+                            self.fail("var redeclares lexical binding"); return;
+                        }
                         // A top-level var stays in the script environment even inside a block.
                         bool global = self.sp == 0 && (is_v || self.fs()->scope_depth == 0) && ex < 0 &&
                                       (self.is_eval_mode || self.mod->find_global(atom) >= 0);
@@ -5600,7 +6009,7 @@ pub struct Compiler {
                     if self.cur.kind == TK_COMMA { self.next_token(); continue; }
                     break;
                 }
-                if self.cur.kind == TK_SEMI { self.next_token(); }
+                self.finish_statement();
             case TK_IF:
                 self.next_token();
                 self.expect(TK_LPAREN, "expected '(' after if");
@@ -5609,12 +6018,12 @@ pub struct Compiler {
                 self.expect(TK_RPAREN, "expected ')' after if condition");
                 u32 jf = self.emit(enc_asbx(OP_JMP_FALSE, cr, 0));
                 self.free_regs_to(mark);
-                self.compile_stmt();
+                self.compile_stmt(STMT_BRANCH);
                 if self.cur.kind == TK_ELSE {
                     self.next_token();
                     u32 jend = self.emit(enc_asbx(OP_JMP, 0, 0));
                     self.patch_jmp(jf, self.cur_code_len());
-                    self.compile_stmt();
+                    self.compile_stmt(STMT_BRANCH);
                     self.patch_jmp(jend, self.cur_code_len());
                 } else { self.patch_jmp(jf, self.cur_code_len()); }
             case TK_WHILE:
@@ -5630,7 +6039,7 @@ pub struct Compiler {
                 self.free_regs_to(mark);
                 self.pending_label = wh_label;
                 self.push_loop(loop_start);
-                self.compile_stmt();
+                self.compile_stmt(STMT_SINGLE);
                 i32 back = (loop_start as <i32>) - ((self.cur_code_len() as <i32>) + 1);
                 _ = self.emit(enc_asbx(OP_JMP, 0, back));
                 u32 end_pc = self.cur_code_len();
@@ -5643,7 +6052,7 @@ pub struct Compiler {
                 self.next_token();
                 u32 lbl = 0xFFFFFFFFu;
                 if self.cur.kind == TK_IDENT && self.cur.line == brk_line {
-                    lbl = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    lbl = self.current_atom();
                     self.next_token();
                 }
                 if self.cur.kind == TK_SEMI { self.next_token(); }
@@ -5655,7 +6064,7 @@ pub struct Compiler {
                 self.next_token();
                 u32 lbl = 0xFFFFFFFFu;
                 if self.cur.kind == TK_IDENT && self.cur.line == cont_line {
-                    lbl = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                    lbl = self.current_atom();
                     self.next_token();
                 }
                 if self.cur.kind == TK_SEMI { self.next_token(); }
@@ -5673,7 +6082,7 @@ pub struct Compiler {
                 } else {
                     u8 mark = self.fs()->reg_top; u8 rr = self.alloc_reg();
                     self.compile_expr_into(rr);
-                    if self.cur.kind == TK_SEMI { self.next_token(); }
+                    self.finish_statement();
                     if self.fs()->is_async && self.fs()->is_generator { _ = self.emit(enc_abc(OP_AWAIT, rr, rr, 0)); }
                     _ = self.emit(enc_abc(OP_RET, rr, 0, 0));
                     self.free_regs_to(mark);
@@ -5762,11 +6171,12 @@ pub struct Compiler {
                     if self.cur.kind == TK_SEMI { self.next_token(); }
                 }
             default:
-                if self.try_label() { return; }
+                if self.try_label(context == STMT_BRANCH || context == STMT_SINGLE) { return; }
                 if self.is_cur_async() {
                     u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                     self.next_token();
-                    if self.cur.kind == TK_FUNC {
+                    if self.cur.kind == TK_FUNC && self.cur.line == st2.line {
+                        if single { self.fail("async declaration requires a block"); return; }
                         if (self.sp == 0 && self.fs()->scope_depth == 0) || self.is_hoisted_nested_fn(self.cur.start) {
                             self.skip_function_decl();
                         } else {
@@ -5779,10 +6189,10 @@ pub struct Compiler {
                 u8 mark = self.fs()->reg_top; u8 tmp = self.alloc_reg();
                 u32 start = self.cur_code_len();
                 self.compile_expr_into(tmp);
-                // Only the script's final expression can return its value to
-                // the host. A statement here discards its scratch register.
                 FuncScope* f = self.fs();
-                if !self.has_error && f->code_len > start {
+                if f->eval_result != 255 {
+                    _ = self.emit(enc_abc(OP_MOV, f->eval_result, tmp, 0));
+                } else if !self.has_error && f->code_len > start {
                     u32 last = f->code_len - 1;
                     u32 ins = f->code_buf[last];
                     if dec_op(ins) == OP_MOV && dec_a(ins) == tmp {
@@ -5790,14 +6200,15 @@ pub struct Compiler {
                     }
                 }
                 self.free_regs_to(mark);
-                if self.cur.kind == TK_SEMI { self.next_token(); }
+                self.finish_statement();
         }
     }
 
-    fn skip_function_decl() {
+    fn skip_function_decl(bool scanning = false) {
         self.next_token();
         if self.cur.kind == TK_STAR { self.next_token(); }
         if self.cur.kind == TK_IDENT { self.next_token(); }
+        else if !scanning { self.fail("expected function name"); return; }
         if self.cur.kind == TK_LPAREN {
             i32 pd = 1; self.next_token();
             while pd > 0 && self.cur.kind != TK_EOF {
@@ -5845,6 +6256,7 @@ pub struct Compiler {
         i32 paren_depth = 0;
         i32 brack_depth = 0;
         i32 prev_kind = TK_SEMI;
+        u32 conditional_depth = 0;
         while self.cur.kind != TK_EOF && !self.has_error {
             if self.cur.kind == TK_BACKTICK {
                 self.skip_template_literal();
@@ -5862,7 +6274,7 @@ pub struct Compiler {
             if at_top && self.is_cur_async() {
                 u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
-                if self.cur.kind == TK_FUNC {
+                if self.cur.kind == TK_FUNC && self.cur.line == st2.line {
                     is_async_hoist = true;
                 } else {
                     self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
@@ -5880,7 +6292,7 @@ pub struct Compiler {
                     self.next_token();
                     continue;
                 }
-                u32 fname = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len);
+                u32 fname = self.current_atom();
                 self.next_token();
                 self.expect(TK_LPAREN, "expected '('");
                 u32 hidx = self.hoisted_count;
@@ -5922,7 +6334,7 @@ pub struct Compiler {
             else if self.cur.kind == TK_RPAREN && paren_depth > 0 { paren_depth -= 1; }
             else if self.cur.kind == TK_LBRACK { brack_depth += 1; }
             else if self.cur.kind == TK_RBRACK && brack_depth > 0 { brack_depth -= 1; }
-            prev_kind = self.cur.kind;
+            prev_kind = self.preceding_token(brace_depth == 0 && paren_depth == 0 && brack_depth == 0, &conditional_depth);
             self.next_token();
         }
     }
@@ -6049,12 +6461,18 @@ pub struct Compiler {
             self.free_regs_to(mark);
         }
         u8 last_expr_reg = 255;
+        if self.is_eval_mode {
+            last_expr_reg = self.add_local(0xFFFFFFFFu, false);
+            self.fs()->eval_result = last_expr_reg;
+            self.clear_completion();
+        }
         while self.cur.kind != TK_EOF && !self.has_error {
+            if self.is_eval_mode { self.compile_stmt(); continue; }
             if self.cur.kind == TK_FUNC { self.skip_function_decl(); continue; }
             if self.is_cur_async() {
                 u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
                 self.next_token();
-                if self.cur.kind == TK_FUNC { self.skip_function_decl(); continue; }
+                if self.cur.kind == TK_FUNC && self.cur.line == st2.line { self.skip_function_decl(); continue; }
                 self.pos = sp2; self.line = sl2; self.cur.copy_from(st2); self.prev_can_end_expr = sce2;
             }
             if self.try_label() { last_expr_reg = 255; continue; }
@@ -6070,7 +6488,7 @@ pub struct Compiler {
                 u8 mark = self.fs()->reg_top;
                 u8 r = self.alloc_reg();
                 self.compile_expr_into(r);
-                if self.cur.kind == TK_SEMI { self.next_token(); }
+                self.finish_statement();
                 last_expr_reg = r;
                 if self.cur.kind != TK_EOF { self.free_regs_to(mark); }
             }

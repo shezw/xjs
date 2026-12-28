@@ -48,13 +48,7 @@ static XjsVal throw_re(XjsVm *vm, const char *msg) {
 }
 
 static bool is_callable(XjsVm *vm, XjsVal v) {
-    if (xjs_is_function(v)) return true;
-    if (xjs_is_object(v)) {
-        uint8_t k = 0;
-        if (xjs_obj_get_special(vm, v, &k, NULL, NULL, NULL, NULL) && (k == XJS_OBJ_BOUND_FN || k == XJS_OBJ_PROXY))
-            return true;
-    }
-    return false;
+    return xjs_is_callable(vm, v);
 }
 
 static bool same_value(XjsVm *vm, XjsVal a, XjsVal b) {
@@ -387,6 +381,32 @@ static XjsVal fn_FuncProto_apply(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
     XjsVal res = xjs_undefined();
     xjs_call(vm, this_v, this_arg, n, args_buf, &res);
     return res;
+}
+
+static XjsVal fn_FuncProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)ud; (void)argc; (void)argv;
+    if (!is_callable(vm, this_v)) return throw_te(vm, "Expected a callable receiver");
+    XjsVal label = xjs_builtin_name(vm, this_v);
+    size_t len = 0;
+    const char *name = xjs_is_string(label) ? xjs_as_cstr(vm, label, &len) : NULL;
+    if (!name || len > 96) len = 0;
+    size_t start = 0, end = len;
+    if (len > 4 && (!memcmp(name, "get ", 4) || !memcmp(name, "set ", 4))) start = 4;
+    if (end - start > 9 && !memcmp(name + start, "[Symbol.", 8) && name[end - 1] == ']') {
+        start += 8;
+        end--;
+    }
+    for (size_t i = start; i < end; i++) {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '$' || c == '_' ||
+              (i != start && c >= '0' && c <= '9'))) {
+            len = 0;
+            break;
+        }
+    }
+    char buf[128];
+    int n = snprintf(buf, sizeof buf, "function %.*s() { [native code] }", (int)len, name ? name : "");
+    return xjs_string(vm, buf, (size_t)n);
 }
 
 static XjsVal fn_FuncProto_bind(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -1615,6 +1635,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, fn_proto, "call", 1, fn_FuncProto_call, NULL);
     def_fn(vm, fn_proto, "apply", 2, fn_FuncProto_apply, NULL);
     def_fn(vm, fn_proto, "bind", 1, fn_FuncProto_bind, NULL);
+    def_fn(vm, fn_proto, "toString", 0, fn_FuncProto_toString, NULL);
     def_val(vm, fn_proto, "name", mk_str(vm, ""), XJS_PROP_CONFIGURABLE);
     def_val(vm, fn_proto, "length", xjs_i32(0), XJS_PROP_CONFIGURABLE);
     XjsVal restricted = xjs_new_native_function(vm, fn_restricted_property, NULL);
@@ -1934,12 +1955,12 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_set_global(vm, "queueMicrotask", xjs_native_info(vm, xjs_new_native_function(vm, fn_queueMicrotask, NULL), "queueMicrotask", 1));
 
     /* Error subclasses */
-    static const char *err_names[8] = {
+    static const char *const err_names[] = {
         "Error", "TypeError", "RangeError", "ReferenceError",
-        "SyntaxError", "URIError", "EvalError", "AggregateError"
+        "SyntaxError", "URIError", "EvalError", "AggregateError", "SuppressedError"
     };
     XjsVal base_err_proto = xjs_undefined();
-    for (int i = 0; i < 8; i++) {
+    for (size_t i = 0; i < sizeof err_names / sizeof err_names[0]; i++) {
         XjsVal ec = xjs_error_constructor(vm, err_names[i]);
         XjsVal ep = xjs_class_get_proto(vm, ec);
         xjs_set_proto(vm, ep, i == 0 ? obj_proto : base_err_proto);
@@ -1947,6 +1968,7 @@ void xjs_install_stdlib(XjsVm *vm) {
             base_err_proto = ep;
         }
         xjs_set_global(vm, err_names[i], ec);
+        def_val(vm, G, err_names[i], ec, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     }
 
     /* JS-implemented Promise.all / Promise.allSettled / Promise.race / Promise.any */

@@ -89,6 +89,14 @@ int main(void) {
         "g.name,g().next().value,seen].join('|');})()",
         "true|GeneratorFunction|AsyncFunction|false|anonymous|7|1");
 
+    run_check(vm, "Function source without name lookup",
+        "(() => {let n=0;function f(){}"
+        "Object.defineProperty(f,'name',{get(){n++;throw 1;}});"
+        "let text=Function.prototype.toString.call(f);"
+        "try{Function.prototype.toString.call({});}catch(e){if(e instanceof TypeError)n+=2;}"
+        "return [text.includes('[native code]'),String(Math.abs),n].join('|');})()",
+        "true|function abs() { [native code] }|2");
+
     run_check(vm, "Arguments and boxed arithmetic",
         "(function(){let n=0;"
         "try{Object(1n)+1;}catch(e){if(e instanceof TypeError)n++;}"
@@ -104,6 +112,38 @@ int main(void) {
         "Object(65535n).toString(16),JSON.stringify([Object(3),Object(false),Object('x')]),"
         "Object.hasOwn(Proxy,'prototype')].join('|');})()",
         "true|true|ok|ffff|[3,false,\"x\"]|false");
+
+    /* ECMA-262 IteratorDestructuringAssignmentEvaluation calls IteratorStep
+       for an elision without reading value. The vendored QuickJS reads it. */
+    run_check(vm, "Elision skips IteratorValue but closes unfinished iterators",
+        "(() => {let log='';const iter={"
+        "[Symbol.iterator](){return this;},next(){log+='n';return {get value(){log+='v';return 7;}};},"
+        "return(){log+='r';return {};}};"
+        "let [,a]=iter;let []=iter;"
+        "iter.next=()=>({get value(){throw 'unreachable';}});let [,]=iter;"
+        "return [a,log].join('|');})()",
+        "7|nnvrrr");
+
+    run_check(vm, "Resource scope and suppressed errors",
+        "(() => {let log='';function obj(x){return {[Symbol.dispose](){log+=x;}};}"
+        "function f(){using a=obj('a'),b=obj('b');return 7;}"
+        "let v=f();for(using c=obj('c');;){break;}"
+        "for(using d of [obj('d'),obj('e')]){if(log==='bac')continue;break;}"
+        "try{using r={[Symbol.dispose](){throw 'dispose';}};throw 'body';}"
+        "catch(e){return [v,log,e instanceof SuppressedError,e.error,e.suppressed].join('|');}})()",
+        "7|bacde|true|dispose|body");
+
+    run_check(vm, "Await resource body",
+        "var resourceLog=[];(async()=>{await using a={[Symbol.dispose](){resourceLog.push('a');}};"
+        "await using b={[Symbol.asyncDispose](){return Promise.resolve().then(()=>resourceLog.push('b'));}};"
+        "resourceLog.push('body');})().then(()=>resourceLog.push('end'));resourceLog.join(',')",
+        "body");
+    run_check(vm, "Await resource fallback and asynchronous cleanup",
+        "resourceLog.join(',')", "body,b,a,end");
+
+    run_check(vm, "Eval completion through a resource declaration and finally",
+        "[eval('4; {using x=null;}'),eval('try{3;}finally{2;}'),eval('5; if(false) 1;')].join('|')",
+        "4|3|");
 
     run_check(vm, "Iterable construction and receiver order",
         "(() => {"

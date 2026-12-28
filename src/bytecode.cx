@@ -196,6 +196,15 @@ pub let u8 OP_ITER_CLOSE      = 149; // A=iterator, B=completion kind, C=async
 pub let u8 OP_YIELD_DELEGATE  = 150; // A=sent, A+1=resume kind, B=yielded
 pub let u8 OP_DELEGATE_END    = 151; // A=completion, B=resume kind
 
+// XJB8 adds pattern and disposal operations without changing FnProto.
+pub let u8 OP_ITER_TAKE       = 152; // A=target, B=iterator, C=0 value, 1 elision, 2 rest
+pub let u8 OP_REQUIRE_OBJECT  = 153; // RequireObjectCoercible(R[A])
+pub let u8 OP_TO_KEY          = 154; // R[A] = ToPropertyKey(R[B])
+pub let u8 OP_OBJ_REST        = 155; // R[A] = CopyDataProperties({}, R[B], R[C])
+pub let u8 OP_USING           = 156; // A..A+2 hold value, method and dynamic async mode
+pub let u8 OP_DISPOSE         = 157; // A=result of disposing resource at B
+pub let u8 OP_SUPPRESS        = 158; // combine error B with pending completion at A
+
 pub let u8 CAPTURE_CONTEXT    = 2;   // index identifies this, arguments or new.target
 pub let u32 PRIVATE_METHOD_BIT = 0x10000000u;
 
@@ -622,6 +631,7 @@ pub let u32 XJB4_MAGIC = 0x34424A58u; // XJB3 layout with OP_JS_ADDI
 pub let u32 XJB5_MAGIC = 0x35424A58u; // same layout, checked bindings, strict functions, BigInt literals
 pub let u32 XJB6_MAGIC = 0x36424A58u; // same layout, runtime private names and module bindings
 pub let u32 XJB7_MAGIC = 0x37424A58u; // generator suspension and iterator cleanup
+pub let u32 XJB8_MAGIC = 0x38424A58u; // destructuring and explicit resource management
 
 pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
     FILE* fp = fopen(path, "wb");
@@ -633,7 +643,9 @@ pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
     // Emit the oldest format that describes all instructions in the module.
     for (u32 i = 0; i < m->code_len; i++) {
         u8 op = dec_op(m->code[i]);
-        if op >= OP_GEN_START || op == OP_YIELD { hdr[0] = XJB7_MAGIC; break; }
+        if op >= OP_ITER_TAKE { hdr[0] = XJB8_MAGIC; break; }
+        if op >= OP_GEN_START || op == OP_YIELD { hdr[0] = XJB7_MAGIC; }
+        if hdr[0] == XJB7_MAGIC { continue; }
         if op >= OP_PRIVATE_KEY { hdr[0] = XJB6_MAGIC; }
         if hdr[0] == XJB6_MAGIC { continue; }
         if op >= OP_CHECK_BINDING || (op >= OP_GET_PRIV && op <= OP_HAS_PRIV) { hdr[0] = XJB5_MAGIC; }
@@ -676,7 +688,7 @@ pub fn xjb_load(SharedModule* m, const char* path) -> bool {
 
     u32[10] hdr;
     if fread((&hdr[0]) as <void*>, sizeof<u32>(), 10, fp) != 10 { return false; }
-    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC && hdr[0] != XJB5_MAGIC && hdr[0] != XJB6_MAGIC && hdr[0] != XJB7_MAGIC { return false; }
+    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC && hdr[0] != XJB5_MAGIC && hdr[0] != XJB6_MAGIC && hdr[0] != XJB7_MAGIC && hdr[0] != XJB8_MAGIC { return false; }
 
     m->code = null; m->consts = null; m->str_pool = null; m->atoms = null;
     m->protos = null; m->upvals = null; m->ic_atoms = null; m->global_atoms = null;
