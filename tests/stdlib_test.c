@@ -230,6 +230,34 @@ int main(void) {
         "Reflect.defineProperty(p,'x',{configurable:true}),err,Object.isExtensible(a)].join('|');})()",
         "123|true|false|false|true|false");
 
+    run_check(vm, "String.raw reads and coerces segments in order",
+        "(function(){let log='';const tpl={get raw(){log+='r';return {"
+        "get length(){log+='l';return 2.9;},get 0(){log+='a';return 'X';},"
+        "get 1(){log+='b';return 'Y';}};}};"
+        "const x=String.raw(tpl,{toString(){log+='s';return '!';}},Symbol());"
+        "return x+'|'+log+'|'+String.raw`a\\n${'x'}\\t`;})()",
+        "X!Y|rlasb|a\\nx\\t");
+
+    run_check(vm, "String Unicode context and normalization",
+        "(function(){let s='AΣ\\u0301.Α ΣΣ! Σ';"
+        "return [s.toLowerCase(),'ßﬁ'.toUpperCase(),'İ'.toLocaleLowerCase(),"
+        "'𐐀'.toLocaleLowerCase(),'e\\u0301'.normalize(),'\\uFB03'.normalize('NFKC'),"
+        "'Å'.normalize('NFD').length,'\\uD800'.normalize('NFKD').charCodeAt(0),"
+        "'a\\x00b'.localeCompare('a\\x00c')<0,'Å'.localeCompare('A\\u030A')].join('|');})()",
+        "aσ́.α σς! σ|SSFI|i̇|𐐨|é|ffi|2|55296|true|0");
+
+    run_check(vm, "String CreateHTML and legacy aliases",
+        "(function(){return ['<&'.link('a\"b\"'),'T'.bold(),'x'.fontsize('1'),"
+        "''.trimLeft===''.trimStart,''.trimRight===''.trimEnd].join('|');})()",
+        "<a href=\"a&quot;b&quot;\"><&</a>|<b>T</b>|<font size=\"1\">x</font>|true|true");
+
+    run_check(vm, "String coercion and normalization errors",
+        "(function(){let n=0;for(let f of [()=>''.normalize('NFC\\x00'),()=>''.normalize(5),"
+        "()=>''.toUpperCase.call(Symbol()),()=>String.raw({raw:[Symbol()]}),"
+        "()=>''.localeCompare(Symbol()),()=>''.repeat(Symbol())]){"
+        "try{f();}catch(e){n+=e instanceof TypeError?1:e instanceof RangeError?10:0;}}return n;})()",
+        "24");
+
     /* ECMA-262 IteratorDestructuringAssignmentEvaluation calls IteratorStep
        for an elision without reading value. The vendored QuickJS reads it. */
     run_check(vm, "Elision skips IteratorValue but closes unfinished iterators",
@@ -637,6 +665,35 @@ int main(void) {
         "Object.is(Math.sumPrecise([]),-0),Object.is(Math.round(-0.5),-0),Object.is(Math.min(0,-0),-0),"
         "Math.hypot(Infinity,NaN),Math.f16round(1.00048828125),Math.f16round(1.00146484375)].join('|');})()",
         "1|true|1|1|true|true|true|Infinity|1|1.001953125");
+
+    run_check(vm, "String and tagged template GC roots",
+        "(function(){function tag(t){return t;}function site(){return tag`x`;}"
+        "let seen=new WeakSet([site()]);collectNow();"
+        "let obj={toString(){return 'e'+'\\u0301';}};"
+        "let n=String.prototype.normalize.call(obj,{toString(){collectNow();return 'NFC';}});"
+        "let r=String.raw({get raw(){return {get length(){collectNow();return 2;},"
+        "get 0(){collectNow();return n;},1:'x'};}},{toString(){collectNow();return 'y';}});"
+        "let k='abcd'.indexOf({toString(){return 'b'+'c';}},{valueOf(){collectNow();return 0;}});"
+        "return [seen.has(site()),r,k].join('|');})()",
+        "true|éyx|1");
+
+    run_check(vm, "RegExp active program survives recompile and GC",
+        "(function(){let re=/(?<ch>a)/g;let out='aa'.replace(re,function(s,c,offset,text,groups){"
+        "re.compile('b','g');collectNow();return c+groups.ch+offset;});"
+        "return out+'|'+re.source+'|'+re.lastIndex;})()",
+        "aa0aa1|b|0");
+
+    run_check(vm, "Incremental eval constants stay in range",
+        "(function(){let saved=eval('/before/');let n=100000;"
+        "for(let i=0;i<66000;i++){let k=n+i;if(eval(String(k))!==k)return 'wrong '+k;}"
+        "return saved.source+'|'+eval('/after/').source;})()",
+        "before|after");
+
+    run_check(vm, "RegExp constructor snapshots before new.target prototype lookup",
+        "(function(){const old=/q/;function Target(){}const nt=Object.defineProperty(Target.bind(null),'prototype',{"
+        "get(){old.compile('z');collectNow();return RegExp.prototype;}});"
+        "return Reflect.construct(RegExp,[old],nt).source+'|'+old.source;})()",
+        "q|z");
 
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"

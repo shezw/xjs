@@ -693,9 +693,7 @@ static XjsVal check_log(XjsVm *vm, void *opaque, XjsVal receiver, int argc, cons
     return xjs_undefined();
 }
 
-/* The repeated-eval path runs the original benchmark including its log.
- * For the call path, return the same function without invoking it yet. */
-static XjsVal eval_graph(XjsVm *vm, const char *path, bool return_function) {
+static char *read_script(const char *path, size_t *length) {
     FILE *file = fopen(path, "rb");
     assert(file);
     assert(fseek(file, 0, SEEK_END) == 0);
@@ -706,15 +704,23 @@ static XjsVal eval_graph(XjsVm *vm, const char *path, bool return_function) {
     assert(src && fread(src, 1, (size_t)size, file) == (size_t)size);
     src[size] = 0;
     fclose(file);
+    *length = (size_t)size;
+    return src;
+}
 
+/* The repeated-eval path runs the original benchmark including its log.
+ * For the call path, return the same function without invoking it yet. */
+static XjsVal eval_graph(XjsVm *vm, const char *path, bool return_function) {
+    size_t size;
+    char *src = read_script(path, &size);
     if (return_function) {
         char *call = strstr(src, "console.log(run());");
         assert(call);
         strcpy(call, "run;");
-        size = (long)strlen(src);
+        size = strlen(src);
     }
     XjsVal result;
-    XjsStatus status = xjs_eval(vm, src, (size_t)size, &result);
+    XjsStatus status = xjs_eval(vm, src, size, &result);
     free(src);
     if (status != XJS_OK) fprintf(stderr, "%s eval failed, status=%d\n", path, status);
     assert(status == XJS_OK);
@@ -1403,14 +1409,14 @@ static void test_persistent_declarations(bool interpreter) {
 }
 
 /* One fresh standard-library VM per case in tests/semantics.py. */
-static int eval_script(const char *source) {
+static int eval_script(const char *source, size_t size) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm);
     xjs_install_stdlib(vm);
     XjsVal result;
-    XjsStatus status = xjs_eval(vm, source, strlen(source), &result);
+    XjsStatus status = xjs_eval(vm, source, size, &result);
     if (status == XJS_OK) status = xjs_drain_microtasks(vm);
     if (status == XJS_ERR_SYNTAX)
         fprintf(stderr, "SyntaxError %s\n", xjs_last_error_msg(vm));
@@ -1428,7 +1434,14 @@ static int eval_script(const char *source) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--eval")) return eval_script(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--eval")) return eval_script(argv[2], strlen(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "--eval-file")) {
+        size_t size;
+        char *source = read_script(argv[2], &size);
+        int status = eval_script(source, size);
+        free(source);
+        return status;
+    }
     if (argc == 2 && !strcmp(argv[1], "--stress")) {
         for (int mode = 0; mode < 2; ++mode) {
             for (int order = 0; order < 2; ++order) {

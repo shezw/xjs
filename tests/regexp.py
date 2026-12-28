@@ -17,6 +17,34 @@ from semantics import main
 
 
 CASES = {
+    "regexp-recompile": (r"""
+        const re=/(a)/g;
+        const value='aa'.replace(re, (s,x)=>{re.compile('b','i');return x+'!';});
+        console.log(value,re.source,re.flags);
+        const r=/a/g;
+        r.lastIndex={valueOf(){r.compile('b');return 0;}};
+        console.log(r.test('a'),r.source,r.lastIndex);
+    """, "a!a! b i\nfalse b 0"),
+    "regexp-escape": (r"""
+        console.log(RegExp.escape("foo-bar+😀"),RegExp.escape("#\n\u1234\ud800"));
+        const getter=Object.getOwnPropertyDescriptor(RegExp.prototype,'flags').get;
+        console.log(getter.call({global:true,dotAll:1,unicodeSets:true,hasIndices:true}));
+    """, r"\x66oo\x2dbar\+😀 \x23\nሴ\ud800" + "\ndgsv"),
+    "non-bmp-pattern": (r"""
+        const s='😀😀';
+        console.log(/😀+/g.exec(s)[0].length,/😀+/gu.exec(s)[0].length,
+                    /[😀]/g.exec(s)[0].length,/[😀]/v.exec(s)[0].length);
+        console.log(new RegExp('😀','g').test(s),/😀/g.source);
+    """, "2 4 1 2\ntrue 😀"),
+    "regexp-subclass": (r"""
+        class Search extends RegExp {
+            [Symbol.replace](s,v) { return 'hit:'+super[Symbol.replace](s,v); }
+        }
+        const rx=new Search('a','g');
+        console.log(rx instanceof Search,rx instanceof RegExp,'aba'.replaceAll(rx,'x'));
+        RegExp.prototype[Symbol.match]=function(s){return this.source+'@'+s;};
+        console.log('aba'.match('ab'));
+    """, "true true hit:xbx\nab@aba"),
     "indices": (r"""
         const r=/(?<face>😀)(.)/dgu;
         const m=r.exec('中😀好🙂');

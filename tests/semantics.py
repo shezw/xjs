@@ -231,6 +231,49 @@ CASES = {
         console.log(s.length,s[0].charCodeAt(0),s.codePointAt(0),s.charCodeAt(1),t[20000],u[20000],w.length,w[20000]);
         console.log(w.slice(19998,20003),s===String.fromCodePoint(...points),s===t.slice(0,20000));
     """, "20000 55357 128512 56832 A B 40001 A\n😀A😀 true true"),
+    "wide-constant-index": (
+        "const a=[" + ",".join(map(str, range(100000, 165550))) + "];"
+        "function tag(t,n){return t.raw[0]+n;} const s='x';"
+        "console.log(a.length,a[65535],a[65536],a[65549],s,tag`ok${9}`,"
+        "123456789012345678901234567890n.toString());",
+        "65550 165535 165536 165549 x ok9 123456789012345678901234567890"),
+    "template-site": ("""
+        function tag(t, v) { return [t, v]; }
+        function site(v) { return tag`head${v}tail`; }
+        const a=site(1), b=site(2), c=tag`head${3}tail`;
+        console.log(a[0]===b[0],a[0]===c[0],a[1]+b[1]+c[1],
+                    Object.isFrozen(a[0]),Object.isFrozen(a[0].raw),Object.keys(a[0]).join());
+    """, "true false 6 true true 0,1"),
+    "template-method": ("""
+        const obj={value:5, tag(t,x){return this.value+x+t[0].length+t.raw[1].length;}};
+        const tag=(t,x)=>x+t[0]+t[1];
+        console.log(obj.tag`x${7}yz`,tag`a${tag`b${1}c`}d`,`4${0}` / 2 / 1);
+    """, "15 1bcad 20"),
+    "template-escape": ("""
+        function tag(t) {return [t[0]===undefined, t.raw[0].length].join('|');}
+        const value={valueOf(){return 1;},toString(){return 'str';}};
+        console.log(tag`\\xGG`,tag`\\8`,`a${value}b`, '\\377'.charCodeAt(0));
+    """, "true|4 true|2 astrb 255"),
+    "string-argument-order": ("""
+        let log='';
+        const arg=(key,n)=>({valueOf(){log+=key;return n;}});
+        let pos=arg('p',2),key={toString(){log+='k';return 'b';}};
+        let x='abba'.indexOf(key,pos);
+        let y='abba'.slice(arg('s',1),arg('e',3));
+        let z='a,b,c'.split(',',arg('l',2)).join('');
+        let w='a'.padStart(arg('n',3),key);
+        console.log(x,y,z,w,log);
+    """, "2 bb ab bba kpselnk"),
+    "template-legacy-escape": ("""
+        console.log(`\\07`);
+    """, None),
+    "strict-octal-escape": ("""
+        'use strict'; console.log('\\377');
+    """, None),
+    "unescaped-line-break": ("""
+        console.log("a
+        b");
+    """, None),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));
@@ -1673,6 +1716,9 @@ FORMATS = {
     "object-rest-key": b"XJB8",
     "resource-unwind": b"XJB8",
     "with-closure": b"XJB9",
+    "wide-constant-index": b"XJBA",
+    "template-site": b"XJBA",
+    "template-method": b"XJBA",
 }
 
 
@@ -1713,7 +1759,7 @@ def main(cases=CASES, formats=FORMATS, description=__doc__):
             commands = {
                 "cli": [d/"xjs", "run", js],
                 "interp": [d/"xjs", "--no-jit", "run", js],
-                "host": [d/"c_host_test", "--eval", source],
+                "host": [d/"c_host_test", "--eval-file", js],
                 "compile": [d/"xjs", "compile", js, bc],
             }
             if opt.reference:

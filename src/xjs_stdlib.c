@@ -1669,17 +1669,104 @@ static XjsVal fn_String_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const
     return sv;
 }
 
-static XjsVal fn_StrProto_case(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+/* Annex B CreateHTML. The body is unescaped, and only double quotes in
+ * the optional attribute are escaped. Use explicit lengths throughout. */
+static const struct { const char *name, *tag, *attribute; } string_html[] = {
+    {"anchor", "a", "name"}, {"big", "big", NULL}, {"blink", "blink", NULL},
+    {"bold", "b", NULL}, {"fixed", "tt", NULL}, {"fontcolor", "font", "color"},
+    {"fontsize", "font", "size"}, {"italics", "i", NULL}, {"link", "a", "href"},
+    {"small", "small", NULL}, {"strike", "strike", NULL}, {"sub", "sub", NULL},
+    {"sup", "sup", NULL}
+};
+
+static XjsVal fn_StrProto_html(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    if (xjs_is_null(self) || xjs_is_undefined(self)) return throw_te(vm, "String receiver required");
+    size_t i = (uintptr_t)ud;
+    const char *tag = string_html[i].tag, *attr = string_html[i].attribute;
+    XjsVal body = xjs_coerce_string(vm, self);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    XjsVal value = xjs_undefined();
+    if (attr) {
+        xjs_pin(vm, body);
+        value = xjs_coerce_string(vm, argc ? argv[0] : xjs_undefined());
+        xjs_unpin(vm, body);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+    }
+    size_t n = 0, m = 0, t = strlen(tag), a = attr ? strlen(attr) : 0;
+    const char *text = xjs_as_cstr(vm, body, &n);
+    const char *s = attr ? xjs_as_cstr(vm, value, &m) : NULL;
+    if (!text || (attr && !s)) return xjs_undefined();
+    uint64_t size = (uint64_t)n + t*2 + 5;
+    if (attr) {
+        size += (uint64_t)m + a + 4;
+        for (size_t j = 0; j < m; ++j) if (s[j] == '"') size += 5;
+    }
+    if (size >= UINT32_MAX) return throw_re(vm, "Invalid string length");
+    char *buf = xjs_stdlib_resize(vm, NULL, 0, (size_t)size);
+    if (!buf) return xjs_undefined();
+    char *p = buf;
+    *p++ = '<';
+    memcpy(p, tag, t);
+    p += t;
+    if (attr) {
+        *p++ = ' ';
+        memcpy(p, attr, a);
+        p += a;
+        *p++ = '=';
+        *p++ = '"';
+        for (size_t j = 0; j < m; ++j) {
+            if (s[j] == '"') {
+                memcpy(p, "&quot;", 6);
+                p += 6;
+            } else *p++ = s[j];
+        }
+        *p++ = '"';
+    }
+    *p++ = '>';
+    memcpy(p, text, n);
+    p += n;
+    *p++ = '<';
+    *p++ = '/';
+    memcpy(p, tag, t);
+    p[t] = '>';
+    XjsVal result = xjs_string(vm, buf, (size_t)size);
+    xjs_stdlib_resize(vm, buf, (size_t)size, 0);
+    return result;
+}
+
+static XjsVal fn_String_raw(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud; (void)self;
+    return xjs_string_raw(vm, argc, argv);
+}
+
+static XjsVal fn_StrProto_case(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)argc; (void)argv;
-    int upper = (int)(intptr_t)ud;
-    XjsVal sv = xjs_to_string(vm, this_v);
-    size_t len = 0; const char *s = xjs_as_cstr(vm, sv, &len);
-    char *buf = (char *)malloc(len + 1);
-    for (size_t i = 0; i < len; i++)
-        buf[i] = (char)(upper ? toupper((unsigned char)s[i]) : tolower((unsigned char)s[i]));
-    XjsVal out = xjs_string(vm, buf, len);
-    free(buf);
-    return out;
+    if (xjs_is_null(self) || xjs_is_undefined(self)) return throw_te(vm, "String receiver required");
+    XjsVal text = xjs_coerce_string(vm, self);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    return xjs_unicode_transform(vm, text, ud ? -1 : -2);
+}
+
+static XjsVal fn_StrProto_normalize(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud;
+    if (xjs_is_null(self) || xjs_is_undefined(self)) return throw_te(vm, "String receiver required");
+    XjsVal text = xjs_coerce_string(vm, self);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    int form = 0;
+    if (argc && !xjs_is_undefined(argv[0])) {
+        xjs_pin(vm, text);
+        XjsVal arg = xjs_coerce_string(vm, argv[0]);
+        xjs_unpin(vm, text);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        size_t n = 0;
+        const char *s = xjs_as_cstr(vm, arg, &n);
+        if (s && n == 3 && !memcmp(s, "NFC", 3)) form = 0;
+        else if (s && n == 3 && !memcmp(s, "NFD", 3)) form = 1;
+        else if (s && n == 4 && !memcmp(s, "NFKC", 4)) form = 2;
+        else if (s && n == 4 && !memcmp(s, "NFKD", 4)) form = 3;
+        else return throw_re(vm, "Invalid normalization form");
+    }
+    return xjs_unicode_transform(vm, text, form);
 }
 
 static XjsVal fn_StrProto_trim(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -1703,11 +1790,17 @@ static XjsVal fn_StrProto_wellFormed(XjsVm *vm, void *ud, XjsVal this_v, int arg
 
 static XjsVal fn_StrProto_localeCompare(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud;
-    XjsVal a = xjs_to_string(vm, this_v), b = argc > 0 ? xjs_to_string(vm, argv[0]) : mk_str(vm, "undefined");
-    size_t la = 0, lb = 0;
-    const char *pa = xjs_as_cstr(vm, a, &la), *pb = xjs_as_cstr(vm, b, &lb);
-    int c = strcmp(pa ? pa : "", pb ? pb : "");
-    return xjs_i32(c < 0 ? -1 : (c > 0 ? 1 : 0));
+    if (xjs_is_null(this_v) || xjs_is_undefined(this_v)) return throw_te(vm, "String receiver required");
+    XjsVal a = xjs_coerce_string(vm, this_v);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    xjs_pin(vm, a);
+    XjsVal b = xjs_coerce_string(vm, argc ? argv[0] : xjs_undefined());
+    xjs_unpin(vm, a);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    /* No ECMA-402 collation. Compare canonical equivalents identically. */
+    a = xjs_unicode_transform(vm, a, 0);
+    b = xjs_unicode_transform(vm, b, 0);
+    return xjs_i32(xjs_compare_keys(vm, a, b));
 }
 
 /* ─── Number, Boolean, BigInt, Math, Date, URI ──────────────────────────── */
@@ -2678,6 +2771,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, str_proto, "toString", 0, fn_BoxedPrim_valueOf, NULL);
     def_fn(vm, str_proto, "valueOf", 0, fn_BoxedPrim_valueOf, NULL);
     def_val(vm, str_ctor, "fromCharCode", xjs_native_info(vm, xjs_string_builtin("fromCharCode"), "fromCharCode", 1), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+    def_fn(vm, str_ctor, "raw", 1, fn_String_raw, NULL);
     def_val(vm, str_ctor, "fromCodePoint", xjs_native_info(vm, xjs_string_builtin("fromCodePoint"), "fromCodePoint", 1), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     static const struct { const char *name; uint8_t length; } text_methods[] = {
         {"slice", 2}, {"substring", 2}, {"substr", 2}, {"indexOf", 1},
@@ -2698,13 +2792,19 @@ void xjs_install_stdlib(XjsVm *vm) {
                         xjs_native_info(vm, xjs_iterator_builtin(XJS_ITER_STRING), "[Symbol.iterator]", 0), xjs_undefined(), xjs_undefined());
     def_fn(vm, str_proto, "toLowerCase", 0, fn_StrProto_case, (void *)0);
     def_fn(vm, str_proto, "toUpperCase", 0, fn_StrProto_case, (void *)1);
+    def_fn(vm, str_proto, "toLocaleLowerCase", 0, fn_StrProto_case, NULL);
+    def_fn(vm, str_proto, "toLocaleUpperCase", 0, fn_StrProto_case, (void *)1);
+    def_fn(vm, str_proto, "normalize", 0, fn_StrProto_normalize, NULL);
     def_fn(vm, str_proto, "trim", 0, fn_StrProto_trim, (void *)0);
     def_fn(vm, str_proto, "trimStart", 0, fn_StrProto_trim, (void *)1);
-    def_fn(vm, str_proto, "trimLeft", 0, fn_StrProto_trim, (void *)1);
+    def_val(vm, str_proto, "trimLeft", xjs_obj_get(vm, str_proto, "trimStart"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_fn(vm, str_proto, "trimEnd", 0, fn_StrProto_trim, (void *)2);
-    def_fn(vm, str_proto, "trimRight", 0, fn_StrProto_trim, (void *)2);
+    def_val(vm, str_proto, "trimRight", xjs_obj_get(vm, str_proto, "trimEnd"), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_fn(vm, str_proto, "concat", 1, fn_StrProto_concat, NULL);
     def_fn(vm, str_proto, "localeCompare", 1, fn_StrProto_localeCompare, NULL);
+    for (uintptr_t i = 0; i < sizeof(string_html) / sizeof(string_html[0]); ++i)
+        def_fn(vm, str_proto, string_html[i].name, string_html[i].attribute ? 1 : 0,
+               fn_StrProto_html, (void *)i);
     xjs_set_builtin_global(vm, "String", str_ctor);
 
     /* Number, Boolean, BigInt */

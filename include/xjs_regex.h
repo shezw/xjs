@@ -40,6 +40,7 @@ struct XjsReCode {
     int slots;
     int name_skip;
     int repeat;
+    uint32_t refs;
 };
 
 /* Bit positions follow libregexp except for the separate v flag. */
@@ -189,7 +190,34 @@ static int xjs_re_repeat(const uint8_t *p, size_t len, int flags) {
     return mode;
 }
 
+/* In non-Unicode mode the pattern grammar consumes individual UTF-16
+ * code units. Keep the original source for .source and only expand the
+ * supplementary characters in libregexp's parser input. */
+static int xjs_re_code_units(XjsReScope *scope, const uint8_t **data, size_t *len) {
+    const uint8_t *p = *data, *end = p + *len;
+    while (p < end && *p < 0xf0) ++p;
+    if (p == end) return 1;
+    if (*len > (SIZE_MAX-1)/2) return 0;
+    uint8_t *s = xjs_re_resize(scope, NULL, *len*2 + 1);
+    if (!s) return 0;
+    size_t n = (size_t)(p-*data);
+    memcpy(s, *data, n);
+    while (p < end) {
+        if (*p < 0xf0) { s[n++] = *p++; continue; }
+        int cp = unicode_from_utf8(p, end-p > 4 ? 4 : (int)(end-p), &p);
+        if (cp < 0x10000 || cp > 0x10ffff) return 0;
+        cp -= 0x10000;
+        n += (size_t)unicode_to_utf8(s+n, 0xd800 + (cp >> 10));
+        n += (size_t)unicode_to_utf8(s+n, 0xdc00 + (cp & 1023));
+    }
+    s[n] = 0;
+    *data = s;
+    *len = n;
+    return 1;
+}
+
 static int xjs_lre_compile(XjsReCode *out, const uint8_t *p, size_t n, int flags) {
+    int by_unit = !(flags & 144);
     out->repeat = xjs_re_repeat(p, n, flags);
     if (flags & 128) {
 #ifdef LRE_FLAG_UNICODE_SETS
@@ -199,7 +227,7 @@ static int xjs_lre_compile(XjsReCode *out, const uint8_t *p, size_t n, int flags
 #endif
     }
     XjsReScope scope = {out, NULL, NULL};
-    out->program = xjs_re_parse(&scope, p, n, flags);
+    out->program = (!by_unit || xjs_re_code_units(&scope, &p, &n)) ? xjs_re_parse(&scope, p, n, flags) : NULL;
     xjs_re_finish(&scope, out->program);
     if (!out->program) return 0;
     out->count = lre_get_capture_count(out->program);
@@ -293,11 +321,19 @@ static inline int xjs_rx_compile(void *ctx, void *raw, const uint8_t *p, uint32_
     code->driver = (const XjsReDriver *)ctx;
     code->mem = mem;
     code->resize = resize;
+    code->refs = 1;
     return code->driver->compile(code, p, len, flags);
+}
+/* A callback may recompile a RegExp during an earlier match. Hold the
+ * active program until its input, captures and names are no longer used. */
+static inline void xjs_rx_retain(void *raw) {
+    if (raw) ++((XjsReCode *)raw)->refs;
 }
 static inline void xjs_rx_release(void *raw) {
     XjsReCode *code = (XjsReCode *)raw;
+    if (!code || --code->refs) return;
     code->driver->release(code);
+    code->resize(code->mem, code, sizeof(*code), 0);
 }
 static inline uint32_t xjs_rx_count(void *raw) { return ((XjsReCode *)raw)->count; }
 static inline size_t xjs_rx_bytes(void *raw) {

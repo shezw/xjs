@@ -168,6 +168,34 @@ pub struct RegexInput {
     }
 }
 
+// Escape a literal fragment, including the first alphanumeric when it
+// could become part of a preceding decimal or hexadecimal escape.
+pub fn regex_escape(IsolateHeap* heap, const u8* text, u32 length) -> JsVal {
+    JsonWriter out;
+    out.init(&heap->mem, 64);
+    defer out.release();
+    u32 i = 0;
+    while i < length && !heap->mem.oom {
+        u32 start = i;
+        u32 cp = utf8_next(text, length, &i);
+        bool initial = start == 0 && ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122));
+        if cp < 128 && memchr("^$\\.*+?()[]{}|/" as <const void*>, cp as <i32>, 15) != null {
+            out.push_byte(92); out.push_byte(cp as <u8>);
+        } else if cp >= 9 && cp <= 13 {
+            out.push_byte(92); out.push_byte("tnvfr".ptr[cp-9] as <u8>);
+        } else if initial || js_whitespace(cp) || (cp >= 0xD800 && cp <= 0xDFFF) ||
+            (cp < 128 && memchr(",-=<>#&!%:;@~'`\"" as <const void*>, cp as <i32>, 16) != null) {
+            char[8] buf;
+            if cp < 256 { _ = snprintf(&buf[0], 8, "\\x%02x", cp); }
+            else { _ = snprintf(&buf[0], 8, "\\u%04x", cp); }
+            out.push_bytes((&buf[0]) as <const u8*>, cp < 256 ? 4 : 6);
+        } else {
+            out.push_bytes(&text[start], i-start);
+        }
+    }
+    return out.finish(heap);
+}
+
 // The original pattern stays intact for matching. Escape only its public
 // source representation so new RegExp("a/b").toString() is a valid literal.
 pub fn regex_source(IsolateHeap* heap, JsVal raw, const u8* p, u32 len) -> JsVal {

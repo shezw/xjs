@@ -126,6 +126,9 @@ pub fn xjs_eval_source(XjsVm*? vm_opt, const char*? src_opt, usize len, XjsVal*?
 
     Compiler comp;
     comp.regexp_driver = vm->iso.regexp_driver;
+    u32 entry = vm->mod.entry_proto; u32 protos = vm->mod.protos_len;
+    u32 code = vm->mod.code_len; u32 consts = vm->mod.consts_len;
+    u32 ics = vm->mod.ic_total; u32 upvals = vm->mod.upvals_len;
     comp.inherited_strict = strict;
     bool ok = comp.compile_eval(&vm->mod, src_opt as <const u8*>, len as <u32>);
     if !ok {
@@ -136,6 +139,23 @@ pub fn xjs_eval_source(XjsVm*? vm_opt, const char*? src_opt, usize len, XjsVal*?
     if vm->iso.heap.mem.oom { return XJS_ERR_OOM; }
 
     JsVal res = vm->iso.run();
+    // Literal-only eval has no escaping function, template site, or inline
+    // cache. Reuse its temporary instructions and constants on the next
+    // call. Returned strings and regexps still reference the atom pool.
+    if vm->mod.protos_len == protos + 1 && vm->mod.ic_total == ics && vm->mod.upvals_len == upvals {
+        bool temporary = true;
+        for (u32 i = code; i < vm->mod.code_len; i++) {
+            u8 op = dec_op(vm->mod.code[i]);
+            if op != OP_LOADK && op != OP_MOV && op != OP_LOADI && op != OP_LOAD_PRIM &&
+               op != OP_NEW_REGEX && op != OP_CONST_HIGH && op != OP_LOAD_BIGINT && op != OP_RET && op != OP_RET_UNDEF {
+                temporary = false; break;
+            }
+        }
+        if temporary {
+            vm->mod.protos_len = protos; vm->mod.entry_proto = entry;
+            vm->mod.code_len = code; vm->mod.consts_len = consts;
+        }
+    }
     if let out = out_opt { *out = res; }
     if vm->iso.heap.mem.oom { return XJS_ERR_OOM; }
     if vm->iso.has_exception { return XJS_ERR_EXCEPTION; }
@@ -1710,6 +1730,58 @@ pub fn xjs_string_well_formed(XjsVm*? vm_opt, XjsVal text, bool replace) -> XjsV
         utf8_append(vm->iso.heap.strs[val_as_u32(out)].data as <u8*>, &at, 0xFFFDu);
     }
     return replace ? out : JS_TRUE;
+}
+
+// Account the Unicode library's temporary buffers to the embedding VM.
+pub fn xjs_stdlib_resize(void*? opaque, void*? ptr, usize old_size, usize size) -> void*? {
+    if opaque == null { return null; }
+    XjsVmImpl* vm = opaque as <XjsVmImpl*>;
+    return vm->iso.heap.mem.realloc_sized(ptr, old_size, size);
+}
+
+pub fn xjs_string_raw(XjsVm*? vm_opt, i32 argc, const XjsVal*? args) -> XjsVal {
+    if vm_opt == null || (argc > 0 && args == null) { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    JsVal tpl = iso->to_object(argc > 0 ? args[0] : JS_UNDEFINED);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    iso->heap.pin_val(tpl);
+    defer iso->heap.unpin_val(tpl);
+    JsVal value = iso->get_prop_full(tpl, iso->intern_key_bytes("raw".ptr as <const u8*>, 3), iso->reg_sp + 8);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    JsVal raw = iso->to_object(value);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    iso->heap.pin_val(raw);
+    defer iso->heap.unpin_val(raw);
+    JsVal size = iso->get_prop_full(raw, iso->intern_key_bytes("length".ptr as <const u8*>, 6), iso->reg_sp + 8);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    f64 length = iso->coerce_number(size);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    u64 count = !(length > 0.0) ? 0 : (length >= 9007199254740991.0 ? 9007199254740991 : length as <u64>);
+    JsonWriter text;
+    text.init(&iso->heap.mem, 64);
+    defer text.release();
+    for (u64 i = 0; i < count; i++) {
+        if !iso->iteration_poll() { return JS_UNDEFINED; }
+        if i > 0 && i < argc as <u64> {
+            JsVal sub = iso->coerce_string(args[i]);
+            if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+            const u8*? buf = null; u32 len = 0;
+            iso->get_str_slice(sub, &buf, &len);
+            text.push_bytes(buf as <const u8*>, len);
+            if iso->heap.mem.oom { return JS_UNDEFINED; }
+        }
+        JsVal part = iso->get_prop_full(raw, iso->val_to_key_atom(val_num(i as <f64>)), iso->reg_sp + 8);
+        if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+        JsVal s = iso->coerce_string(part);
+        if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+        const u8*? p = null; u32 n = 0;
+        iso->get_str_slice(s, &p, &n);
+        text.push_bytes(p as <const u8*>, n);
+        if iso->heap.mem.oom { return JS_UNDEFINED; }
+    }
+    text.len = utf8_pair_surrogates(text.buf as <u8*>, text.len);
+    return text.finish(&iso->heap);
 }
 
 pub fn xjs_string_concat(XjsVm*? vm_opt, XjsVal recv, i32 argc, const XjsVal*? args) -> XjsVal {

@@ -146,6 +146,7 @@ pub struct JsObjectAux {
     u8           has_accessor = 0;
     u8           reordered = 0;
     u8           null_proto = 0;
+    u8           regexp_derived = 0;
     u32          weak_next = FREE_NONE; // Only used while tracing a WeakRef.
     JsVal        aux_val0 = 0;   // Proxy target / Bound fn / WeakRef target / RegExp pattern
     JsVal        aux_val1 = 0;   // Proxy handler / Bound this / RegExp flags
@@ -860,7 +861,6 @@ pub struct IsolateHeap {
         if let ax = o->aux {
             if xjs_rx_available() != 0 && o->special_kind == OBJ_KIND_REGEX && ax->exotic_ctx != null {
                 xjs_rx_release(ax->exotic_ctx as <void*>);
-                self.mem.free_sized(ax->exotic_ctx, xjs_rx_code_size() as <usize>);
             }
             if let ds = ax->descs {
                 self.mem.free_sized(ds as <void*>, (ax->descs_cap as <usize>) * sizeof<JsPropDesc>());

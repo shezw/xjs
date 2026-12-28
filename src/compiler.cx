@@ -476,6 +476,9 @@ pub struct Compiler {
     HoistedFn*?    hoisted = null;
     u32            hoisted_count = 0;
     u32            hoisted_cap = 0;
+    u32*?          const_slots = null;
+    u32            const_capacity = 0;
+    u32            first_constant = 0;
 
     u32            class_priv_depth = 0;
     u32            pending_label = 0xFFFFFFFFu;
@@ -770,13 +773,22 @@ pub struct Compiler {
         }
     }
 
+    fn regex_line_break(u32 p) -> bool {
+        u8 c = self.src[p];
+        return c == 10 || c == 13 || (c == 0xE2 && p+2 < self.src_len && self.src[p+1] == 0x80 &&
+                                      (self.src[p+2] == 0xA8 || self.src[p+2] == 0xA9));
+    }
+
     fn scan_regex_at(u32 start, u32* out_pat_start, u32* out_pat_len, u32* out_flags_start, u32* out_flags_len) -> bool {
         u32 p = start + 1;
         bool in_class = false;
         while p < self.src_len {
             u8 ch = self.src[p];
-            if ch == '\n' as <u8> || ch == '\r' as <u8> { return false; }
-            if ch == '\\' as <u8> && p + 1 < self.src_len { p += 2; continue; }
+            if self.regex_line_break(p) { return false; }
+            if ch == 92 && p + 1 < self.src_len {
+                if self.regex_line_break(p + 1) { return false; }
+                p += 2; continue;
+            }
             if ch == '[' as <u8> { in_class = true; p += 1; continue; }
             if ch == ']' as <u8> { in_class = false; p += 1; continue; }
             if ch == '/' as <u8> && !in_class {
@@ -915,6 +927,7 @@ pub struct Compiler {
             }
             u32 slen = self.pos - str_start;
             if self.pos < self.src_len { self.pos += 1; }
+            else { self.fail("unterminated string"); }
             self.cur.write(TK_STR, str_start, slen, line);
             self.prev_can_end_expr = true;
             return;
@@ -1106,17 +1119,25 @@ pub struct Compiler {
         self.next_token();
     }
 
-    fn intern_escaped_str(u32 start, u32 len) -> u32 {
+    fn intern_escaped_str(u32 start, u32 len, bool template_text = false, bool tagged = false, bool raw = false) -> u32 {
         bool has_esc = false;
         for (u32 i = 0; i < len; i++) {
-            if self.src[start + i] == '\\' as <u8> { has_esc = true; break; }
+            if (!raw && self.src[start + i] == 92) || self.src[start + i] == 13 || self.src[start + i] == 10 { has_esc = true; break; }
         }
         if !has_esc { return self.mod->intern_atom(&self.src[start], len); }
-        u8* tmp = malloc((len as <usize>) * 4 + 4) as <u8*>;
+        void*? mem = malloc((len as <usize>) + 1);
+        if mem == null { self.fail("out of memory decoding string"); return 0; }
+        defer free(mem);
+        u8* tmp = mem as <u8*>;
+        bool invalid = false;
         u32 di = 0; u32 si = 0;
         while si < len {
             u8 c = self.src[start + si];
-            if c == '\\' as <u8> && si + 1 < len {
+            if c == 13 || c == 10 {
+                if !template_text { invalid = true; break; }
+                tmp[di] = 10; di += 1; si += 1;
+                if c == 13 && si < len && self.src[start+si] == 10 { si += 1; }
+            } else if !raw && c == 92 && si + 1 < len {
                 si += 1;
                 u8 e = self.src[start + si];
                 if      e == 'n' as <u8>  { tmp[di] = '\n' as <u8>; di += 1; si += 1; }
@@ -1125,7 +1146,25 @@ pub struct Compiler {
                 else if e == 'b' as <u8>  { tmp[di] = 8u; di += 1; si += 1; }
                 else if e == 'f' as <u8>  { tmp[di] = 12u; di += 1; si += 1; }
                 else if e == 'v' as <u8>  { tmp[di] = 11u; di += 1; si += 1; }
-                else if e == '0' as <u8>  { tmp[di] = 0u; di += 1; si += 1; }
+                else if self.is_digit(e) {
+                    bool octal = e != 48 || (si+1 < len && self.is_digit(self.src[start+si+1]));
+                    if octal && (template_text || (self.sp >= 0 ? self.fs()->strict : self.script_strict)) {
+                        invalid = true; break;
+                    }
+                    si += 1;
+                    if e >= 56 { tmp[di] = e; di += 1; }
+                    else {
+                        u32 unit = (e - 48) as <u32>;
+                        u32 more = e <= 51 ? 2 : 1;
+                        while more != 0 && si < len && self.src[start+si] >= 48 && self.src[start+si] <= 55 {
+                            unit = unit * 8 + ((self.src[start+si] - 48) as <u32>);
+                            si += 1; more -= 1;
+                        }
+                        utf8_append(tmp, &di, unit);
+                    }
+                }
+                else if e == 0xE2 && si+2 < len && self.src[start+si+1] == 0x80 &&
+                        (self.src[start+si+2] == 0xA8 || self.src[start+si+2] == 0xA9) { si += 3; }
                 else if e == '\n' as <u8> { si += 1; }
                 else if e == '\r' as <u8> { si += 1; if si < len && self.src[start + si] == '\n' as <u8> { si += 1; } }
                 else if e == 'x' as <u8> && si + 2 < len {
@@ -1134,7 +1173,7 @@ pub struct Compiler {
                     if h1 >= 0 && h2 >= 0 {
                         utf8_append(tmp, &di, ((h1 << 4) | h2) as <u32>);
                         si += 3;
-                    } else { self.fail("invalid string escape"); break; }
+                    } else { invalid = true; break; }
                 } else if e == 'u' as <u8> && si + 1 < len && self.src[start + si + 1] == '{' as <u8> {
                     u32 p2 = si + 2; u32 cp = 0;
                     while p2 < len && self.src[start + p2] != '}' as <u8> {
@@ -1146,7 +1185,7 @@ pub struct Compiler {
                     if p2 > si + 2 && p2 < len && self.src[start + p2] == '}' as <u8> {
                         utf8_append(tmp, &di, cp);
                         si = p2 + 1;
-                    } else { self.fail("invalid string escape"); break; }
+                    } else { invalid = true; break; }
                 } else if e == 'u' as <u8> && si + 4 < len {
                     i32 h1 = self.hex_val(self.src[start + si + 1]);
                     i32 h2 = self.hex_val(self.src[start + si + 2]);
@@ -1156,20 +1195,26 @@ pub struct Compiler {
                         u32 cp = ((h1 << 12) | (h2 << 8) | (h3 << 4) | h4) as <u32>;
                         utf8_append(tmp, &di, cp);
                         si += 5;
-                    } else { self.fail("invalid string escape"); break; }
+                    } else { invalid = true; break; }
                 } else if e == 'u' as <u8> || e == 'x' as <u8> {
-                    self.fail("incomplete string escape"); break;
+                    invalid = true; break;
                 } else { tmp[di] = e; di += 1; si += 1; }
             } else { tmp[di] = c; di += 1; si += 1; }
         }
-        u32 atom = self.mod->intern_atom(tmp as <const u8*>, di);
-        free(tmp as <void*>);
-        return atom;
+        if invalid {
+            if tagged { return 0xFFFFFFFFu; }
+            self.fail("invalid string escape or line break"); return 0;
+        }
+        if !raw { di = utf8_pair_surrogates(tmp, di); }
+        return self.mod->intern_atom(tmp as <const u8*>, di);
     }
 
     // ─── Scope Stack & Register Helpers ───────────────────────────────────────
 
     fn free_compile_state() {
+        if let slots = self.const_slots {
+            free(slots as <void*>); self.const_slots = null; self.const_capacity = 0;
+        }
         for (u32 i = 0; i < self.scopes_len; i++) {
             if let scope = self.scopes[i].ptr {
                 scope->free_buffers();
@@ -1395,8 +1440,8 @@ pub struct Compiler {
         } else {
             u8 mark = self.fs()->reg_top;
             u8 kreg = self.alloc_reg();
-            u16 k = self.mod->add_const(val_shared_str(prop_atom));
-            _ = self.emit(enc_abx(OP_LOADK, kreg, k));
+            u32 k = self.constant(val_shared_str(prop_atom));
+            self.emit_constant(OP_LOADK, kreg, k);
             _ = self.emit(enc_abc(OP_GET_ELEM, dst, obj_reg, kreg));
             self.free_regs_to(mark);
         }
@@ -1409,8 +1454,8 @@ pub struct Compiler {
         } else {
             u8 mark = self.fs()->reg_top;
             u8 kreg = self.alloc_reg();
-            u16 k = self.mod->add_const(val_shared_str(prop_atom));
-            _ = self.emit(enc_abx(OP_LOADK, kreg, k));
+            u32 k = self.constant(val_shared_str(prop_atom));
+            self.emit_constant(OP_LOADK, kreg, k);
             _ = self.emit(enc_abc(OP_SET_ELEM, obj_reg, kreg, val_reg));
             self.free_regs_to(mark);
         }
@@ -2233,8 +2278,8 @@ pub struct Compiler {
         FuncScope* body = self.fs();
         if self_r != 255 && body->self_referenced {
             if body->upval_count == 0 && dst_reg != 255 {
-                u16 self_k = self.mod->add_const(val_func(pidx));
-                body->callee_init = enc_abx(OP_LOADK, self_r, self_k);
+                u32 self_k = self.constant(val_func(pidx));
+                body->callee_init = self_k < 65536 ? enc_abx(OP_LOADK, self_r, self_k as <u16>) : enc_abc(OP_CALLEE, self_r, 0, 0);
             } else {
                 body->callee_init = enc_abc(OP_CALLEE, self_r, 0, 0);
             }
@@ -2244,8 +2289,8 @@ pub struct Compiler {
         if dst_reg != 255 {
             u32 start = self.cur_code_len();
             if uvc == 0 {
-                u16 k = self.mod->add_const(val_func(done_pidx));
-                _ = self.emit(enc_abx(OP_LOADK, dst_reg, k));
+                u32 k = self.constant(val_func(done_pidx));
+                self.emit_constant(OP_LOADK, dst_reg, k);
             } else {
                 _ = self.emit(enc_abx(OP_CLOSURE, dst_reg, done_pidx as <u16>));
             }
@@ -2488,7 +2533,7 @@ pub struct Compiler {
         if captures != 0 || fresh {
             _ = self.emit(enc_abx(fresh ? OP_FRESH_CLOSURE : OP_CLOSURE, dst, proto as <u16>));
         } else {
-            _ = self.emit(enc_abx(OP_LOADK, dst, self.mod->add_const(val_func(proto))));
+            self.emit_constant(OP_LOADK, dst, self.constant(val_func(proto)));
         }
     }
 
@@ -2538,7 +2583,7 @@ pub struct Compiler {
                 self.emit_private_init(item, recv, val);
             } else {
                 if item->key_pos != 0 { self.get_class_capture(key, item->key_reg); }
-                else { _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(item->atom)))); }
+                else { self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(item->atom))); }
                 _ = self.emit(enc_abc(OP_DEF_FIELD, recv, val, key));
             }
         }
@@ -2566,7 +2611,7 @@ pub struct Compiler {
             u8 key = item->key_reg;
             if item->key_pos == 0 {
                 key = temp;
-                _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(item->atom))));
+                self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(item->atom)));
             }
             if item->is_static { op = getter ? OP_DEF_STATIC_CGET : (setter ? OP_DEF_STATIC_CSET : OP_DEF_STATIC_COMP); }
             else { op = getter ? OP_DEF_CLASS_CGET : (setter ? OP_DEF_CLASS_CSET : OP_DEF_COMP_METHOD); }
@@ -2838,7 +2883,7 @@ pub struct Compiler {
             if base == 255 {
                 base = self.alloc_reg();
                 key = self.alloc_reg();
-                _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(atom))));
+                self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(atom)));
             } else { found[count++] = self.emit(enc_asbx(OP_JMP_TRUE, base, 0)); }
             u8 obj = f->locals[w->index].reg;
             if scope != self.sp {
@@ -2856,7 +2901,7 @@ pub struct Compiler {
 
     fn with_operation(u8 op, u8 value, u8 base, u32 atom) {
         u8 key = self.alloc_reg();
-        _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(atom))));
+        self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(atom)));
         _ = self.emit(enc_abc(op, value, base, key));
         self.free_regs_to(key);
     }
@@ -3181,7 +3226,7 @@ pub struct Compiler {
                 self.next_token();
                 if exclude != 255 || (assign && self.cur.kind == TK_COLON) {
                     key = self.alloc_reg();
-                    _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(name))));
+                    self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(name)));
                 }
             }
             if exclude != 255 { _ = self.emit(enc_abc(OP_ARR_PUSH, exclude, key, 0)); }
@@ -3851,8 +3896,8 @@ pub struct Compiler {
                             _ = self.emit(enc_abc(OP_DEL_PROP, dst, obj_r, ic));
                         } else {
                             u8 kr = self.alloc_reg();
-                            u16 k = self.mod->add_const(val_shared_str(patom));
-                            _ = self.emit(enc_abx(OP_LOADK, kr, k));
+                            u32 k = self.constant(val_shared_str(patom));
+                            self.emit_constant(OP_LOADK, kr, k);
                             _ = self.emit(enc_abc(OP_DEL_ELEM, dst, obj_r, kr));
                         }
                         deleted = true;
@@ -4014,7 +4059,12 @@ pub struct Compiler {
             } else {
                 self.compile_primary_into(call_base);
             }
-            while self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK {
+            while self.cur.kind == TK_DOT || self.cur.kind == TK_LBRACK || self.cur.kind == TK_BACKTICK {
+                if self.cur.kind == TK_BACKTICK {
+                    self.compile_tagged_template(call_base, 0xFFFFFFFFu, false);
+                    if self.has_error { return; }
+                    continue;
+                }
                 if self.cur.kind == TK_DOT {
                     self.next_token();
                     if self.cur.kind == TK_PRIV_IDENT {
@@ -4024,7 +4074,8 @@ pub struct Compiler {
                     } else if self.is_prop_name_tok(self.cur.kind) {
                         u32 patom = self.current_atom();
                         self.next_token();
-                        self.emit_get_prop_atom(call_base, call_base, patom);
+                        if self.cur.kind == TK_BACKTICK { self.compile_tagged_template(call_base, patom, true); }
+                        else { self.emit_get_prop_atom(call_base, call_base, patom); }
                     } else {
                         self.fail("expected property name after '.'"); return;
                     }
@@ -4053,12 +4104,12 @@ pub struct Compiler {
                 i64 nv = -self.cur.ival;
                 self.next_token();
                 if nv == 0 {
-                    u16 k = self.mod->add_const(val_f64(-0.0));
-                    _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                    u32 k = self.constant(val_f64(-0.0));
+                    self.emit_constant(OP_LOADK, dst, k);
                 } else { self.emit_load_int(dst, nv); }
                 return;
             }
-            if self.cur.kind == TK_FLOAT { f64 nf = -self.cur.fval; self.next_token(); u16 k = self.mod->add_const(val_f64(nf)); _ = self.emit(enc_abx(OP_LOADK, dst, k)); return; }
+            if self.cur.kind == TK_FLOAT { f64 nf = -self.cur.fval; self.next_token(); u32 k = self.constant(val_f64(nf)); self.emit_constant(OP_LOADK, dst, k); return; }
             self.compile_unary_into(dst);
             _ = self.emit(enc_abc(OP_NEG, dst, dst, 0));
             return;
@@ -4149,15 +4200,54 @@ pub struct Compiler {
         self.compile_postfix_into(dst);
     }
 
+    // Keep small scripts allocation-free. Large literals otherwise require
+    // a linear scan per entry, quadratic in the size of the constant pool.
+    fn constant_slot(u32* slots, u32 cap, JsVal value) -> u32 {
+        u32 hash = ((value ^ (value >> 32)) as <u32>) * 2654435761u;
+        u32 slot = (hash ^ (hash >> 16)) & (cap - 1);
+        while slots[slot] != 0 && self.mod->consts[slots[slot]-1] != value {
+            slot = (slot + 1) & (cap - 1);
+        }
+        return slot;
+    }
+
+    fn constant(JsVal value) -> u32 {
+        u32 n = self.mod->consts_len;
+        if n - self.first_constant < 512 { return self.mod->add_const(value); }
+        if n >= self.const_capacity / 2 {
+            if n >= 0x20000000u { self.fail("too many constants"); return 0; }
+            u32 cap = 2048;
+            while cap / 2 <= n { cap *= 2; }
+            void*? mem = calloc(cap as <usize>, sizeof<u32>());
+            if mem == null { self.fail("out of memory indexing constants"); return 0; }
+            u32* slots = mem as <u32*>;
+            for (u32 i = 0; i < n; i++) {
+                u32 at = self.constant_slot(slots, cap, self.mod->consts[i]);
+                if slots[at] == 0 { slots[at] = i + 1; }
+            }
+            if let old = self.const_slots { free(old as <void*>); }
+            self.const_slots = slots; self.const_capacity = cap;
+        }
+        u32 at = self.constant_slot(self.const_slots as <u32*>, self.const_capacity, value);
+        if self.const_slots[at] != 0 { return self.const_slots[at] - 1; }
+        self.const_slots[at] = n + 1;
+        return self.mod->append_const(value);
+    }
+
+    fn emit_constant(u8 op, u8 dst, u32 index) {
+        if index >= 65536 { _ = self.emit(enc_abx(OP_CONST_HIGH, 0, (index >> 16) as <u16>)); }
+        _ = self.emit(enc_abx(op, dst, index as <u16>));
+    }
+
     fn emit_load_int(u8 dst, i64 v) {
         if v >= -32768 && v <= 32767 {
             _ = self.emit(enc_asbx(OP_LOADI, dst, v as <i32>));
         } else if v >= -2147483648 && v <= 2147483647 {
-            u16 k = self.mod->add_const(val_i32(v as <i32>));
-            _ = self.emit(enc_abx(OP_LOADK, dst, k));
+            u32 k = self.constant(val_i32(v as <i32>));
+            self.emit_constant(OP_LOADK, dst, k);
         } else {
-            u16 k = self.mod->add_const(val_f64(v as <f64>));
-            _ = self.emit(enc_abx(OP_LOADK, dst, k));
+            u32 k = self.constant(val_f64(v as <f64>));
+            self.emit_constant(OP_LOADK, dst, k);
         }
     }
 
@@ -4165,8 +4255,8 @@ pub struct Compiler {
         self.expect(TK_LPAREN, "expected '('");
         u8 mark = self.fs()->reg_top;
         u8 call_base = self.alloc_reg();
-        u16 fk = self.mod->add_const(val_native_func(native_id));
-        _ = self.emit(enc_abx(OP_LOADK, call_base, fk));
+        u32 fk = self.constant(val_native_func(native_id));
+        self.emit_constant(OP_LOADK, call_base, fk);
         self.compile_call_args_or_spread(call_base, 0xFF, false, false, dst);
         self.free_regs_to(mark);
     }
@@ -4189,8 +4279,8 @@ pub struct Compiler {
         u8 mark = self.fs()->reg_top;
         if has_sp {
             u8 call_base = self.alloc_reg();
-            u16 fk = self.mod->add_const(val_func(pidx));
-            _ = self.emit(enc_abx(OP_LOADK, call_base, fk));
+            u32 fk = self.constant(val_func(pidx));
+            self.emit_constant(OP_LOADK, call_base, fk);
             self.compile_call_args_or_spread(call_base, 0xFF, false, false, dst);
             self.free_regs_to(mark);
             return;
@@ -4253,7 +4343,7 @@ pub struct Compiler {
                     if !self.fs()->static_method && !self.fs()->is_arrow { ic = self.alloc_ic(atom); }
                     if ic == 255 {
                         key = self.alloc_reg();
-                        _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(atom))));
+                        self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(atom)));
                     }
                 }
                 bool call = self.cur.kind == TK_LPAREN;
@@ -4778,18 +4868,14 @@ pub struct Compiler {
         } else {
             _ = self.emit(enc_abc(OP_MOV, call_base, dst, 0));
         }
-        u8 strs_reg = self.alloc_reg(); // arg 0 = cooked strings array
-        _ = self.emit(enc_abx(OP_NEW_ARR, strs_reg, 0));
-        u8 raw_reg = self.alloc_reg();
-        _ = self.emit(enc_abx(OP_NEW_ARR, raw_reg, 0));
-        u32 raw_atom = self.mod->intern_cstr("raw");
-        self.emit_set_prop_atom(strs_reg, raw_reg, raw_atom);
-
-        // Collect expression value temps separately, then copy to call_base + 2..
-        u8[32] expr_regs;
-        u8 expr_cnt = 0;
-        u8 tmp = self.alloc_reg();
-
+        u8 strs_reg = self.alloc_reg();
+        u32 prefix = self.emit(enc_abc(OP_NOP, 0, 0, 0));
+        u32 site = self.emit(enc_abx(OP_TEMPLATE, strs_reg, 0));
+        // Reserve contiguous argument registers, even for nested tags.
+        // Delay appending the strings until all substitutions are compiled.
+        JsVal[496] parts;
+        u32 n = 0;
+        bool closed = false;
         while self.pos < self.src_len && !self.has_error {
             u32 chunk_start = self.pos;
             while self.pos < self.src_len {
@@ -4804,44 +4890,39 @@ pub struct Compiler {
                 }
             }
             u32 chunk_len = self.pos - chunk_start;
-            u32 cooked_atom = self.intern_escaped_str(chunk_start, chunk_len);
-            u16 ck = self.mod->add_const(val_shared_str(cooked_atom));
-            _ = self.emit(enc_abx(OP_LOADK, tmp, ck));
-            _ = self.emit(enc_abc(OP_ARR_PUSH, strs_reg, tmp, 0));
-            u32 r_atom = self.mod->intern_atom(&self.src[chunk_start], chunk_len);
-            u16 rk = self.mod->add_const(val_shared_str(r_atom));
-            _ = self.emit(enc_abx(OP_LOADK, tmp, rk));
-            _ = self.emit(enc_abc(OP_ARR_PUSH, raw_reg, tmp, 0));
+            u32 cooked_atom = self.intern_escaped_str(chunk_start, chunk_len, true, true);
+            u32 raw_atom = self.intern_escaped_str(chunk_start, chunk_len, true, true, true);
+            if n >= 248 { self.fail("too many template substitutions"); return; }
+            parts[2*n] = cooked_atom == 0xFFFFFFFFu ? JS_UNDEFINED : val_shared_str(cooked_atom);
+            parts[2*n+1] = val_shared_str(raw_atom);
+            n += 1;
 
             if self.pos >= self.src_len { self.fail("unterminated tagged template"); break; }
             if self.src[self.pos] == '`' as <u8> {
                 self.pos += 1;
+                closed = true;
                 break;
             }
+            self.prev_can_end_expr = false;
             self.pos += 2; // eat '${'
             self.next_token();
             u8 er = self.alloc_reg();
             self.compile_expr_into(er);
-            if expr_cnt < 32 { expr_regs[expr_cnt] = er; expr_cnt += 1; }
+            self.free_regs_to(er + 1);
             if self.cur.kind != TK_RBRACE { self.fail("expected '}' in tagged template"); break; }
         }
 
-        // Layout contiguous call frame: [fn_reg, arg0=strs, arg1..argN=exprs]
-        u8 cbase = self.alloc_reg();
-        _ = self.emit(enc_abc(OP_MOV, cbase, call_base, 0));
-        u8 a0 = self.alloc_reg();
-        _ = self.emit(enc_abc(OP_MOV, a0, strs_reg, 0));
-        for (u8 i = 0; i < expr_cnt; i++) {
-            u8 ai = self.alloc_reg();
-            _ = self.emit(enc_abc(OP_MOV, ai, expr_regs[i], 0));
-        }
-        u8 argc = 1 + expr_cnt;
+        if !closed { self.fail("unterminated tagged template"); return; }
+        u32 k = self.mod->append_const(val_u32(n));
+        for (u32 i = 0; i < 2*n; i++) { _ = self.mod->append_const(parts[i]); }
+        if k >= 65536 { self.fs()->code_buf[prefix] = enc_abx(OP_CONST_HIGH, 0, (k >> 16) as <u16>); }
+        self.fs()->code_buf[site] = enc_abx(OP_TEMPLATE, strs_reg, k as <u16>);
         if is_method {
-            _ = self.emit(enc_abc(OP_CALL_METHOD, cbase, recv_reg, argc));
+            _ = self.emit(enc_abc(OP_CALL_METHOD, call_base, recv_reg, n as <u8>));
         } else {
-            _ = self.emit(enc_abc(OP_CALL, cbase, argc, 0));
+            _ = self.emit(enc_abc(OP_CALL, call_base, n as <u8>, 0));
         }
-        if dst != cbase { _ = self.emit(enc_abc(OP_MOV, dst, cbase, 0)); }
+        _ = self.emit(enc_abc(OP_MOV, dst, call_base, 0));
         self.free_regs_to(mark);
         self.prev_can_end_expr = true;
         self.next_token();
@@ -4868,13 +4949,13 @@ pub struct Compiler {
             }
             u32 chunk_len = self.pos - chunk_start;
             if chunk_len > 0 {
-                u32 atom = self.intern_escaped_str(chunk_start, chunk_len);
-                u16 k = self.mod->add_const(val_shared_str(atom));
+                u32 atom = self.intern_escaped_str(chunk_start, chunk_len, true);
+                u32 k = self.constant(val_shared_str(atom));
                 if !has_part {
-                    _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                    self.emit_constant(OP_LOADK, dst, k);
                     has_part = true;
                 } else {
-                    _ = self.emit(enc_abx(OP_LOADK, tmp, k));
+                    self.emit_constant(OP_LOADK, tmp, k);
                     _ = self.emit(enc_abc(OP_ADD, dst, dst, tmp));
                 }
             }
@@ -4885,6 +4966,7 @@ pub struct Compiler {
             }
             if self.pos + 1 < self.src_len && self.src[self.pos] == '$' as <u8> && self.src[self.pos + 1] == '{' as <u8> {
                 self.pos += 2;
+                self.prev_can_end_expr = false;
                 self.next_token();
                 if !has_part {
                     self.compile_expr_into(dst);
@@ -4892,6 +4974,7 @@ pub struct Compiler {
                     has_part = true;
                 } else {
                     self.compile_expr_into(tmp);
+                    _ = self.emit(enc_abc(OP_TO_STR, tmp, tmp, 0));
                     _ = self.emit(enc_abc(OP_ADD, dst, dst, tmp));
                 }
                 if self.cur.kind != TK_RBRACE {
@@ -4905,10 +4988,11 @@ pub struct Compiler {
         }
         if !has_part {
             u32 empty_a = self.mod->intern_cstr("");
-            u16 k = self.mod->add_const(val_shared_str(empty_a));
-            _ = self.emit(enc_abx(OP_LOADK, dst, k));
+            u32 k = self.constant(val_shared_str(empty_a));
+            self.emit_constant(OP_LOADK, dst, k);
         }
         self.free_regs_to(mark);
+        self.prev_can_end_expr = true;
         self.next_token();
     }
 
@@ -4964,33 +5048,33 @@ pub struct Compiler {
         }
         if !self.is_eval_mode && self.binding_flags(atom) == 0 && self.find_hoisted_fn(atom) < 0 {
             if atom == ATOM_ERROR {
-                u16 k = self.mod->add_const(val_class(CLASS_ID_ERROR));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_class(CLASS_ID_ERROR));
+                self.emit_constant(OP_LOADK, dst, k);
                 return;
             }
             if atom == ATOM_TYPEERROR {
-                u16 k = self.mod->add_const(val_class(CLASS_ID_TYPEERROR));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_class(CLASS_ID_TYPEERROR));
+                self.emit_constant(OP_LOADK, dst, k);
                 return;
             }
             if atom == ATOM_RANGEERROR {
-                u16 k = self.mod->add_const(val_class(CLASS_ID_RANGEERROR));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_class(CLASS_ID_RANGEERROR));
+                self.emit_constant(OP_LOADK, dst, k);
                 return;
             }
             if atom == self.atom_print {
-                u16 k = self.mod->add_const(val_native_func(NATIVE_PRINT));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_native_func(NATIVE_PRINT));
+                self.emit_constant(OP_LOADK, dst, k);
                 return;
             }
             if atom == self.atom_native_inc {
-                u16 k = self.mod->add_const(val_native_func(NATIVE_BRIDGE_INC));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_native_func(NATIVE_BRIDGE_INC));
+                self.emit_constant(OP_LOADK, dst, k);
                 return;
             }
             if atom == self.atom_queueMicrotask {
-                u16 k = self.mod->add_const(val_native_func(NATIVE_QUEUE_MICROTASK));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_native_func(NATIVE_QUEUE_MICROTASK));
+                self.emit_constant(OP_LOADK, dst, k);
                 return;
             }
         }
@@ -5020,8 +5104,8 @@ pub struct Compiler {
         }
         i32 pidx = self.find_hoisted_fn(atom);
         if !self.is_eval_mode && pidx >= 0 {
-            u16 k = self.mod->add_const(val_func(pidx as <u32>));
-            _ = self.emit(enc_abx(OP_LOADK, dst, k));
+            u32 k = self.constant(val_func(pidx as <u32>));
+            self.emit_constant(OP_LOADK, dst, k);
             return;
         }
         u16 gidx = self.mod->intern_global(atom);
@@ -5104,14 +5188,14 @@ pub struct Compiler {
         u8 first = self.alloc_reg();
         u8 second = self.alloc_reg();
         _ = self.emit(enc_abc(OP_TYPEOF, base, value, 0));
-        _ = self.emit(enc_abx(OP_LOADK, first, self.mod->add_const(val_shared_str(self.mod->intern_cstr("object")))));
+        self.emit_constant(OP_LOADK, first, self.constant(val_shared_str(self.mod->intern_cstr("object"))));
         _ = self.emit(enc_abc(OP_EQ, second, base, first));
         u32 apply = self.emit(enc_asbx(OP_JMP_TRUE, second, 0));
-        _ = self.emit(enc_abx(OP_LOADK, first, self.mod->add_const(val_shared_str(self.mod->intern_cstr("function")))));
+        self.emit_constant(OP_LOADK, first, self.constant(val_shared_str(self.mod->intern_cstr("function"))));
         _ = self.emit(enc_abc(OP_EQ, second, base, first));
         u32 skip = self.emit(enc_asbx(OP_JMP_FALSE, second, 0));
         self.patch_jmp(apply, self.cur_code_len());
-        _ = self.emit(enc_abx(OP_LOADK, base, self.mod->add_const(val_native_func(NATIVE_SET_PROTO))));
+        self.emit_constant(OP_LOADK, base, self.constant(val_native_func(NATIVE_SET_PROTO)));
         _ = self.emit(enc_abc(OP_MOV, first, obj, 0));
         _ = self.emit(enc_abc(OP_MOV, second, value, 0));
         _ = self.emit(enc_abc(OP_CALL, base, 2, 0));
@@ -5124,7 +5208,7 @@ pub struct Compiler {
             self.emit_set_prop_atom(obj, value, atom); return;
         }
         u8 key = self.alloc_reg();
-        _ = self.emit(enc_abx(OP_LOADK, key, self.mod->add_const(val_shared_str(atom))));
+        self.emit_constant(OP_LOADK, key, self.constant(val_shared_str(atom)));
         _ = self.emit(enc_abc(OP_DEF_FIELD, obj, value, key));
     }
 
@@ -5151,10 +5235,10 @@ pub struct Compiler {
                 self.next_token();
                 u8 mark = self.fs()->reg_top;
                 u8 pr = self.alloc_reg(); u8 fr = self.alloc_reg();
-                u16 pk = self.mod->add_const(val_shared_str(pat_atom));
-                u16 fk = self.mod->add_const(val_shared_str(flg_atom));
-                _ = self.emit(enc_abx(OP_LOADK, pr, pk));
-                _ = self.emit(enc_abx(OP_LOADK, fr, fk));
+                u32 pk = self.constant(val_shared_str(pat_atom));
+                u32 fk = self.constant(val_shared_str(flg_atom));
+                self.emit_constant(OP_LOADK, pr, pk);
+                self.emit_constant(OP_LOADK, fr, fk);
                 _ = self.emit(enc_abc(OP_NEW_REGEX, dst, pr, fr));
                 self.free_regs_to(mark);
             case TK_INT:
@@ -5163,17 +5247,17 @@ pub struct Compiler {
             case TK_BIGINT:
                 u32 atom = self.mod->intern_atom(&self.src[self.cur.start], self.cur.len - 1);
                 self.next_token();
-                u16 k = self.mod->add_const(val_shared_str(atom));
-                _ = self.emit(enc_abx(OP_LOAD_BIGINT, dst, k));
+                u32 k = self.constant(val_shared_str(atom));
+                self.emit_constant(OP_LOAD_BIGINT, dst, k);
             case TK_FLOAT:
                 f64 fv = self.cur.fval; self.next_token();
-                u16 k = self.mod->add_const(val_f64(fv));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_f64(fv));
+                self.emit_constant(OP_LOADK, dst, k);
             case TK_STR:
                 u32 atom = self.intern_escaped_str(self.cur.start, self.cur.len);
                 self.next_token();
-                u16 k = self.mod->add_const(val_shared_str(atom));
-                _ = self.emit(enc_abx(OP_LOADK, dst, k));
+                u32 k = self.constant(val_shared_str(atom));
+                self.emit_constant(OP_LOADK, dst, k);
             case TK_BACKTICK:
                 self.compile_template_into(dst);
             case TK_TRUE:
@@ -5334,8 +5418,8 @@ pub struct Compiler {
                                 if ic < 255 {
                                     _ = self.emit(enc_abc(OP_DEF_GETTER, dst, vreg, ic));
                                 } else {
-                                    u16 kk = self.mod->add_const(val_shared_str(katom));
-                                    _ = self.emit(enc_abx(OP_LOADK, kreg, kk));
+                                    u32 kk = self.constant(val_shared_str(katom));
+                                    self.emit_constant(OP_LOADK, kreg, kk);
                                     _ = self.emit(enc_abc(OP_DEF_COMP_GET, dst, kreg, vreg));
                                 }
                             } else if acc_kind == 2 {
@@ -5343,8 +5427,8 @@ pub struct Compiler {
                                 if ic < 255 {
                                     _ = self.emit(enc_abc(OP_DEF_SETTER, dst, vreg, ic));
                                 } else {
-                                    u16 kk = self.mod->add_const(val_shared_str(katom));
-                                    _ = self.emit(enc_abx(OP_LOADK, kreg, kk));
+                                    u32 kk = self.constant(val_shared_str(katom));
+                                    self.emit_constant(OP_LOADK, kreg, kk);
                                     _ = self.emit(enc_abc(OP_DEF_COMP_SET, dst, kreg, vreg));
                                 }
                             } else {
@@ -5376,9 +5460,12 @@ pub struct Compiler {
                 self.expect(TK_RBRACE, "expected '}'");
             case TK_LBRACK:
                 self.next_token();
-                _ = self.emit(enc_abc(OP_NEW_ARR, dst, 4, 0));
+                u32 alloc = self.emit(enc_abc(OP_NEW_ARR, dst, 0, 0));
+                u32 elements = 0;
+                bool spread = false;
                 u8 mark = self.fs()->reg_top;
                 while self.cur.kind != TK_RBRACK && self.cur.kind != TK_EOF && !self.has_error {
+                    elements += 1;
                     if self.cur.kind == TK_COMMA {
                         _ = self.emit(enc_abc(OP_ARR_HOLE, dst, 0, 0));
                         self.next_token();
@@ -5389,6 +5476,7 @@ pub struct Compiler {
                     u8 vreg = self.alloc_reg();
                     self.compile_assign_into(vreg);
                     if is_sp {
+                        spread = true;
                         _ = self.emit(enc_abc(OP_ARR_SPREAD, dst, vreg, 0));
                     } else {
                         _ = self.emit(enc_abc(OP_ARR_PUSH, dst, vreg, 0));
@@ -5397,6 +5485,10 @@ pub struct Compiler {
                     if self.cur.kind == TK_COMMA { self.next_token(); } else { break; }
                 }
                 self.expect(TK_RBRACK, "expected ']'");
+                // Allocate small literal arrays once at their actual size.
+                // Use geometric growth for spreads and large literals.
+                u8 cap = spread ? 4 : (elements > 255 ? 128 : elements as <u8>);
+                self.fs()->code_buf[alloc] = enc_abc(OP_NEW_ARR, dst, cap, 0);
             default:
                 self.fail("unexpected token in expression");
         }
@@ -6619,6 +6711,7 @@ pub struct Compiler {
     pub fn compile(SharedModule* m, const u8* src, u32 len) -> bool {
         defer self.free_compile_state();
         self.src = src; self.src_len = len; self.mod = m;
+        self.first_constant = m->consts_len;
         self.has_error = false; self.error_pos = 0; self.hoisted_count = 0; self.sp = -1; self.with_count = 0;
         self.class_priv_depth = 0;
         self.pending_label = 0xFFFFFFFFu; self.prev_can_end_expr = false;
@@ -6740,9 +6833,9 @@ pub struct Compiler {
             for (u32 i = 0; i < self.hoisted_count && !self.has_error; i++) {
                 HoistedFn* hf = &self.hoisted[i];
                 u16 slot = self.mod->intern_global(hf->atom);
-                u16 k = self.mod->add_const(val_func(hf->proto_idx));
+                u32 k = self.constant(val_func(hf->proto_idx));
                 _ = self.emit(enc_abx(OP_DECLARE_GLOBAL, BIND_VAR, slot));
-                _ = self.emit(enc_abx(OP_LOADK, reg, k));
+                self.emit_constant(OP_LOADK, reg, k);
                 _ = self.emit(enc_abx(OP_SET_GLOBAL, reg, slot));
             }
             self.free_regs_to(mark);
@@ -6789,8 +6882,15 @@ pub struct Compiler {
     // Incremental compilation onto an existing SharedModule (for persistent C host `xjs_eval`)
     pub fn compile_eval(SharedModule* m, const u8* src, u32 len) -> bool {
         self.is_eval_mode = true;
-        bool ok = self.compile(m, src, len);
-        if !ok { return false; }
-        return true;
+        u32 entry = m->entry_proto; u32 protos = m->protos_len;
+        u32 code = m->code_len; u32 consts = m->consts_len;
+        u32 upvals = m->upvals_len; u32 ics = m->ic_total; u32 globals = m->globals_len;
+        if self.compile(m, src, len) { return true; }
+        // Failed incremental parses must not consume executable slots.
+        // Atoms remain interned because running code can refer to them.
+        m->entry_proto = entry; m->protos_len = protos;
+        m->code_len = code; m->consts_len = consts;
+        m->upvals_len = upvals; m->ic_total = ics; m->globals_len = globals;
+        return false;
     }
 }

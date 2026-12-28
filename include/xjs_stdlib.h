@@ -69,6 +69,9 @@ XjsStatus xjs_eval_source(XjsVm *vm, const char *source, size_t len, XjsVal *res
 XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool typed_only);
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
 XjsVal xjs_string_trim(XjsVm *vm, XjsVal text, bool start, bool end);
+void *xjs_stdlib_resize(void *vm, void *ptr, size_t old_size, size_t size);
+XjsVal xjs_string_raw(XjsVm *vm, int argc, const XjsVal *argv);
+XjsVal xjs_unicode_transform(XjsVm *vm, XjsVal text, int op);
 XjsVal xjs_string_concat(XjsVm *vm, XjsVal recv, int argc, const XjsVal *argv);
 XjsVal xjs_uri_transform(XjsVm *vm, XjsVal value, uint8_t mode);
 XjsVal xjs_string_well_formed(XjsVm *vm, XjsVal text, bool replace);

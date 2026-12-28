@@ -18,6 +18,87 @@ static void def_fn(XjsVm *vm, XjsVal obj, const char *name, uint8_t length, XjsN
     xjs_obj_define_prop(vm, obj, k, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE, fv, xjs_undefined(), xjs_undefined());
 }
 
+/* -1 and -2 select the Unicode default upper/lower mappings. Nonnegative
+ * operations use libunicode's four normalization forms. Keep temporary
+ * buffers on the VM allocator, including partial decompositions on error. */
+static uint32_t text_next(const uint8_t **scan, const uint8_t *end) {
+    const uint8_t *p = *scan;
+    int cp = unicode_from_utf8(p, end - p > 4 ? 4 : (int)(end - p), scan);
+    if (cp < 0 || cp > 0x10ffff) { *scan = p + 1; return 0xfffd; }
+    return (uint32_t)cp;
+}
+
+static bool followed_by_cased(const uint8_t *p, const uint8_t *end) {
+    while (p < end) {
+        uint32_t c = text_next(&p, end);
+        if (!lre_is_case_ignorable(c)) return lre_is_cased(c);
+    }
+    return false;
+}
+
+static int append_codepoint(DynBuf *s, uint32_t c) {
+    uint8_t buf[UTF8_CHAR_LEN_MAX];
+    int n = unicode_to_utf8(buf, c);
+    return dbuf_put(s, buf, (size_t)n);
+}
+
+XjsVal xjs_unicode_transform(XjsVm *vm, XjsVal text, int op) {
+    size_t size = 0;
+    const uint8_t *p = (const uint8_t *)xjs_as_cstr(vm, text, &size);
+    if (!p || !size) return text;
+    const uint8_t *start_text = p, *end = p + size;
+    XjsReCode alloc = {.resize = xjs_stdlib_resize, .mem = vm};
+    XjsReScope scope = {.code = &alloc};
+    XjsVal result = xjs_undefined();
+    DynBuf out;
+    dbuf_init2(&out, &scope, xjs_re_resize);
+    if (op < 0) {
+        bool lower = op == -2, cased = false;
+        while (p < end) {
+            uint32_t c = text_next(&p, end);
+            if (c < 128) {
+                bool a = c >= 'a' && c <= 'z', b = c >= 'A' && c <= 'Z';
+                uint8_t mapped = (uint8_t)(lower ? (b ? c+32 : c) : (a ? c-32 : c));
+                if (dbuf_putc(&out, mapped)) goto done;
+                if (!lre_is_case_ignorable(c)) cased = a || b;
+                continue;
+            }
+            uint32_t mapped[LRE_CC_RES_LEN_MAX];
+            int n;
+            if (lower && c == 0x03a3 && cased && !followed_by_cased(p, end)) {
+                mapped[0] = 0x03c2;
+                n = 1;
+            } else n = lre_case_conv(mapped, c, lower);
+            for (int i = 0; i < n; ++i) if (append_codepoint(&out, mapped[i])) goto done;
+            if (!lre_is_case_ignorable(c)) cased = lre_is_cased(c);
+        }
+    } else {
+        const uint8_t *start = p;
+        while (p < end && *p < 128) ++p;
+        if (p == end) return text;
+        size_t count = (size_t)(p-start);
+        while (p < end) { text_next(&p, end); ++count; }
+        if (count > INT32_MAX || count > SIZE_MAX/sizeof(uint32_t)) {
+            xjs_throw(vm, xjs_new_error(vm, 2, "String too large to normalize"));
+            goto done;
+        }
+        uint32_t *input = xjs_re_resize(&scope, NULL, count * sizeof(uint32_t)), *output = NULL;
+        if (!input) goto done;
+        for (size_t i = 0; i < count; i++) input[i] = text_next(&start, end);
+        int n = unicode_normalize(&output, input, (int)count, (UnicodeNormalizationEnum)op,
+                                  &scope, xjs_re_resize);
+        xjs_re_resize(&scope, input, 0);
+        if (n < 0) goto done;
+        for (int i = 0; i < n; ++i) if (append_codepoint(&out, output[i])) goto done;
+        xjs_re_resize(&scope, output, 0);
+    }
+    result = out.size == size && !memcmp(start_text, out.buf, size)
+        ? text : xjs_string(vm, (const char *)out.buf, out.size);
+done:
+    xjs_re_finish(&scope, NULL);
+    return result;
+}
+
 /* ─── ArrayBuffer, DataView, All 11 TypedArrays ─────────────────────────── */
 
 /* The shared %TypedArray%.prototype accessors must also work when
