@@ -296,6 +296,7 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
 
     XjsVal re_ctor = xjs_install_regexp_driver(vm, xjs_rx_default());
     xjs_set_proto(vm, xjs_class_get_proto(vm, re_ctor), obj_proto);
+    xjs_install_species(vm, re_ctor);
     xjs_set_builtin_global(vm, "RegExp", re_ctor);
 
     /* ArrayBuffer & SharedArrayBuffer */

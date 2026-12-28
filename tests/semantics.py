@@ -205,6 +205,26 @@ CASES = {
         for(let j=0;j<64;j++){let m=new Map([[j,1]]);}a.push(i);return i!==3;}};
         console.log([...s.intersection(t)].join(),a.join());
     """, "1,4 1,3,4"),
+    "numeric-string-grammar": ("""
+        console.log(Number('0b101'),Number('0o17'),Number('0x1ffffffffffeff'),
+            Number('-0x11'),Number('INFINITY'),Number('Infinity'),Number('0x1.8p2'));
+    """, "5 15 9007199254740735 NaN NaN Infinity NaN"),
+    "bigint-coercion-order": ("""
+        let log='';
+        const bits={valueOf(){log+='a';return 8}}, n={valueOf(){log+='b';return '255'}};
+        const x=BigInt.asIntN(bits,n);
+        try{BigInt.asUintN(-1,n)}catch(e){log+=e.name}
+        console.log(String(x),log,String(BigInt({valueOf(){return 21}})));
+    """, "-1 abRangeError 21"),
+    "power-coercion-order": ("""
+        let log='';
+        function operand(k,v){log+=k;return {valueOf(){log+=k;return v}}}
+        try{operand('a',Symbol())**operand('b',2)}catch(e){log+=e.name}
+        console.log(log,1**NaN,(-1)**Infinity,(-2)**2,2**-2);
+    """, "abaTypeError NaN NaN 4 0.25"),
+    "power-unary-early-error": ("""
+        let a=-2 ** 2;
+    """, None),
     "json-callbacks": ("""
         const obj={a:1,b:2,c:{a:4,x:9}};
         console.log(JSON.stringify(obj,['c','a','c',null]));

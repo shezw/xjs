@@ -70,8 +70,11 @@ XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
 XjsVal xjs_string_trim(XjsVm *vm, XjsVal text, bool start, bool end);
 XjsVal xjs_string_concat(XjsVm *vm, XjsVal recv, int argc, const XjsVal *argv);
+XjsVal xjs_uri_transform(XjsVm *vm, XjsVal value, uint8_t mode);
 XjsVal xjs_string_well_formed(XjsVm *vm, XjsVal text, bool replace);
 XjsVal xjs_coerce_string(XjsVm *vm, XjsVal value);
+XjsVal xjs_default_primitive(XjsVm *vm, XjsVal value);
+XjsVal xjs_number_value(XjsVm *vm, XjsVal value);
 double xjs_coerce_number(XjsVm *vm, XjsVal value);
 bool xjs_to_boolean(XjsVm *vm, XjsVal value);
 XjsVal xjs_symbol_builtin(void);

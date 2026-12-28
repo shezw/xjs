@@ -3632,8 +3632,13 @@ pub struct Compiler {
     }
 
     fn compile_pow_into(u8 dst) {
+        i32 first = self.cur.kind;
         self.compile_unary_into(dst);
         if self.cur.kind == TK_POW {
+            if first == TK_VOID || first == TK_TYPEOF || first == TK_DELETE || first == TK_BIT_NOT ||
+               first == TK_NOT || first == TK_PLUS || first == TK_MINUS || first == TK_AWAIT {
+                self.fail("unparenthesized unary expression before **"); return;
+            }
             self.next_token();
             u8 mark = self.fs()->reg_top; u8 rhs = self.alloc_reg();
             self.compile_pow_into(rhs);

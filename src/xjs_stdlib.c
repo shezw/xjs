@@ -394,6 +394,7 @@ static XjsVal fn_ObjProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc,
             if (sk == XJS_OBJ_MAP) return mk_str(vm, "[object Map]");
             if (sk == XJS_OBJ_SET) return mk_str(vm, "[object Set]");
             if (sk == XJS_OBJ_REGEX) return mk_str(vm, "[object RegExp]");
+            if (sk == XJS_OBJ_ERROR) return mk_str(vm, "[object Error]");
             if (sk == XJS_OBJ_DATE) return mk_str(vm, "[object Date]");
             if (sk == XJS_OBJ_WEAKMAP) return mk_str(vm, "[object WeakMap]");
             if (sk == XJS_OBJ_WEAKSET) return mk_str(vm, "[object WeakSet]");
@@ -1713,8 +1714,7 @@ static XjsVal fn_StrProto_localeCompare(XjsVm *vm, void *ud, XjsVal this_v, int 
 
 static XjsVal fn_Number_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    XjsVal v = argc == 0 ? xjs_i32(0) : xjs_is_bigint(argv[0]) ? xjs_to_number(vm, argv[0])
-                                                          : xjs_f64(xjs_coerce_number(vm, argv[0]));
+    XjsVal v = argc == 0 ? xjs_i32(0) : xjs_number_value(vm, argv[0]);
     if (xjs_has_exception(vm)) return xjs_undefined();
     XjsVal target = xjs_get_new_target(vm);
     return xjs_is_undefined(target) ? v : box_primitive(vm, v, target);
@@ -1769,11 +1769,11 @@ static XjsVal fn_Number_isSafeInteger(XjsVm *vm, void *ud, XjsVal this_v, int ar
 }
 static XjsVal fn_global_isNaN(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    return xjs_bool(argc == 0 || isnan(xjs_as_f64(xjs_to_number(vm, argv[0]))));
+    return xjs_bool(argc == 0 || isnan(xjs_coerce_number(vm, argv[0])));
 }
 static XjsVal fn_global_isFinite(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
-    return xjs_bool(argc > 0 && isfinite(xjs_as_f64(xjs_to_number(vm, argv[0]))));
+    return xjs_bool(argc > 0 && isfinite(xjs_coerce_number(vm, argv[0])));
 }
 static XjsVal fn_parseInt(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
@@ -1823,45 +1823,221 @@ static XjsVal fn_parseFloat(XjsVm *vm, void *ud, XjsVal this_v, int argc, const 
     double d = strtod(s, &end);
     return end == s ? xjs_f64(NAN) : xjs_f64(d);
 }
-static XjsVal fn_NumProto_toFixed(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud;
-    this_v = primitive_receiver(vm, this_v, false);
+enum { NUM_FIXED, NUM_EXP, NUM_PRECISION };
+
+/* Select the representation after rounding, so 9.99 at precision 2 is
+   "10". The exact decimal expansion of a finite binary64 needs at most
+   767 significant digits (53 bits times 5^1074). Keep its first discarded
+   digit for ECMAScript's tie rule instead of libc's round-to-even. */
+static XjsVal fn_NumProto_format(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    int mode = (int)(uintptr_t)ud;
+    XjsVal number = primitive_receiver(vm, self, false);
     if (xjs_has_exception(vm)) return xjs_undefined();
-    double d = xjs_as_f64(this_v);
-    double precision = argc > 0 ? trunc(xjs_coerce_number(vm, argv[0])) : 0;
+    double value = xjs_as_f64(number);
+    bool omit = !argc || xjs_is_undefined(argv[0]);
+    if (mode == NUM_PRECISION && omit) return xjs_to_string(vm, number);
+    double p = omit ? 0 : trunc(xjs_coerce_number(vm, argv[0]));
     if (xjs_has_exception(vm)) return xjs_undefined();
-    if (precision < 0 || precision > 100) return throw_re(vm, "toFixed() digits out of range");
-    if (!isfinite(d) || fabs(d) >= 1e21) return xjs_to_string(vm, this_v);
-    if (d == 0) d = 0;
-    int digits = isnan(precision) ? 0 : (int)precision;
-    char buf[160]; int n = snprintf(buf, sizeof(buf), "%.*f", digits, d);
+    if (isnan(p)) p = 0;
+    if (mode != NUM_FIXED && !isfinite(value)) return xjs_to_string(vm, number);
+    if (p < (mode == NUM_PRECISION ? 1 : 0) || p > 100) return throw_re(vm, "Digits out of range");
+    if (!isfinite(value) || (mode == NUM_FIXED && fabs(value) >= 1e21)) return xjs_to_string(vm, number);
+
+    char digits[800], out[144];
+    int exp, n, at = 0, precision = (int)p;
+    if (value < 0) out[at++] = '-';
+    double x = fabs(value);
+    if (mode == NUM_EXP && omit) {
+        // Find the shortest significand whose decimal value rounds back to x.
+        for (n = 1; n <= 17; ++n) {
+            snprintf(digits, sizeof digits, "%.*e", n - 1, x);
+            if (strtod(digits, NULL) == x) break;
+        }
+        exp = atoi(strchr(digits, 'e') + 1);
+        if (n > 1) memmove(digits + 1, digits + 2, (size_t)n - 1);
+    } else {
+        snprintf(digits, sizeof digits, "%.767e", x);
+        exp = atoi(strchr(digits, 'e') + 1);
+        n = mode == NUM_FIXED ? exp + 1 + precision : precision + (mode == NUM_EXP);
+        memmove(digits + 1, digits + 2, 767);
+        if (n < 0 || (n == 0 && digits[0] < '5')) {
+            digits[0] = '0';
+            n = 1;
+            exp = 0;
+        } else if (digits[n] >= '5') {
+            int i = n;
+            while (i && digits[i-1] == '9') digits[--i] = '0';
+            if (i) ++digits[i-1];
+            else {
+                digits[0] = '1';
+                ++exp;
+                if (mode == NUM_FIXED) {
+                    if (n) digits[n] = '0';
+                    ++n;
+                }
+            }
+        }
+    }
+
+    if (mode == NUM_EXP || (mode == NUM_PRECISION && (exp < -6 || exp >= precision))) {
+        out[at++] = digits[0];
+        if (n > 1) out[at++] = '.';
+        for (int i = 1; i < n; ++i) out[at++] = digits[i];
+        at += snprintf(out + at, sizeof out - (size_t)at, "e%+d", exp);
+    } else {
+        int end = mode == NUM_FIXED ? exp + 1 + precision : n;
+        if (exp < 0) out[at++] = '0';
+        for (int i = exp < 0 ? exp + 1 : 0; i < end; ++i) {
+            if (i == exp + 1) out[at++] = '.';
+            out[at++] = i >= 0 && i < n ? digits[i] : '0';
+        }
+    }
+    return xjs_string(vm, out, (size_t)at);
+}
+/* Exact base conversion. In units of 2^-1088 even half the smallest
+   subnormal is integral. For fractional output, stop when a neighboring
+   radix numeral lies in the rounding interval of the input double. */
+enum { RADIX_WORDS = 34 };
+
+static unsigned radix_mul(uint32_t *v, unsigned base) {
+    uint64_t carry = 0;
+    for (unsigned i = 0; i < RADIX_WORDS; ++i) {
+        carry += (uint64_t)v[i] * base;
+        v[i] = (uint32_t)carry;
+        carry >>= 32;
+    }
+    return (unsigned)carry;
+}
+
+static void radix_init(uint32_t *v, uint64_t sig, int shift) {
+    unsigned pos = (unsigned)shift / 32;
+    unsigned left = (unsigned)shift % 32;
+    if (pos < RADIX_WORDS) v[pos] = (uint32_t)(sig << left);
+    if (pos + 1 < RADIX_WORDS) v[pos+1] = (uint32_t)(sig >> (32 - left));
+    if (left && pos + 2 < RADIX_WORDS) v[pos+2] = (uint32_t)(sig >> (64 - left));
+}
+
+static int radix_compare(const uint32_t *a, const uint32_t *b) {
+    for (unsigned i = RADIX_WORDS; i-- > 0;) {
+        if (a[i] != b[i]) return a[i] > b[i] ? 1 : -1;
+    }
+    return 0;
+}
+
+static XjsVal number_radix(XjsVm *vm, double d, unsigned base) {
+    if (d == 0) return mk_str(vm, "0");
+    static const char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof bits);
+    int exp = (int)((bits >> 52) & 2047);
+    uint64_t sig = bits & ((UINT64_C(1) << 52) - 1);
+    bool binade = !sig && exp > 1;
+    if (exp) sig |= UINT64_C(1) << 52;
+    int shift = (exp ? exp : 1) - 1075;
+    uint32_t whole[RADIX_WORDS] = {0};
+    if (shift >= 0) radix_init(whole, sig, shift);
+    else if (shift > -53) radix_init(whole, sig >> -shift, 0);
+    bool odd = (whole[0] & 1) != 0;
+    char buf[1100];
+    int top = RADIX_WORDS, n = 0;
+    do {
+        uint64_t rem = 0;
+        for (int i = top; i-- > 0;) {
+            uint64_t v = (rem << 32) | whole[i];
+            whole[i] = (uint32_t)(v / base);
+            rem = v % base;
+        }
+        buf[n++] = (char)rem;
+        while (top && whole[top-1] == 0) --top;
+    } while (top);
+    for (int i = 0; i < n / 2; ++i) {
+        char tmp = buf[i];
+        buf[i] = buf[n-i-1];
+        buf[n-i-1] = tmp;
+    }
+    if (fabs(d) != trunc(fabs(d))) {
+        // A fractional value has at most 52 binary integer digits. Digits
+        // before and after the point together fit in 1076 bytes.
+        uint32_t frac[RADIX_WORDS] = {0}, low[RADIX_WORDS] = {0}, high[RADIX_WORDS] = {0};
+        int point = n;
+        buf[n++] = '.';
+        radix_init(frac, sig, 1088 + shift);
+        radix_init(low, 1, 1087 + shift - binade);
+        radix_init(high, 1, 1087 + shift);
+        while (n < (int)sizeof buf - 2) {
+            unsigned digit = radix_mul(frac, base);
+            buf[n++] = (char)digit;
+            odd = ((odd * base + digit) & 1u) != 0;
+            // whole is zero after division. Reuse it for 1 - frac.
+            uint64_t carry = 1;
+            for (unsigned i = 0; i < RADIX_WORDS; ++i) {
+                carry += (uint32_t)~frac[i];
+                whole[i] = (uint32_t)carry;
+                carry >>= 32;
+            }
+            if (carry) break;
+            int down = radix_mul(low, base) ? 1 : radix_compare(low, frac);
+            int up = radix_mul(high, base) ? 1 : radix_compare(high, whole);
+            bool can_down = down > 0 || (down == 0 && !(sig & 1));
+            bool can_up = up > 0 || (up == 0 && !(sig & 1));
+            if (!can_down && !can_up) continue;
+            int side = radix_compare(frac, whole);
+            if (can_up && (!can_down || side > 0 || (side == 0 && odd))) {
+                int i = n;
+                while (i > 0) {
+                    --i;
+                    if (i == point) continue;
+                    if (++buf[i] != (int)base) break;
+                    buf[i] = 0;
+                }
+                while (n > point + 1 && !buf[n-1]) --n;
+                if (n == point + 1) --n;
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < n; ++i)
+        if (buf[i] != '.') buf[i] = alphabet[(unsigned char)buf[i]];
+    if (d < 0) {
+        memmove(buf + 1, buf, (size_t)n++);
+        buf[0] = '-';
+    }
     return xjs_string(vm, buf, (size_t)n);
 }
+
 static XjsVal fn_NumProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud;
     this_v = primitive_receiver(vm, this_v, false);
     if (xjs_has_exception(vm)) return xjs_undefined();
-    int radix = (argc > 0 && !xjs_is_undefined(argv[0])) ? xjs_as_i32(argv[0]) : 10;
-    if (radix == 10) return xjs_to_string(vm, this_v);
-    if (radix < 2 || radix > 36) return throw_re(vm, "toString() radix out of range");
+    double base = argc && !xjs_is_undefined(argv[0]) ? trunc(xjs_coerce_number(vm, argv[0])) : 10;
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (base == 10) return xjs_to_string(vm, this_v);
+    if (!(base >= 2 && base <= 36)) return throw_re(vm, "toString() radix out of range");
     double d = xjs_as_f64(this_v);
-    if (!isfinite(d)) return xjs_to_string(vm, this_v);
-    bool neg = d < 0;
-    unsigned long long u = (unsigned long long)(neg ? -d : d);
-    static const char *digs = "0123456789abcdefghijklmnopqrstuvwxyz";
-    char tmp[80]; int p = 79; tmp[p] = '\0';
-    if (u == 0) tmp[--p] = '0';
-    else while (u > 0 && p > 1) { tmp[--p] = digs[u % (unsigned)radix]; u /= (unsigned)radix; }
-    if (neg) tmp[--p] = '-';
-    return mk_str(vm, tmp + p);
+    return isfinite(d) ? number_radix(vm, d, (unsigned)base) : xjs_to_string(vm, this_v);
 }
 
 /* Math */
+/* Half precision has 11 significant bits, with subnormals spaced 2^-24.
+   Round from binary64 directly, including exact halfway cases. */
+static double f16_round(double x) {
+    double a = fabs(x);
+    if (!isfinite(x) || a == 0) return x;
+    if (a >= 65520) return copysign(INFINITY, x);
+    int exp;
+    frexp(a, &exp);
+    int shift = exp < -13 ? -24 : exp - 11;
+    double units = ldexp(a, -shift);
+    int integer = (int)units;
+    double frac = units - integer;
+    if (frac > 0.5 || (frac == 0.5 && (integer & 1))) ++integer;
+    return copysign(ldexp(integer, shift), x);
+}
+
 static XjsVal fn_Math_unary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    for (int i = 0; i < argc && i < 1; ++i)
-        if (xjs_is_bigint(argv[i])) return throw_te(vm, "Cannot convert BigInt to Number");
-    (void)vm; (void)this_v;
-    double x = argc > 0 ? xjs_as_f64(xjs_to_number(vm, argv[0])) : NAN;
+    (void)this_v;
+    double x = argc > 0 ? xjs_coerce_number(vm, argv[0]) : NAN;
+    if (xjs_has_exception(vm)) return xjs_undefined();
     switch ((int)(intptr_t)ud) {
         case 0: return xjs_f64(fabs(x));
         case 1: return xjs_f64(acos(x));
@@ -1882,7 +2058,11 @@ static XjsVal fn_Math_unary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const 
         case 16: return xjs_f64(log1p(x));
         case 17: return xjs_f64(log10(x));
         case 18: return xjs_f64(log2(x));
-        case 19: return xjs_f64(floor(x + 0.5));
+        case 19: {
+            if (x >= -0.5 && x < 0) return xjs_f64(-0.0);
+            double integral = floor(x);
+            return xjs_f64(x - integral >= 0.5 ? integral + 1 : integral);
+        }
         case 20: return xjs_f64(isnan(x) ? NAN : (x > 0 ? 1.0 : (x < 0 ? -1.0 : x)));
         case 21: return xjs_f64(sin(x));
         case 22: return xjs_f64(sinh(x));
@@ -1890,44 +2070,45 @@ static XjsVal fn_Math_unary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const 
         case 24: return xjs_f64(tan(x));
         case 25: return xjs_f64(tanh(x));
         case 26: return xjs_f64(trunc(x));
-        case 27: { uint32_t u = (uint32_t)xjs_as_i32(argv[0]); return xjs_i32(u == 0 ? 32 : __builtin_clz(u)); }
+        case 27: { uint32_t u = (uint32_t)xjs_as_i32(xjs_f64(x)); return xjs_i32(u == 0 ? 32 : __builtin_clz(u)); }
+        case 28: return xjs_f64(f16_round(x));
         default: return xjs_f64(NAN);
     }
 }
 static XjsVal fn_Math_binary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    for (int i = 0; i < argc && i < 2; ++i)
-        if (xjs_is_bigint(argv[i])) return throw_te(vm, "Cannot convert BigInt to Number");
     (void)this_v;
-    double a = argc > 0 ? xjs_as_f64(xjs_to_number(vm, argv[0])) : NAN;
-    double b = argc > 1 ? xjs_as_f64(xjs_to_number(vm, argv[1])) : NAN;
+    double a = argc > 0 ? xjs_coerce_number(vm, argv[0]) : NAN;
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    double b = argc > 1 ? xjs_coerce_number(vm, argv[1]) : NAN;
+    if (xjs_has_exception(vm)) return xjs_undefined();
     switch ((int)(intptr_t)ud) {
         case 0: return xjs_f64(atan2(a, b));
-        case 1: return xjs_f64(pow(a, b));
-        case 2: return xjs_i32((int32_t)((uint32_t)xjs_as_i32(argv[0]) * (uint32_t)xjs_as_i32(argv[1])));
+        case 1: return xjs_f64(isnan(b) || (fabs(a) == 1 && isinf(b)) ? NAN : pow(a, b));
+        case 2: return xjs_i32((int32_t)((uint32_t)xjs_as_i32(xjs_f64(a)) * (uint32_t)xjs_as_i32(xjs_f64(b))));
         default: return xjs_f64(NAN);
     }
 }
 static XjsVal fn_Math_minmax(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    for (int i = 0; i < argc; ++i)
-        if (xjs_is_bigint(argv[i])) return throw_te(vm, "Cannot convert BigInt to Number");
     (void)this_v;
-    int is_max = (int)(intptr_t)ud;
-    if (argc == 0) return xjs_f64(is_max ? -INFINITY : INFINITY);
-    double acc = xjs_as_f64(xjs_to_number(vm, argv[0]));
-    for (int i = 1; i < argc; i++) {
-        double v = xjs_as_f64(xjs_to_number(vm, argv[i]));
-        if (isnan(acc) || isnan(v)) return xjs_f64(NAN);
-        if (is_max ? (v > acc) : (v < acc)) acc = v;
+    bool max = ud != NULL;
+    double acc = max ? -INFINITY : INFINITY;
+    for (int i = 0; i < argc; i++) {
+        double v = xjs_coerce_number(vm, argv[i]);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (isnan(v) || (max ? v > acc : v < acc) ||
+            (acc == 0 && v == 0 && (max ? !signbit(v) : signbit(v)))) acc = v;
     }
     return xjs_f64(acc);
 }
 static XjsVal fn_Math_hypot(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    for (int i = 0; i < argc; ++i)
-        if (xjs_is_bigint(argv[i])) return throw_te(vm, "Cannot convert BigInt to Number");
     (void)ud; (void)this_v;
-    double s = 0.0;
-    for (int i = 0; i < argc; i++) { double v = xjs_as_f64(xjs_to_number(vm, argv[i])); s += v * v; }
-    return xjs_f64(sqrt(s));
+    double acc = 0;
+    for (int i = 0; i < argc; i++) {
+        double v = xjs_coerce_number(vm, argv[i]);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        acc = hypot(acc, v);
+    }
+    return xjs_f64(acc);
 }
 static XjsVal fn_Math_random(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)vm; (void)ud; (void)this_v; (void)argc; (void)argv;
@@ -1955,8 +2136,13 @@ static XjsVal fn_Date_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const X
     }
     double ms = floor(now_epoch_ms());
     if (argc == 1) {
-        if (xjs_is_string(argv[0])) {
-            size_t l = 0; const char *s = xjs_as_cstr(vm, argv[0], &l);
+        uint8_t kind;
+        double saved;
+        bool copy = xjs_obj_get_special(vm, argv[0], &kind, NULL, NULL, NULL, &saved) && kind == XJS_OBJ_DATE;
+        XjsVal value = copy ? xjs_f64(saved) : xjs_default_primitive(vm, argv[0]);
+        if (xjs_has_exception(vm)) return xjs_undefined();
+        if (xjs_is_string(value)) {
+            size_t l = 0; const char *s = xjs_as_cstr(vm, value, &l);
             struct tm t; memset(&t, 0, sizeof(t));
             int yr = 0, mo = 1, da = 1, hr = 0, mi = 0, se = 0, msp = 0;
             if (s && l >= 7 && !memcmp(s, "-000000", 7)) {
@@ -1966,11 +2152,12 @@ static XjsVal fn_Date_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const X
                 t.tm_hour = hr; t.tm_min = mi; t.tm_sec = se;
                 ms = (double)timegm(&t) * 1000.0 + (double)msp;
             } else {
-                ms = xjs_as_f64(xjs_to_number(vm, argv[0]));
+                ms = xjs_coerce_number(vm, value);
             }
         } else {
-            ms = xjs_as_f64(xjs_to_number(vm, argv[0]));
+            ms = xjs_coerce_number(vm, value);
         }
+        if (xjs_has_exception(vm)) return xjs_undefined();
     } else if (argc >= 2) {
         struct tm t; memset(&t, 0, sizeof(t));
         int yr = xjs_as_i32(argv[0]);
@@ -2052,47 +2239,9 @@ static XjsVal fn_DateProto_toISOString(XjsVm *vm, void *ud, XjsVal this_v, int a
     return xjs_string(vm, buf, (size_t)n);
 }
 
-/* URI encode/decode */
-static int hex_nibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-static XjsVal fn_encodeURI_impl(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)this_v;
-    int is_comp = (int)(intptr_t)ud;
-    XjsVal sv = argc > 0 ? xjs_to_string(vm, argv[0]) : mk_str(vm, "undefined");
-    size_t len = 0; const char *s = xjs_as_cstr(vm, sv, &len);
-    char *out = (char *)malloc(len * 3 + 4);
-    static const char *hx = "0123456789ABCDEF";
-    size_t p = 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        bool ok = isalnum(c) || strchr("-_.!~*'()", c) != NULL || (!is_comp && strchr(";/?:@&=+$,#", c) != NULL);
-        if (ok) out[p++] = (char)c;
-        else { out[p++] = '%'; out[p++] = hx[c >> 4]; out[p++] = hx[c & 15]; }
-    }
-    XjsVal res = xjs_string(vm, out, p);
-    free(out);
-    return res;
-}
-static XjsVal fn_decodeURI_impl(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)ud; (void)this_v;
-    XjsVal sv = argc > 0 ? xjs_to_string(vm, argv[0]) : mk_str(vm, "undefined");
-    size_t len = 0; const char *s = xjs_as_cstr(vm, sv, &len);
-    char *out = (char *)malloc(len + 1);
-    size_t p = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] == '%' && i + 2 < len) {
-            int h1 = hex_nibble(s[i + 1]), h2 = hex_nibble(s[i + 2]);
-            if (h1 >= 0 && h2 >= 0) { out[p++] = (char)((h1 << 4) | h2); i += 2; continue; }
-        }
-        out[p++] = s[i];
-    }
-    XjsVal res = xjs_string(vm, out, p);
-    free(out);
-    return res;
+static XjsVal fn_uri(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)self;
+    return xjs_uri_transform(vm, argc ? argv[0] : xjs_undefined(), (uint8_t)(uintptr_t)ud);
 }
 
 /* ─── WeakMap, WeakSet, WeakRef, FinalizationRegistry, Map, Set ─────────── */
@@ -2232,6 +2381,99 @@ static void install_stacks(XjsVm *vm, XjsVal parent) {
 
 #include "xjs_iterator.inc"
 
+/* Each finite binary64 is an integer multiple of 2^-1074. Two unsigned
+   sums of 68 limbs cover both signs at 2^53 inputs, including cancellation
+   after intermediate overflow. Round once after taking the difference. */
+enum { SUM_LIMBS = 68 };
+
+static void sum_add(uint32_t *limbs, uint64_t bits) {
+    unsigned exp = (unsigned)(bits >> 52) & 2047;
+    uint64_t sig = bits & ((UINT64_C(1) << 52) - 1);
+    if (exp) sig |= UINT64_C(1) << 52;
+    unsigned shift = exp ? exp - 1 : 0;
+    unsigned pos = shift / 32, rem = shift % 32;
+    uint64_t lo = sig << rem;
+    uint64_t hi = rem ? sig >> (64 - rem) : 0;
+    uint64_t carry = (uint64_t)limbs[pos] + (uint32_t)lo;
+    limbs[pos++] = (uint32_t)carry;
+    carry = (carry >> 32) + limbs[pos] + (lo >> 32);
+    limbs[pos++] = (uint32_t)carry;
+    carry = (carry >> 32) + hi;
+    while (carry) {
+        carry += limbs[pos];
+        limbs[pos++] = (uint32_t)carry;
+        carry >>= 32;
+    }
+}
+
+static double sum_finish(uint32_t *pos, uint32_t *neg, bool minus_zero) {
+    int top = SUM_LIMBS - 1;
+    while (top >= 0 && pos[top] == neg[top]) --top;
+    if (top < 0) return minus_zero ? -0.0 : 0.0;
+    bool negative = neg[top] > pos[top];
+    uint32_t *large = negative ? neg : pos, *small = negative ? pos : neg;
+    uint64_t borrow = 0;
+    for (int i = 0; i <= top; ++i) {
+        uint64_t diff = (uint64_t)large[i] - small[i] - borrow;
+        large[i] = (uint32_t)diff;
+        borrow = diff >> 63;
+    }
+    while (!large[top]) --top;
+    int bit = 32 * top + 31 - __builtin_clz(large[top]);
+    uint64_t sig = 0;
+    int shift = bit > 52 ? bit - 52 : 0;
+    for (; bit >= shift; --bit)
+        sig = (sig << 1) | ((large[bit / 32] >> (bit % 32)) & 1u);
+    if (bit >= 0 && ((large[bit / 32] >> (bit % 32)) & 1u)) {
+        uint32_t sticky = large[bit / 32] & ((1u << (bit % 32)) - 1u);
+        for (int i = bit / 32 - 1; i >= 0; --i) sticky |= large[i];
+        if (sticky || (sig & 1u)) ++sig;
+    }
+    double d = ldexp((double)sig, shift - 1074);
+    return negative ? -d : d;
+}
+
+static XjsVal fn_Math_sumPrecise(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud; (void)self;
+    if (!argc || it_absent(argv[0])) return throw_te(vm, "Expected an iterable");
+    XjsVal method = xjs_obj_get_val(vm, argv[0], xjs_well_known_symbol(0));
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    XjsVal iter = it_open(vm, argv[0], method);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    xjs_pin(vm, iter);
+    XjsVal next = xjs_obj_get(vm, iter, "next"), value;
+    xjs_pin(vm, next);
+    uint32_t pos[SUM_LIMBS] = {0}, neg[SUM_LIMBS] = {0};
+    bool minus_zero = true, inf = false, minus_inf = false, nan = false;
+    uint64_t count = 0;
+    while (!xjs_has_exception(vm) && it_step(vm, iter, next, &value)) {
+        if (++count >= (UINT64_C(1) << 53) || !xjs_is_number(value)) {
+            if (!xjs_is_number(value)) throw_te(vm, "Expected a number");
+            else throw_re(vm, "Too many summands");
+            it_close(vm, iter);
+            break;
+        }
+        double d = xjs_as_f64(value);
+        if (isnan(d)) nan = true;
+        else if (isinf(d)) {
+            if (d < 0) minus_inf = true;
+            else inf = true;
+        } else if (d != 0) {
+            uint64_t bits;
+            memcpy(&bits, &d, sizeof bits);
+            sum_add(d < 0 ? neg : pos, bits);
+            minus_zero = false;
+        } else if (!signbit(d)) minus_zero = false;
+    }
+    xjs_unpin(vm, next);
+    xjs_unpin(vm, iter);
+    if (xjs_has_exception(vm)) return xjs_undefined();
+    if (nan || (inf && minus_inf)) return xjs_f64(NAN);
+    if (inf || minus_inf) return xjs_f64(inf ? INFINITY : -INFINITY);
+    return xjs_f64(sum_finish(pos, neg, minus_zero));
+}
+
+
 static XjsVal fn_collection_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)self;
     uint8_t kind = (uint8_t)(uintptr_t)ud;
@@ -2349,6 +2591,40 @@ static XjsVal fn_queueMicrotask(XjsVm *vm, void *ud, XjsVal this_v, int argc, co
 }
 
 /* ─── Error Subclasses ──────────────────────────────────────────────────── */
+
+static bool error_data(XjsVm *vm, XjsVal value, XjsVal *trace) {
+    uint8_t kind = 0;
+    xjs_obj_get_special(vm, value, &kind, trace, NULL, NULL, NULL);
+    return kind == XJS_OBJ_ERROR;
+}
+
+static XjsVal fn_Error_isError(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    (void)ud; (void)self;
+    return xjs_bool(argc && error_data(vm, argv[0], NULL));
+}
+
+static XjsVal fn_Error_stack(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
+    if (!is_object_value(self)) return throw_te(vm, "Expected an object");
+    XjsVal undef = xjs_undefined();
+    if (!ud) {
+        XjsVal trace = undef;
+        return error_data(vm, self, &trace) ? trace : undef;
+    }
+    if (!argc || !xjs_is_string(argv[0])) return throw_te(vm, "Expected a stack string");
+    XjsVal proto = xjs_class_get_proto(vm, xjs_error_constructor(vm, "Error"));
+    if (xjs_strict_eq(vm, proto, self)) return throw_te(vm, "Cannot set Error.prototype.stack");
+    XjsVal key = mk_str(vm, "stack");
+    XjsVal value = argv[0];
+    xjs_pin(vm, key);
+    bool exists = xjs_obj_get_desc(vm, self, key, NULL, NULL, NULL, NULL);
+    if (!xjs_has_exception(vm)) {
+        bool ok = exists ? xjs_reflect_set(vm, self, key, value, self)
+                         : xjs_obj_define_prop(vm, self, key, XJS_PROP_DEFAULT, value, undef, undef);
+        if (!ok && !xjs_has_exception(vm)) throw_te(vm, "Cannot set stack");
+    }
+    xjs_unpin(vm, key);
+    return undef;
+}
 
 /* ─── Console ───────────────────────────────────────────────────────────── */
 
@@ -2574,7 +2850,9 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_val(vm, num_ctor, "NaN", xjs_f64(NAN), 0);
     def_val(vm, num_ctor, "POSITIVE_INFINITY", xjs_f64(INFINITY), 0);
     def_val(vm, num_ctor, "NEGATIVE_INFINITY", xjs_f64(-INFINITY), 0);
-    def_fn(vm, num_proto, "toFixed", 1, fn_NumProto_toFixed, NULL);
+    def_fn(vm, num_proto, "toFixed", 1, fn_NumProto_format, (void *)NUM_FIXED);
+    def_fn(vm, num_proto, "toExponential", 1, fn_NumProto_format, (void *)NUM_EXP);
+    def_fn(vm, num_proto, "toPrecision", 1, fn_NumProto_format, (void *)NUM_PRECISION);
     def_fn(vm, num_proto, "toString", 1, fn_NumProto_toString, NULL);
     def_fn(vm, num_proto, "toLocaleString", 0, fn_ObjProto_toLocaleString, NULL);
     xjs_set_builtin_global(vm, "Number", num_ctor);
@@ -2587,17 +2865,20 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_fn(vm, bool_proto, "toString", 0, fn_Boolean_toString, NULL);
     xjs_set_builtin_global(vm, "Boolean", bool_ctor);
     xjs_set_builtin_global(vm, "BigInt", xjs_native_info(vm, xjs_bigint_builtin(), "BigInt", 1));
-    xjs_set_builtin_global(vm, "parseInt", xjs_native_info(vm, xjs_new_native_function(vm, fn_parseInt, NULL), "parseInt", 2));
-    xjs_set_builtin_global(vm, "parseFloat", xjs_native_info(vm, xjs_new_native_function(vm, fn_parseFloat, NULL), "parseFloat", 1));
+    xjs_set_builtin_global(vm, "parseInt", xjs_obj_get(vm, num_ctor, "parseInt"));
+    xjs_set_builtin_global(vm, "parseFloat", xjs_obj_get(vm, num_ctor, "parseFloat"));
     xjs_set_builtin_global(vm, "isNaN", xjs_native_info(vm, xjs_new_native_function(vm, fn_global_isNaN, NULL), "isNaN", 1));
     xjs_set_builtin_global(vm, "isFinite", xjs_native_info(vm, xjs_new_native_function(vm, fn_global_isFinite, NULL), "isFinite", 1));
     xjs_set_builtin_global(vm, "NaN", xjs_f64(NAN));
     xjs_set_builtin_global(vm, "Infinity", xjs_f64(INFINITY));
     xjs_set_builtin_global(vm, "undefined", xjs_undefined());
-    xjs_set_builtin_global(vm, "encodeURI", xjs_native_info(vm, xjs_new_native_function(vm, fn_encodeURI_impl, (void *)0), "encodeURI", 1));
-    xjs_set_builtin_global(vm, "encodeURIComponent", xjs_native_info(vm, xjs_new_native_function(vm, fn_encodeURI_impl, (void *)1), "encodeURIComponent", 1));
-    xjs_set_builtin_global(vm, "decodeURI", xjs_native_info(vm, xjs_new_native_function(vm, fn_decodeURI_impl, (void *)0), "decodeURI", 1));
-    xjs_set_builtin_global(vm, "decodeURIComponent", xjs_native_info(vm, xjs_new_native_function(vm, fn_decodeURI_impl, (void *)1), "decodeURIComponent", 1));
+    static const char *const uri_names[] = {
+        "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "escape", "unescape"
+    };
+    for (uintptr_t i = 0; i < sizeof(uri_names) / sizeof(uri_names[0]); i++) {
+        XjsVal fn = xjs_new_native_function(vm, fn_uri, (void *)i);
+        xjs_set_builtin_global(vm, uri_names[i], xjs_native_info(vm, fn, uri_names[i], 1));
+    }
 
     /* Math */
     XjsVal math_obj = xjs_new_object_proto(vm, obj_proto);
@@ -2609,18 +2890,20 @@ void xjs_install_stdlib(XjsVm *vm) {
     def_val(vm, math_obj, "LOG10E", xjs_f64(0.43429448190325182765), 0);
     def_val(vm, math_obj, "SQRT2", xjs_f64(1.41421356237309504880), 0);
     def_val(vm, math_obj, "SQRT1_2", xjs_f64(0.70710678118654752440), 0);
-    static const char *math_u[28] = {
+    static const char *const math_u[] = {
         "abs","acos","acosh","asin","asinh","atan","atanh","cbrt","ceil","cos","cosh",
         "exp","expm1","floor","fround","log","log1p","log10","log2","round","sign",
-        "sin","sinh","sqrt","tan","tanh","trunc","clz32"
+        "sin","sinh","sqrt","tan","tanh","trunc","clz32","f16round"
     };
-    for (intptr_t i = 0; i < 28; i++) def_fn(vm, math_obj, math_u[i], 1, fn_Math_unary, (void *)i);
+    for (size_t i = 0; i < sizeof math_u / sizeof math_u[0]; i++)
+        def_fn(vm, math_obj, math_u[i], 1, fn_Math_unary, (void *)(uintptr_t)i);
     def_fn(vm, math_obj, "atan2", 2, fn_Math_binary, (void *)0);
     def_fn(vm, math_obj, "pow", 2, fn_Math_binary, (void *)1);
     def_fn(vm, math_obj, "imul", 2, fn_Math_binary, (void *)2);
     def_fn(vm, math_obj, "min", 2, fn_Math_minmax, (void *)0);
     def_fn(vm, math_obj, "max", 2, fn_Math_minmax, (void *)1);
     def_fn(vm, math_obj, "hypot", 2, fn_Math_hypot, NULL);
+    def_fn(vm, math_obj, "sumPrecise", 1, fn_Math_sumPrecise, NULL);
     def_fn(vm, math_obj, "random", 0, fn_Math_random, NULL);
     xjs_set_builtin_global(vm, "Math", math_obj);
     xjs_obj_define_prop(vm, math_obj, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
@@ -2710,6 +2993,12 @@ void xjs_install_stdlib(XjsVm *vm) {
         xjs_set_proto(vm, ep, i == 0 ? obj_proto : base_err_proto);
         if (i == 0) {
             base_err_proto = ep;
+            xjs_native_info(vm, xjs_obj_get(vm, ep, "toString"), "toString", 0);
+            def_fn(vm, ec, "isError", 1, fn_Error_isError, NULL);
+            XjsVal get = xjs_native_info(vm, xjs_new_native_function(vm, fn_Error_stack, NULL), "get stack", 0);
+            XjsVal set = xjs_native_info(vm, xjs_new_native_function(vm, fn_Error_stack, (void *)1), "set stack", 1);
+            xjs_obj_define_prop(vm, ep, mk_str(vm, "stack"), XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE,
+                                xjs_undefined(), get, set);
         }
         xjs_set_builtin_global(vm, err_names[i], ec);
     }

@@ -195,6 +195,7 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_OBJ_EXOTIC   12u
 #define XJS_OBJ_BOXED_STRING 15u
 #define XJS_OBJ_BOXED_PRIMITIVE 16u
+#define XJS_OBJ_ERROR    24u
 
 /* Builtin prototype slot IDs for xjs_set_builtin_proto */
 #define XJS_PROTO_OBJECT   0

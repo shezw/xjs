@@ -1506,6 +1506,18 @@ pub fn xjs_to_boolean(XjsVm*? vm_opt, XjsVal value) -> bool {
     return vm->iso.truthy(value);
 }
 
+pub fn xjs_default_primitive(XjsVm*? vm_opt, XjsVal value) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.to_primitive(value, false, true);
+}
+
+pub fn xjs_number_value(XjsVm*? vm_opt, XjsVal value) -> XjsVal {
+    if vm_opt == null { return VAL_CANON_NAN; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.number_value(value);
+}
+
 pub fn xjs_coerce_number(XjsVm*? vm_opt, XjsVal value) -> f64 {
     if vm_opt == null { return 0.0; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
@@ -1526,6 +1538,132 @@ pub fn xjs_string_trim(XjsVm*? vm_opt, XjsVal text, bool start, bool end) -> Xjs
     if !end { b = n; }
     if a == 0 && b == n { return text; }
     return val_local_str(vm->iso.heap.new_local_str(&p[a], b - a));
+}
+
+// URI escapes represent UTF-8 octets. Annex B escape and unescape work
+// on UTF-16 units instead, including lone surrogates.
+priv fn uri_digits(const u8* p, u32 n, u32 start, u32 count) -> u32 {
+    if start > n || n - start < count { return UTF_END; }
+    u32 result = 0;
+    for (u32 i = 0; i < count; i++) {
+        u32 c = p[start + i] as <u32>;
+        if c >= 48 && c <= 57 { c -= 48; }
+        else if (c | 32u) >= 97 && (c | 32u) <= 102 { c = (c | 32u) - 87; }
+        else { return UTF_END; }
+        result = (result << 4) | c;
+    }
+    return result;
+}
+
+priv fn uri_percent(JsonWriter* out, u32 unit, bool wide) {
+    out->push_byte(37);
+    if wide { out->push_byte(117); }
+    u32 bits = wide ? 16 : 8;
+    while bits > 0 {
+        bits -= 4;
+        u32 d = (unit >> bits) & 15;
+        out->push_byte((d + (d < 10 ? 48 : 55)) as <u8>);
+    }
+}
+
+priv fn uri_reserved(u32 c) -> bool {
+    return c != 0 && c < 128 && strchr(";/?:@&=+$,#", c as <i32>) != null;
+}
+
+priv fn uri_encode(JsonWriter* out, const u8* p, u32 n, bool component, bool legacy) -> bool {
+    u32 i = 0;
+    while i < n && !out->mem->oom {
+        u32 start = i;
+        u32 c = utf8_next(p, n, &i);
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+           (c != 0 && c < 128 && (legacy ? strchr("@*_+-./", c as <i32>) != null :
+               strchr("-_.!~*'()", c as <i32>) != null || (!component && uri_reserved(c)))) {
+            out->push_byte(c as <u8>);
+        } else if legacy {
+            if c > 65535 {
+                c -= 65536;
+                uri_percent(out, 0xD800u | (c >> 10), true);
+                uri_percent(out, 0xDC00u | (c & 1023), true);
+            } else { uri_percent(out, c, c > 255); }
+        } else {
+            if c >= 0xD800u && c <= 0xDFFFu { return false; }
+            for (u32 k = start; k < i; k++) { uri_percent(out, p[k] as <u32>, false); }
+        }
+    }
+    return true;
+}
+
+priv fn uri_decode(JsonWriter* out, const u8* p, u32 n, bool component, bool legacy) -> bool {
+    u32 i = 0;
+    while i < n && !out->mem->oom {
+        u32 start = i;
+        while i < n && p[i] != 37 { i += 1; }
+        out->push_bytes(&p[start], i - start);
+        if i == n { break; }
+        if legacy {
+            bool wide = i + 1 < n && p[i + 1] == 117;
+            u32 digits = wide ? 4 : 2;
+            u32 c = uri_digits(p, n, i + (wide ? 2 : 1), digits);
+            if c == UTF_END { out->push_byte(37); i += 1; continue; }
+            if !out->ensure(4) { break; }
+            utf8_append(out->buf as <u8*>, &out->len, c);
+            i += wide ? 6 : 3;
+            continue;
+        }
+        u32 first = uri_digits(p, n, i + 1, 2);
+        if first < 128 {
+            if !component && uri_reserved(first) { out->push_bytes(&p[i], 3); }
+            else { out->push_byte(first as <u8>); }
+            i += 3;
+            continue;
+        }
+        if first < 0xC2u || first > 0xF4u { return false; }
+        u32 count = first < 0xE0u ? 2 : (first < 0xF0u ? 3 : 4);
+        u8[4] bytes;
+        bytes[0] = first as <u8>;
+        i += 3;
+        for (u32 j = 1; j < count; j++) {
+            if i >= n || p[i] != 37 { return false; }
+            u32 b = uri_digits(p, n, i + 1, 2);
+            if b < 128 || b > 191 { return false; }
+            bytes[j] = b as <u8>;
+            i += 3;
+        }
+        // A malformed sequence consumes only its first byte. A correctly
+        // percent-encoded U+FFFD consumes all three and is a valid result.
+        u32 pos = 0;
+        u32 cp = utf8_next(&bytes[0], count, &pos);
+        if pos != count || (cp >= 0xD800u && cp <= 0xDFFFu) { return false; }
+        out->push_bytes(&bytes[0], count);
+    }
+    return true;
+}
+
+pub fn xjs_uri_transform(XjsVm*? vm_opt, XjsVal input, u8 mode) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    VmIsolate* iso = &vm->iso;
+    JsVal s = iso->coerce_string(input);
+    if iso->has_exception || iso->heap.mem.oom { return JS_UNDEFINED; }
+    const u8*? data = null; u32 n = 0;
+    iso->get_str_slice(s, &data, &n);
+    if n == 0 { return s; }
+    const u8* p = data as <const u8*>;
+    bool legacy = mode >= 4;
+    bool decode = mode == 2 || mode == 3 || mode == 5;
+    bool component = mode == 1 || mode == 3;
+    if decode && memchr(p as <const void*>, 37, n as <usize>) == null { return s; }
+    JsonWriter out;
+    out.init(&iso->heap.mem, 64);
+    defer out.release();
+    bool ok = decode ? uri_decode(&out, p, n, component, legacy) : uri_encode(&out, p, n, component, legacy);
+    if !ok && !iso->heap.mem.oom {
+        iso->exception_val = iso->named_error("URIError", "Malformed URI");
+        iso->has_exception = true;
+        return JS_UNDEFINED;
+    }
+    if legacy && decode && !iso->heap.mem.oom { out.len = utf8_pair_surrogates(out.buf as <u8*>, out.len); }
+    return out.finish(&iso->heap);
 }
 
 pub fn xjs_string_well_formed(XjsVm*? vm_opt, XjsVal text, bool replace) -> XjsVal {

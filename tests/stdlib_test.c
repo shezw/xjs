@@ -542,6 +542,43 @@ int main(void) {
         "})().then(()=>disposalLog.push('done'),e=>disposalLog.push(e));disposalLog.join();", "4");
     run_check(vm, "Async disposal after drain", "disposalLog.join()", "4,5,s,a,b,done");
 
+    run_check(vm, "URI octets, delimiters and surrogate handling",
+        "(function(){const s=unescape('%uD83D%uDE00'),raw='%2f%3F%23';"
+        "return [encodeURI(s+'?/'),encodeURIComponent('\\x00%/'),decodeURI(raw),decodeURIComponent(raw),"
+        "escape(s+'\\ud800'),unescape('%zz%FF').charCodeAt(3),decodeURI('%EF%BF%BD').charCodeAt(0)].join('|');})()",
+        "%F0%9F%98%80?/|%00%25%2F|%2f%3F%23|/?#|%uD83D%uDE00%uD800|255|65533");
+
+    run_check(vm, "URIError rejects malformed encodings",
+        "(function(){let n=0;for(let s of ['%','%0x','%C0%80','%E0%A0','%ED%A0%80','%F4%90%80%80']){"
+        "try{decodeURIComponent(s)}catch(e){if(e instanceof URIError&&Error.isError(e))n++}}"
+        "try{encodeURI('\\ud800')}catch(e){if(e instanceof URIError)n++}"
+        "try{encodeURI({toString(){throw 7}})}catch(e){n+=e}return n;})()",
+        "14");
+
+    run_check(vm, "Error internal slots survive stack shadowing and collection",
+        "(function(){class E extends Error{}const e=new E('test'),f=Object.create(e),p=new Proxy(e,{});"
+        "const a=e.stack;let r=[Error.isError(e),Error.isError(f),Error.isError(p),Object.prototype.toString.call(e),"
+        "typeof a,Object.hasOwn(e,'stack')];e.stack='override';r.push(e.stack,Object.keys(e).join());delete e.stack;"
+        "collectNow();r.push(e.stack===a,f.stack===undefined);try{e.stack=null}catch(x){r.push(x.name)}"
+        "return r.join('|');})()",
+        "true|false|false|[object Error]|string|false|override|stack|true|true|TypeError");
+
+    run_check(vm, "Number decimal ties, radix, subnormals and range",
+        "(function(){return [(1.25).toFixed(1),(9.99).toPrecision(2),(-2.5).toFixed(0),(2.4e-8).toExponential(),"
+        "(15.625).toString(2),(-12.375).toString(16),Number.MAX_VALUE.toString(2).length,"
+        "Number.MIN_VALUE.toString(2).length,Number(Object(33n)),Number.parseInt===parseInt,"
+        "Number.parseFloat===parseFloat].join('|');})()",
+        "1.3|10|-3|2.4e-8|1111.101|-c.6|1024|1076|33|true|true");
+
+    run_check(vm, "Math order, half precision and exact cancellation",
+        "(function(){let calls=0,closed=0;const x={valueOf(){calls++;return 0}};"
+        "const y=Math.max(NaN,x);function* values(){try{yield NaN;yield '1'}finally{closed++}}"
+        "try{Math.sumPrecise(values())}catch(e){if(!(e instanceof TypeError))throw e}"
+        "return [calls,isNaN(y),closed,Math.sumPrecise([1e308,1e308,-1e308,1,-1e308]),"
+        "Object.is(Math.sumPrecise([]),-0),Object.is(Math.round(-0.5),-0),Object.is(Math.min(0,-0),-0),"
+        "Math.hypot(Infinity,NaN),Math.f16round(1.00048828125),Math.f16round(1.00146484375)].join('|');})()",
+        "1|true|1|1|true|true|true|Infinity|1|1.001953125");
+
     run_check(vm, "Map+Set+WeakMap+WeakRef",
         "var mp = new Map([['k1', 10], ['k2', 20]]);"
         "var st = new Set([1, 2, 2, 3]);"

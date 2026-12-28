@@ -658,18 +658,18 @@ pub struct VmIsolate {
         return self.heap.big_adopt(&big);
     }
 
+    fn require_bigint(JsVal v) -> JsVal {
+        if self.object_like(v) {
+            v = self.to_primitive(v, false);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        }
+        if val_is_num(v) { self.throw_type_error("Expected a BigInt"); return JS_UNDEFINED; }
+        return self.to_bigint(v, false);
+    }
+
     pub fn typed_value(u8 kind, JsVal v) -> JsVal {
         if kind == TYPED_BIGINT64 || kind == TYPED_BIGUINT64 {
-            if self.object_like(v) {
-                v = self.to_primitive(v, false);
-                if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-            }
-            if !val_is_num(v) { v = self.to_bigint(v, false); }
-            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
-            if !val_is_bigint(v) {
-                self.throw_type_error("Expected a BigInt");
-                return JS_UNDEFINED;
-            }
+            return self.require_bigint(v);
         } else if !val_is_num(v) { v = val_num(self.coerce_number(v)); }
         return v;
     }
@@ -688,6 +688,12 @@ pub struct VmIsolate {
         if self.object_like(*left) {
             *left = self.to_primitive(*left, false, add);
             if self.has_exception || self.heap.mem.oom { return false; }
+        }
+        // In arithmetic other than +, ToNumeric(left) must finish before
+        // starting ToNumeric(right). Relational comparison and + finish both
+        // primitive conversions before checking for Symbols.
+        if !add && op != OP_LT && op != OP_LE && val_is_symbol(*left) {
+            self.throw_type_error("Cannot convert a Symbol"); return false;
         }
         if self.object_like(*right) {
             self.heap.pin_val(*left);
@@ -1035,6 +1041,7 @@ pub struct VmIsolate {
     }
 
     fn init_error(u32 class_id, u32 oid, const JsVal* args, u8 argc) -> JsVal {
+        self.heap.objs[oid].special_kind = OBJ_KIND_ERROR;
         u32 name = self.heap.classes[class_id].name_atom;
         bool aggregate = self.heap.classes[class_id].is_builtin_error == 2;
         bool suppressed = self.heap.classes[class_id].is_builtin_error == 3;
@@ -1104,8 +1111,14 @@ pub struct VmIsolate {
                 memcpy(&sbuf[pos], " (<script>)" as <const u8*>, 11);
                 pos += 11;
             }
-            u32 sa = self.heap.find_or_intern_atom(m, "stack" as <const u8*>, 5);
-            self.heap.define_hidden(oid, sa, val_local_str(self.heap.new_local_str(&sbuf[0], pos)));
+            JsVal trace = val_local_str(self.heap.new_local_str(&sbuf[0], pos));
+            if self.object_proto_obj == NO_PROTO {
+                // Embedders without the standard library have no stack accessor.
+                u32 sa = self.heap.find_or_intern_atom(m, "stack" as <const u8*>, 5);
+                self.heap.define_hidden(oid, sa, trace);
+            } else if let ax = self.heap.ensure_obj_aux(oid) {
+                ax->aux_val0 = trace;
+            }
         }
         return val_obj(oid);
     }
@@ -1796,8 +1809,8 @@ pub struct VmIsolate {
         self.heap.define_hidden(oid, key, self.native_method(id, name, length));
     }
 
-    // These constructors are callable but lack [[Construct]]. Unlike other
-    // native functions, each still owns a distinct prototype object.
+    // Symbol and BigInt accept calls and can be a new.target. Their own
+    // [[Construct]] rejects any non-undefined new.target.
     pub fn install_primitive_proto(JsVal ctor) {
         bool sym = ctor == val_native_func(NATIVE_SYMBOL);
         if (sym ? self.symbol_proto_obj : self.bigint_proto_obj) != NO_PROTO { return; }
@@ -1877,7 +1890,7 @@ pub struct VmIsolate {
             if desc != JS_UNDEFINED { prefix = self.concat_strings(prefix, desc); }
             return self.concat_strings(prefix, val_local_str(self.heap.new_local_str(")".ptr as <const u8*>, 1)));
         }
-        if target == val_native_func(NATIVE_SYMBOL) {
+        if target != JS_UNDEFINED {
             self.throw_type_error("Symbol is not a constructor"); return JS_UNDEFINED;
         }
         bool registered = id == NATIVE_SYMBOL_FOR;
@@ -3694,25 +3707,24 @@ pub struct VmIsolate {
             return val_bool(self.same_value(x, y));
         }
         if native_id == NATIVE_BIGINT {
-            if new_target == val_native_func(NATIVE_BIGINT) {
+            if new_target != JS_UNDEFINED {
                 self.throw_type_error("BigInt is not a constructor");
                 return JS_UNDEFINED;
             }
-            return self.to_bigint(argc == 0 ? JS_UNDEFINED : args[0], false);
+            JsVal value = argc == 0 ? JS_UNDEFINED : self.to_primitive(args[0], false);
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            return self.to_bigint(value, false);
         }
         if native_id == NATIVE_BIG_SIGNED || native_id == NATIVE_BIG_UNSIGNED {
-            if argc < 2 || val_is_bigint(args[0]) || val_is_num(args[1]) {
-                self.throw_type_error("Expected bit count and BigInt");
-                return JS_UNDEFINED;
-            }
-            f64 width = trunc(val_as_f64(self.val_to_num(args[0])));
+            f64 width = argc == 0 ? 0.0 : trunc(self.coerce_number(args[0]));
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
             if width != width { width = 0.0; }
             if width < 0.0 || width > 9007199254740991.0 {
                 self.exception_val = self.named_error("RangeError", "Invalid bit count");
                 self.has_exception = true;
                 return JS_UNDEFINED;
             }
-            JsVal v = self.to_bigint(args[1], false);
+            JsVal v = self.require_bigint(argc > 1 ? args[1] : JS_UNDEFINED);
             if !val_is_bigint(v) { return JS_UNDEFINED; }
             BigDigits x; BigDigits result;
             self.heap.big_view(v, &x);
@@ -3754,7 +3766,7 @@ pub struct VmIsolate {
             }
             return val_typed(tid);
         }
-        if native_id == NATIVE_NUMBER { return argc == 0 ? val_i32(0) : self.val_to_num(args[0]); }
+        if native_id == NATIVE_NUMBER { return argc == 0 ? val_i32(0) : self.number_value(args[0]); }
         if native_id == NATIVE_BOOLEAN { return val_bool(argc > 0 && self.truthy(args[0])); }
         if native_id == NATIVE_STRING {
             if argc == 0 { return val_local_str(self.heap.new_local_str("" as <const u8*>, 0)); }
@@ -3765,9 +3777,9 @@ pub struct VmIsolate {
             if !val_is_bigint(this_v) { self.throw_type_error("Expected BigInt receiver"); return JS_UNDEFINED; }
             if native_id == NATIVE_BIGINT_VALUE { return this_v; }
             if native_id == NATIVE_BIGINT_LOCALE { return self.heap.big_string(this_v, 10); }
-            if argc > 0 && val_is_bigint(args[0]) { self.throw_type_error("Invalid radix"); return JS_UNDEFINED; }
-            i32 radix = argc == 0 || args[0] == JS_UNDEFINED ? 10 : self.str_index(args[0]);
-            if radix < 2 || radix > 36 {
+            f64 radix = argc == 0 || args[0] == JS_UNDEFINED ? 10.0 : trunc(self.coerce_number(args[0]));
+            if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+            if !(radix >= 2.0 && radix <= 36.0) {
                 self.exception_val = self.named_error("RangeError", "Invalid radix");
                 self.has_exception = true;
                 return JS_UNDEFINED;
@@ -4776,7 +4788,7 @@ pub struct VmIsolate {
             u32 idx = raw & (~FUNC_NATIVE_BIT);
             if idx < HOST_NATIVE_BASE {
                 return idx == NATIVE_ARRAY || idx == NATIVE_OBJECT || idx == NATIVE_STRING || idx == NATIVE_NUMBER ||
-                       idx == NATIVE_BOOLEAN || idx == NATIVE_BIGINT64_ARRAY || idx == NATIVE_BIGUINT64_ARRAY;
+                       idx == NATIVE_BOOLEAN || idx == NATIVE_SYMBOL || idx == NATIVE_BIGINT || idx == NATIVE_BIGINT64_ARRAY || idx == NATIVE_BIGUINT64_ARRAY;
             }
             return xjs_runtime_only() == 0 && idx - HOST_NATIVE_BASE < self.heap.host_native_count &&
                    self.heap.host_natives[idx - HOST_NATIVE_BASE].is_ctor != 0;
@@ -5896,6 +5908,44 @@ pub struct VmIsolate {
         return self.intern_key_bytes(sp as <const u8*>, sl);
     }
 
+    // Binary, octal and hex integer strings. Keep the top 53 bits, the
+    // rounding bit and a sticky bit instead of rounding after each digit.
+    fn radix_number(const u8* p, u32 n, u32 bits) -> JsVal {
+        if n == 0 { return VAL_CANON_NAN; }
+        u64 top = 0;
+        u32 count = 0;
+        bool sticky = false;
+        for (u32 i = 0; i < n; i++) {
+            u32 v = p[i] as <u32>;
+            if v >= 48 && v <= 57 { v -= 48; }
+            else if (v | 32u) >= 97 && (v | 32u) <= 102 { v = (v | 32u) - 87; }
+            else { return VAL_CANON_NAN; }
+            if v >= (1u << bits) { return VAL_CANON_NAN; }
+            if count >= 54 {
+                if v != 0 { sticky = true; }
+                if count < 1025 { count += bits; }
+            } else {
+                for (u32 k = bits; k != 0; k--) {
+                    u32 bit = (v >> (k-1)) & 1u;
+                    if count == 0 && bit == 0 { continue; }
+                    if count < 54 { top = (top << 1) | (bit as <u64>); }
+                    else if bit != 0 { sticky = true; }
+                    count += 1;
+                }
+            }
+        }
+        if count <= 53 { return val_num(top as <f64>); }
+        if (top & 1ull) != 0 && (sticky || (top & 2ull) != 0) { top += 2ull; }
+        return val_num(ldexp((top >> 1) as <f64>, (count - 53) as <i32>));
+    }
+
+    fn number_value(JsVal v) -> JsVal {
+        v = self.to_primitive(v, false);
+        if self.has_exception || self.heap.mem.oom { return JS_UNDEFINED; }
+        if val_is_symbol(v) { self.throw_type_error("Cannot convert a Symbol to a number"); return JS_UNDEFINED; }
+        return self.val_to_num(v);
+    }
+
     pub fn val_to_num(JsVal v) -> JsVal {
         if val_is_num(v) { return v; }
         if val_is_bigint(v) {
@@ -5912,6 +5962,19 @@ pub struct VmIsolate {
             u32 i = 0; u32 e = sl;
             trim_numeric_string(sp as <const u8*>, &i, &e);
             if i == e { return val_i32(0); }
+            if e - i >= 2 && sp[i] == 48 {
+                u32 prefix = (sp[i+1] as <u32>) | 32u;
+                if prefix == 120 || prefix == 98 || prefix == 111 {
+                    return self.radix_number(&sp[i+2], e-i-2, prefix == 120 ? 4u : (prefix == 98 ? 1u : 3u));
+                }
+            }
+            // C accepts case-insensitive infinities and signed hex floats.
+            // ECMAScript allows only decimal or the exact Infinity spelling here.
+            u32 j = sp[i] == 43 || sp[i] == 45 ? i+1 : i;
+            if j == e { return VAL_CANON_NAN; }
+            if sp[j] < 48 || sp[j] > 57 {
+                if sp[j] != 46 && !(e-j == 8 && memcmp(&sp[j], "Infinity", 8) == 0) { return VAL_CANON_NAN; }
+            } else if e-j > 1 && sp[j] == 48 && (sp[j+1] | 32u) == 120 { return VAL_CANON_NAN; }
             // Local strings and shared atoms both carry a trailing NUL.
             const char* start = (&sp[i]) as <const char*>;
             char*? endp = null;
@@ -7357,8 +7420,8 @@ pub struct VmIsolate {
             }
             return val_arr(out_id);
         }
-        if val_is_promise(obj_v) {
-            u32 props = self.property_object(obj_v, false);
+        if val_is_promise(obj_v) || val_is_func(obj_v) {
+            u32 props = val_is_func(obj_v) ? self.function_props(obj_v, FREE_NONE) : self.property_object(obj_v, false);
             if props == NO_PROTO { return val_arr(out_id); }
             obj_v = val_obj(props);
         }
@@ -8819,7 +8882,11 @@ pub struct VmIsolate {
                     JsVal vc = R[(ins >> 24) & 0xFFu];
                     if (!val_is_num(vb) || !val_is_num(vc)) && !self.primitive_pair(op, &vb, &vc) { break; }
                     if val_is_bigint(vb) || val_is_bigint(vc) { R[a] = self.big_binary(op, vb, vc); }
-                    else { R[a] = val_num(pow(val_as_f64(vb), val_as_f64(vc))); }
+                    else {
+                        f64 x = val_as_f64(vb); f64 y = val_as_f64(vc);
+                        if y != y || (fabs(x) == 1.0 && fabs(y) > 1.7976931348623157e308) { R[a] = VAL_CANON_NAN; }
+                        else { R[a] = val_num(pow(x, y)); }
+                    }
 
                 case OP_TO_NUM:
                     JsVal vb = R[(ins >> 16) & 0xFFu];
