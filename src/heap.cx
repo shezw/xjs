@@ -1928,7 +1928,7 @@ pub struct IsolateHeap {
     }
 
     fn typed_elem_size(u8 kind) -> u32 {
-        if kind == TYPED_INT16 || kind == TYPED_UINT16 { return 2; }
+        if kind == TYPED_INT16 || kind == TYPED_UINT16 || kind == TYPED_FLOAT16 { return 2; }
         if kind == TYPED_INT32 || kind == TYPED_FLOAT32 || kind == TYPED_UINT32 { return 4; }
         if kind == TYPED_FLOAT64 || kind == TYPED_BIGINT64 || kind == TYPED_BIGUINT64 { return 8; }
         return 1;
@@ -2081,6 +2081,20 @@ pub struct IsolateHeap {
         return JS_UNDEFINED;
     }
 
+    fn big_from_bits(u64 bits, bool signed_value) -> JsVal {
+        bool neg = signed_value && (bits >> 63) != 0;
+        BigDigits big;
+        if !big.set_u64(&self.mem, neg ? 0ull - bits : bits, neg) { return JS_UNDEFINED; }
+        defer big.release(&self.mem);
+        return self.big_adopt(&big);
+    }
+
+    fn big_bits(JsVal v) -> u64 {
+        BigDigits big;
+        self.big_view(v, &big);
+        return big.low64();
+    }
+
     fn typed_get(u32 tid, u32 idx) -> JsVal {
         JsTypedArray* t = &self.typeds[tid];
         if idx >= t->len || t->data == null { return JS_UNDEFINED; }
@@ -2093,12 +2107,8 @@ pub struct IsolateHeap {
             case TYPED_UINT32:  return val_num(((t->data as <u32*>)[idx]) as <f64>);
             case TYPED_FLOAT32: return val_f64(((t->data as <f32*>)[idx]) as <f64>);
             case TYPED_BIGINT64, TYPED_BIGUINT64:
-                u64 bits = (t->data as <u64*>)[idx];
-                bool neg = t->kind == TYPED_BIGINT64 && (bits >> 63) != 0;
-                BigDigits big;
-                if !big.set_u64(&self.mem, neg ? 0ull - bits : bits, neg) { return JS_UNDEFINED; }
-                defer big.release(&self.mem);
-                return self.big_adopt(&big);
+                return self.big_from_bits((t->data as <u64*>)[idx], t->kind == TYPED_BIGINT64);
+            case TYPED_FLOAT16: return val_f64(xjs_half_to_float((t->data as <u16*>)[idx]));
             case TYPED_FLOAT64:   return val_f64((t->data as <f64*>)[idx]);
             default:              return JS_UNDEFINED;
         }
@@ -2126,10 +2136,8 @@ pub struct IsolateHeap {
             case TYPED_UINT32:  (t->data as <u32*>)[idx] = (val_to_i32(v)) as <u32>;
             case TYPED_FLOAT32: (t->data as <f32*>)[idx] = val_as_f64(v) as <f32>;
             case TYPED_BIGINT64, TYPED_BIGUINT64:
-                if val_is_bigint(v) {
-                    BigDigits big; self.big_view(v, &big);
-                    (t->data as <u64*>)[idx] = big.low64();
-                }
+                if val_is_bigint(v) { (t->data as <u64*>)[idx] = self.big_bits(v); }
+            case TYPED_FLOAT16: (t->data as <u16*>)[idx] = xjs_float_to_half(val_as_f64(v));
             case TYPED_FLOAT64:   (t->data as <f64*>)[idx] = val_as_f64(v);
             default: {}
         }

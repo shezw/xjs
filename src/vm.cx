@@ -239,7 +239,7 @@ pub struct VmIsolate {
     u32                  symbol_proto_obj = 0xFFFFFFFFu;
     u32                  function_proto_obj = 0xFFFFFFFFu;
     u32                  typed_proto_obj = 0xFFFFFFFFu;
-    u32[13]              typed_kind_protos;
+    u32[14]              typed_kind_protos;
     u32                  regexp_proto_obj = 0xFFFFFFFFu;
     u32                  reflect_obj = 0xFFFFFFFFu;
     u32[3]               function_kinds; // async, generator, async generator
@@ -307,7 +307,7 @@ pub struct VmIsolate {
         self.symbol_proto_obj = NO_PROTO;
         self.function_proto_obj = NO_PROTO;
         self.typed_proto_obj = NO_PROTO;
-        for (u32 i = 0; i < 13; i++) { self.typed_kind_protos[i] = NO_PROTO; }
+        for (u32 i = 0; i < 14; i++) { self.typed_kind_protos[i] = NO_PROTO; }
         self.regexp_proto_obj = NO_PROTO;
         self.reflect_obj = NO_PROTO;
         self.date_proto_obj = NO_PROTO;
@@ -559,7 +559,7 @@ pub struct VmIsolate {
         if self.symbol_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.symbol_proto_obj)); }
         if self.function_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.function_proto_obj)); }
         if self.typed_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.typed_proto_obj)); }
-        for (u32 i = 0; i < 13; i++) {
+        for (u32 i = 0; i < 14; i++) {
             if self.typed_kind_protos[i] != NO_PROTO { self.heap.gc_mark_val(val_obj(self.typed_kind_protos[i])); }
         }
         if self.regexp_proto_obj != NO_PROTO { self.heap.gc_mark_val(val_obj(self.regexp_proto_obj)); }
@@ -1057,7 +1057,7 @@ pub struct VmIsolate {
                 if proto == JS_NULL { return false; }
                 return self.has_property(proto, atom);
             } else {
-                if self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW &&
+                if typed_elements(self.heap.typeds[val_as_u32(obj)].kind) &&
                    (self.index_atom(atom) != UTF_END || self.invalid_typed_index(atom)) { return false; }
                 JsVal proto = self.prototype_of(obj);
                 return proto != JS_NULL && self.has_property(proto, atom);
@@ -2523,7 +2523,7 @@ pub struct VmIsolate {
         if oid >= self.heap.objs_len || self.heap.mem.oom { return; }
         JsObject* props = &self.heap.objs[oid];
         if props->integrity == INTEGRITY_OPEN { props->integrity = INTEGRITY_FIXED; }
-        if val_is_typed(obj) && (freeze || seal) && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW &&
+        if val_is_typed(obj) && (freeze || seal) && typed_elements(self.heap.typeds[val_as_u32(obj)].kind) &&
            self.heap.typeds[val_as_u32(obj)].len > 0 {
             self.throw_type_error("Cannot restrict typed array elements"); return;
         }
@@ -2603,8 +2603,8 @@ pub struct VmIsolate {
         if !val_is_obj(obj) { return; }
         u32 oid = val_as_u32(obj);
         if oid == self.typed_proto_obj { self.heap.typed_length_custom = 1; return; }
-        for (u32 i = 0; i < 11; i++) {
-            if self.typed_kind_protos[i] == oid { self.heap.typed_length_custom = 1; return; }
+        for (u32 i = 0; i < 14; i++) {
+            if typed_elements(i as <u8>) && self.typed_kind_protos[i] == oid { self.heap.typed_length_custom = 1; return; }
         }
     }
 
@@ -2795,7 +2795,7 @@ pub struct VmIsolate {
         JsPropDesc desc;
         JsVal previous = JS_UNDEFINED;
         for (u32 depth = 0; cur != JS_NULL && depth < 128; depth++) {
-            if val_is_typed(cur) && self.heap.typeds[val_as_u32(cur)].kind < TYPED_DATAVIEW {
+            if val_is_typed(cur) && typed_elements(self.heap.typeds[val_as_u32(cur)].kind) {
                 u32 index = self.index_atom(atom);
                 if index != UTF_END || self.invalid_typed_index(atom) {
                     if cur == receiver { return self.typed_write(val_as_u32(cur), index, value); }
@@ -2818,7 +2818,7 @@ pub struct VmIsolate {
             cur = self.prototype_of(cur);
         }
         if !self.object_like(receiver) { return false; }
-        if val_is_typed(receiver) && self.heap.typeds[val_as_u32(receiver)].kind < TYPED_DATAVIEW {
+        if val_is_typed(receiver) && typed_elements(self.heap.typeds[val_as_u32(receiver)].kind) {
             u32 index = self.index_atom(atom);
             if index != UTF_END { return index < self.heap.typeds[val_as_u32(receiver)].len &&
                    self.typed_write(val_as_u32(receiver), index, value); }
@@ -3013,7 +3013,7 @@ pub struct VmIsolate {
         if val_is_func(obj) { return self.heap.obj_delete_prop(self.function_props(obj, atom), atom); }
         if val_is_typed(obj) {
             u32 index = self.index_atom(atom);
-            if self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW && index != UTF_END {
+            if typed_elements(self.heap.typeds[val_as_u32(obj)].kind) && index != UTF_END {
                 return index >= self.heap.typeds[val_as_u32(obj)].len;
             }
             u32 props = self.property_object(obj, false);
@@ -3506,7 +3506,7 @@ pub struct VmIsolate {
             *value = self.unit_string(unit);
             return true;
         }
-        if val_is_typed(obj) && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
+        if val_is_typed(obj) && typed_elements(self.heap.typeds[val_as_u32(obj)].kind) {
             u32 tid = val_as_u32(obj);
             u32 index = self.index_atom(atom);
             if index != UTF_END {
@@ -3636,7 +3636,7 @@ pub struct VmIsolate {
         }
         // Integer-indexed exotic objects never create ordinary data slots
         // for canonical numeric keys, even when the index is out of range.
-        if val_is_typed(obj) && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
+        if val_is_typed(obj) && typed_elements(self.heap.typeds[val_as_u32(obj)].kind) {
             u32 index = self.index_atom(atom);
             if index != UTF_END || self.invalid_typed_index(atom) {
                 u32 tid = val_as_u32(obj);
@@ -5534,7 +5534,7 @@ pub struct VmIsolate {
     fn default_iteration(JsVal src) -> JsVal {
         if val_is_str(src) { return val_native_func(NATIVE_ITER_STRING); }
         if val_is_arr(src) { return val_native_func(NATIVE_ITER_VALUES); }
-        if val_is_typed(src) && self.heap.typeds[val_as_u32(src)].kind < TYPED_DATAVIEW {
+        if val_is_typed(src) && typed_elements(self.heap.typeds[val_as_u32(src)].kind) {
             return val_native_func(self.typed_proto_obj == NO_PROTO ? NATIVE_ITER_VALUES : NATIVE_TYPED_ITER);
         }
         if val_is_obj(src) {
@@ -5564,7 +5564,7 @@ pub struct VmIsolate {
                 self.throw_type_error("Invalid collection receiver"); return JS_UNDEFINED;
             }
         } else if method >= NATIVE_TYPED_ITER {
-            if !val_is_typed(src) || self.heap.typeds[val_as_u32(src)].kind >= TYPED_DATAVIEW {
+            if !val_is_typed(src) || !typed_elements(self.heap.typeds[val_as_u32(src)].kind) {
                 self.throw_type_error("Invalid typed array receiver"); return JS_UNDEFINED;
             }
         } else { src = self.to_object(src); }
@@ -5811,7 +5811,7 @@ pub struct VmIsolate {
                 JsVal size = val_num(count);
                 it[6] = self.construct_value_at(ctor, &size, 1, self.reg_sp + 8);
                 if !self.has_exception && !self.heap.mem.oom {
-                    if !val_is_typed(it[6]) || self.heap.typeds[val_as_u32(it[6])].kind >= TYPED_DATAVIEW ||
+                    if !val_is_typed(it[6]) || !typed_elements(self.heap.typeds[val_as_u32(it[6])].kind) ||
                        (self.heap.typeds[val_as_u32(it[6])].len as <f64>) < count {
                         self.throw_type_error("Invalid TypedArray.from result");
                     }
@@ -6066,7 +6066,7 @@ pub struct VmIsolate {
     pub fn join_list(JsVal recv, JsVal separator, bool locale, bool typed_only) -> JsVal {
         u32 aid = val_is_arr(recv) ? val_as_u32(recv) : FREE_NONE;
         u32 n = 0;
-        if typed_only && (!val_is_typed(recv) || self.heap.typeds[val_as_u32(recv)].kind >= TYPED_DATAVIEW) {
+        if typed_only && (!val_is_typed(recv) || !typed_elements(self.heap.typeds[val_as_u32(recv)].kind)) {
             self.throw_type_error("Expected a typed array"); return JS_UNDEFINED;
         }
         if aid != FREE_NONE {
@@ -7214,7 +7214,7 @@ pub struct VmIsolate {
     }
 
     fn typed_prototype(u8 kind) -> u32 {
-        if kind < 13 && self.typed_kind_protos[kind] != NO_PROTO { return self.typed_kind_protos[kind]; }
+        if kind < 14 && self.typed_kind_protos[kind] != NO_PROTO { return self.typed_kind_protos[kind]; }
         return self.typed_proto_obj;
     }
 
@@ -7395,7 +7395,7 @@ pub struct VmIsolate {
         }
         const SharedModule* m = self.mod as <const SharedModule*>;
         if (val_is_arr(obj_v) && self.array_proto_obj == NO_PROTO) ||
-           (val_is_typed(obj_v) && self.typed_proto_obj == NO_PROTO && self.heap.typeds[val_as_u32(obj_v)].kind < TYPED_DATAVIEW) {
+           (val_is_typed(obj_v) && self.typed_proto_obj == NO_PROTO && typed_elements(self.heap.typeds[val_as_u32(obj_v)].kind)) {
             u32 props = val_is_arr(obj_v) ? self.heap.arrs[val_as_u32(obj_v)].prop_obj : NO_PROTO;
             if props == NO_PROTO || !self.heap.obj_has_own_prop(props, atom_id) {
                 if atom_id == (ATOM_SYM_BIT | SYM_ITERATOR) { return val_native_func(NATIVE_ITER_VALUES); }
@@ -7620,7 +7620,7 @@ pub struct VmIsolate {
             JsTypedArray* t = &self.heap.typeds[val_as_u32(obj_v)];
             const u8*? p = null; u32 l = 0;
             self.heap.resolve_atom(m, atom_id, &p, &l);
-            if t->kind < TYPED_DATAVIEW && p != null {
+            if typed_elements(t->kind) && p != null {
                 u32 index = array_index(p as <const u8*>, l);
                 if index != UTF_END { return self.heap.typed_get(val_as_u32(obj_v), index); }
                 if self.invalid_typed_index(atom_id) { return JS_UNDEFINED; }
@@ -7647,7 +7647,7 @@ pub struct VmIsolate {
             if l == 17 && p != null && memcmp(p as <const void*>, "BYTES_PER_ELEMENT".ptr as <const void*>, 17) == 0 {
                 return val_i32(self.heap.typed_elem_size(t->kind) as <i32>);
             }
-            if t->kind < TYPED_DATAVIEW && l == 2 && memcmp(p, "at", 2) == 0 {
+            if typed_elements(t->kind) && l == 2 && memcmp(p, "at", 2) == 0 {
                 return val_native_func(NATIVE_AT);
             }
             u32 proto = t->props_or_next;
@@ -7786,7 +7786,7 @@ pub struct VmIsolate {
             }
             return;
         }
-        if val_is_typed(obj_v) && self.heap.typeds[val_as_u32(obj_v)].kind < TYPED_DATAVIEW {
+        if val_is_typed(obj_v) && typed_elements(self.heap.typeds[val_as_u32(obj_v)].kind) {
             u32 index = self.index_atom(atom_id);
             if index != UTF_END || self.invalid_typed_index(atom_id) {
                 _ = self.typed_write(val_as_u32(obj_v), index, vv); return;
@@ -7995,7 +7995,7 @@ pub struct VmIsolate {
                 return self.heap.obj_has_own_prop(self.heap.arrs[id].prop_obj, ka);
             }
             if val_is_typed(obj) {
-                if idx != UTF_END && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
+                if idx != UTF_END && typed_elements(self.heap.typeds[val_as_u32(obj)].kind) {
                     return idx < self.heap.typeds[val_as_u32(obj)].len;
                 }
                 return self.heap.obj_has_own_prop(self.property_object(obj, false), ka);
@@ -8033,7 +8033,7 @@ pub struct VmIsolate {
             self.get_str_slice(obj_v, &p, &bytes);
             n = utf16_length(p as <const u8*>, bytes);
         } else if val_is_typed(obj_v) {
-            if self.heap.typeds[val_as_u32(obj_v)].kind >= TYPED_DATAVIEW { return; }
+            if !typed_elements(self.heap.typeds[val_as_u32(obj_v)].kind) { return; }
             n = self.heap.typeds[val_as_u32(obj_v)].len;
         }
         else { n = self.heap.arrs[val_as_u32(obj_v)].len; }
@@ -8640,7 +8640,7 @@ pub struct VmIsolate {
                     JsVal va = R[(ins >> 16) & 0xFFu];
                     JsVal vi = R[(ins >> 24) & 0xFFu];
                     if val_is_i32(vi) && (val_is_arr(va) || val_is_str(va) ||
-                       (val_is_typed(va) && self.heap.typeds[val_as_u32(va)].kind < TYPED_DATAVIEW)) {
+                       (val_is_typed(va) && typed_elements(self.heap.typeds[val_as_u32(va)].kind))) {
                         i32 idx = val_as_i32(vi);
                         if val_is_arr(va) {
                             JsArray* arr = &self.heap.arrs[val_as_u32(va)];
@@ -8670,7 +8670,7 @@ pub struct VmIsolate {
                     JsVal vi = R[(ins >> 16) & 0xFFu];
                     JsVal vv = R[(ins >> 24) & 0xFFu];
                     if val_is_i32(vi) && val_as_i32(vi) >= 0 && (val_is_arr(va) ||
-                       (val_is_typed(va) && self.heap.typeds[val_as_u32(va)].kind < TYPED_DATAVIEW)) {
+                       (val_is_typed(va) && typed_elements(self.heap.typeds[val_as_u32(va)].kind))) {
                         i32 idx = val_as_i32(vi);
                         if idx >= 0 {
                             if val_is_arr(va) {
@@ -9214,7 +9214,7 @@ pub struct VmIsolate {
                     } else if val_is_arr(va) {
                         R[a] = val_u32(self.heap.arrs[val_as_u32(va)].len);
                     } else if val_is_typed(va) && self.heap.typed_length_custom == 0 &&
-                              self.heap.typeds[val_as_u32(va)].kind < TYPED_DATAVIEW {
+                              typed_elements(self.heap.typeds[val_as_u32(va)].kind) {
                         R[a] = val_u32(self.heap.typeds[val_as_u32(va)].len);
                     } else if val_is_str(va) {
                         R[a] = val_u32(self.text_units(va));

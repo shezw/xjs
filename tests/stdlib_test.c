@@ -5,6 +5,7 @@
 #include "xjs.h"
 #include "xjs_stdlib.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,7 +115,27 @@ static void test_long_strings(void) {
     xjs_vm_destroy(vm);
 }
 
+/* Round-trip every half encoding. Exercise both sides of each midpoint
+   to catch an unintended binary64 -> binary32 -> binary16 conversion. */
+static void test_half_precision(void) {
+    for (unsigned word = 0; word <= 0xffff; ++word) {
+        double value = xjs_half_to_float((uint16_t)word);
+        if ((word & 0x7fff) > 0x7c00) {
+            if (!isnan(value)) abort();
+        } else if (xjs_float_to_half(value) != word) abort();
+        if (word < 0x7c00) {
+            double next = word == 0x7bff ? 65536.0 : xjs_half_to_float((uint16_t)(word + 1));
+            double mid = (value + next) / 2;
+            if (xjs_float_to_half(mid) != word + (word & 1) ||
+                xjs_float_to_half(nextafter(mid, value)) != word ||
+                xjs_float_to_half(nextafter(mid, next)) != word + 1) abort();
+        }
+    }
+    puts("[OK] Float16 encodings and rounding boundaries");
+}
+
 int main(void) {
+    test_half_precision();
     test_long_strings();
     XjsConfig cfg = {0};
     cfg.quiet_print = true;
@@ -429,6 +450,44 @@ int main(void) {
         "var rp = 'foo1 bar2'.replace(/([a-z]+)(\\d+)/g, function(all, w, n){ return w.toUpperCase() + ':' + n; });"
         "[m.join(','), sp.join('|'), rp, /abc/i.test('xABCy'), /abc/gi.ignoreCase].join(' / ');",
         "a1,b22,c333 / one|two|three / FOO:1 BAR:2 / true / true");
+
+    run_check(vm, "DataView 64-bit coercion and byte order",
+        "(function(){const a=new DataView(new ArrayBuffer(11),1);"
+        "a.setBigInt64(1,-256n);const le=a.getBigUint64(1,true);"
+        "let log='';try{a.setBigUint64({valueOf(){log+='i';return 20;}},{valueOf(){log+='v';return 1;}});}catch(e){log+=e.name;}"
+        "a.setBigUint64(1,'18446744073709551621',true);"
+        "return [le,a.getBigInt64(1,true),a.getUint8(1),a.getUint8(8),log].join('|');})()",
+        "72057594037927935|5|5|0|ivTypeError");
+
+    run_check(vm, "Float16 typed view and unaligned DataView",
+        "(function(){const a=new Float16Array([3,-0,NaN,-1,0,1.0004882812500002]);"
+        "const sorted=a.toSorted(), d=new DataView(a.buffer);"
+        "d.setFloat16(1,65520);const r=d.getFloat16(1);d.setFloat16(1,-0,true);"
+        "return [a.byteLength,a.BYTES_PER_ELEMENT,sorted[0],Object.is(sorted[1],-0),Object.is(sorted[2],0),sorted[3],sorted[5],r,Object.is(-0,d.getFloat16(1,true)),a.slice(3).map(x=>x*2).join()].join('|');})()",
+        "12|2|-1|true|true|1.0009765625|NaN|Infinity|true|-2,0,2.001953125");
+
+    run_check(vm, "Uint8Array codecs and short targets",
+        "(function(){const a=Uint8Array.fromHex(\"C7eFF2\"),b=Uint8Array.fromBase64(\"x-_y\",{alphabet:\"base64url\"});"
+        "const c=new Uint8Array([1,2,3,4,5]),r=c.subarray(1).setFromBase64(\" Zm9v YmFy\");"
+        "const d=Uint8Array.of(255).toBase64({omitPadding:true});"
+        "return [a.toBase64({alphabet:\"base64url\"}),b.toHex(),r.read,r.written,c.toHex(),d].join('|');})()",
+        "x-_y|c7eff2|5|3|01666f6f05|/w");
+
+    run_check(vm, "Uint8Array valid prefix and padding errors",
+        "(function(){let log=\"\";const a=new Uint8Array(5);"
+        "try{a.setFromBase64(\"MjYyZh==\",{lastChunkHandling:\"strict\"});}catch(e){log+=e.name;}"
+        "try{a.setFromHex(\"abzz\");}catch(e){log+=e.name;}"
+        "const b=a.subarray(4);const r=b.setFromBase64(\"Qg-== \",{alphabet:\"base64url\"});"
+        "const s=b.setFromBase64(\"YQ=\",{lastChunkHandling:\"stop-before-partial\"});"
+        "return [a.toHex(),log,r.read,r.written,s.read,s.written].join('|');})()",
+        "ab36320000|SyntaxErrorSyntaxError|0|0|0|0");
+
+    run_check(vm, "Uint8Array hex length is in UTF-16 code units",
+        "(function(){const a=Uint8Array.of(255,255);let log=\"\";"
+        "try{a.setFromHex(\"ab\\u00e0c\");}catch(e){log+=e.name;}"
+        "try{new Uint8Array(0).setFromHex(\"0\\ud83d\\ude00\");}catch(e){log+=e.name;}"
+        "return [a.toHex(),log].join('|');})()",
+        "abff|SyntaxErrorSyntaxError");
 
     run_check(vm, "ArrayBuffer+TypedArray+DataView",
         "var ab = new ArrayBuffer(16);"

@@ -642,7 +642,7 @@ pub fn xjs_obj_get_val(XjsVm*? vm_opt, XjsVal obj, XjsVal key) -> XjsVal {
         u32 aid = val_as_u32(obj);
         if idx >= 0 { return vm->iso.array_element(aid, idx as <u32>); }
     }
-    if val_is_typed(obj) && val_is_i32(key) && vm->iso.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
+    if val_is_typed(obj) && val_is_i32(key) && typed_elements(vm->iso.heap.typeds[val_as_u32(obj)].kind) {
         i32 idx = val_as_i32(key);
         return idx >= 0 ? vm->iso.heap.typed_get(val_as_u32(obj), idx as <u32>) : JS_UNDEFINED;
     }
@@ -658,7 +658,7 @@ pub fn xjs_obj_set_val(XjsVm*? vm_opt, XjsVal obj, XjsVal key, XjsVal val) -> bo
         i32 idx = val_as_i32(key);
         if idx >= 0 { return xjs_arr_set(vm_opt, obj, idx as <u32>, val); }
     }
-    if val_is_typed(obj) && val_is_i32(key) && vm->iso.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW {
+    if val_is_typed(obj) && val_is_i32(key) && typed_elements(vm->iso.heap.typeds[val_as_u32(obj)].kind) {
         i32 idx = val_as_i32(key);
         if idx >= 0 { return vm->iso.typed_write(val_as_u32(obj), idx as <u32>, val); }
         return false;
@@ -1150,6 +1150,7 @@ pub fn xjs_set_builtin_proto(XjsVm*? vm_opt, i32 which, XjsVal proto_obj) {
         case 27: vm->iso.boolean_proto_obj = oid;
         case 28: vm->iso.weakmap_proto_obj = oid;
         case 29: vm->iso.weakset_proto_obj = oid;
+        case 30: vm->iso.typed_kind_protos[TYPED_FLOAT16] = oid;
         default: {
             if which >= 11 && which < 24 { vm->iso.typed_kind_protos[which - 11] = oid; }
             else if which >= 24 && which <= 26 {
@@ -1332,7 +1333,7 @@ pub fn xjs_arr_set_len(XjsVm*? vm_opt, XjsVal arr, u32 new_len) -> bool {
 }
 
 pub fn xjs_typed_from_items(XjsVm*? vm_opt, u8 kind, XjsVal src) -> XjsVal {
-    if vm_opt == null || kind >= TYPED_DATAVIEW { return JS_UNDEFINED; }
+    if vm_opt == null || !typed_elements(kind) { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     return vm->iso.typed_from_items(kind, src);
 }
@@ -1733,7 +1734,15 @@ pub fn xjs_string_well_formed(XjsVm*? vm_opt, XjsVal text, bool replace) -> XjsV
     return replace ? out : JS_TRUE;
 }
 
-// Account the Unicode library's temporary buffers to the embedding VM.
+// Take ownership of a VM allocation with exactly len + 1 bytes.
+pub fn xjs_adopt_ascii(XjsVm* vm_ptr, u8* bytes, u32 len) -> XjsVal {
+    XjsVmImpl* vm = (vm_ptr as <void*>) as <XjsVmImpl*>;
+    bytes[len] = 0;
+    u32 id = vm->iso.heap.adopt_local_str(bytes, len, len + 1);
+    if vm->iso.heap.mem.oom { return JS_UNDEFINED; }
+    return val_local_str(id);
+}
+
 pub fn xjs_stdlib_resize(void*? opaque, void*? ptr, usize old_size, usize size) -> void*? {
     if opaque == null { return null; }
     XjsVmImpl* vm = opaque as <XjsVmImpl*>;
@@ -1817,6 +1826,18 @@ pub fn xjs_to_string(XjsVm*? vm_opt, XjsVal v) -> XjsVal {
     if vm_opt == null { return JS_UNDEFINED; }
     XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
     return vm->iso.string_value(v);
+}
+
+pub fn xjs_bigint_from_bits(XjsVm*? vm_opt, u64 bits, bool signed_value) -> XjsVal {
+    if vm_opt == null { return JS_UNDEFINED; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.heap.big_from_bits(bits, signed_value);
+}
+
+pub fn xjs_bigint_bits(XjsVm*? vm_opt, XjsVal value) -> u64 {
+    if vm_opt == null || !val_is_bigint(value) { return 0; }
+    XjsVmImpl* vm = (vm_opt as <void*>) as <XjsVmImpl*>;
+    return vm->iso.heap.big_bits(value);
 }
 
 pub fn xjs_to_bigint(XjsVm*? vm_opt, XjsVal v) -> XjsVal {

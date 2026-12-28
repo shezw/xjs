@@ -39,8 +39,14 @@ XjsVal xjs_typed_value(XjsVm *vm, uint8_t kind, XjsVal value);
 int32_t xjs_compare_keys(XjsVm *vm, XjsVal a, XjsVal b);
 uint32_t xjs_next_index(XjsVm *vm, XjsVal obj, uint32_t index, bool reverse);
 bool xjs_create_data(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal value);
+uint16_t xjs_float_to_half(double value);
+double xjs_half_to_float(uint16_t word);
+XjsVal xjs_bigint_from_bits(XjsVm *vm, uint64_t bits, bool signed_value);
+uint64_t xjs_bigint_bits(XjsVm *vm, XjsVal value);
+static inline bool xjs_typed_elements(int k) { return (k >= 0 && k < 11) || k == 13; }
+static inline bool xjs_typed_bigint(int k) { return k == 9 || k == 10; }
 static inline uint32_t xjs_typed_width(uint8_t k) {
-    if (k == 7 || k == 8) return 2;
+    if (k == 7 || k == 8 || k == 13) return 2;
     if (k == 1 || k == 2 || k == 4) return 4;
     if (k == 3 || k == 9 || k == 10) return 8;
     return 1;
@@ -70,6 +76,7 @@ XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
 XjsVal xjs_string_trim(XjsVm *vm, XjsVal text, bool start, bool end);
 void *xjs_stdlib_resize(void *vm, void *ptr, size_t old_size, size_t size);
+XjsVal xjs_adopt_ascii(XjsVm *vm, uint8_t *bytes, uint32_t len);
 XjsVal xjs_string_raw(XjsVm *vm, int argc, const XjsVal *argv);
 XjsVal xjs_unicode_transform(XjsVm *vm, XjsVal text, int op);
 XjsVal xjs_string_concat(XjsVm *vm, XjsVal recv, int argc, const XjsVal *argv);

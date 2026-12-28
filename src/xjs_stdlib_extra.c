@@ -123,7 +123,7 @@ static void install_regexp_statics(XjsVm *vm, XjsVal ctor) {
     }
 }
 
-/* ─── ArrayBuffer, DataView, All 11 TypedArrays ─────────────────────────── */
+/* ─── ArrayBuffer, DataView, TypedArrays ─────────────────────────── */
 
 /* The shared %TypedArray%.prototype accessors must also work when
  * extracted via Object.getOwnPropertyDescriptor and called explicitly. */
@@ -132,7 +132,7 @@ static XjsVal typed_getter(XjsVm *vm, void *data, XjsVal self, int argc, const X
     (void)argv;
     int kind = xjs_typed_kind(vm, self);
     uintptr_t op = (uintptr_t)data;
-    if (kind < 0 || (op < 4 ? kind >= 11 : kind != (op < 8 ? 11 : 12))) {
+    if (kind < 0 || (op < 4 ? !xjs_typed_elements(kind) : kind != (op < 8 ? 11 : 12))) {
         xjs_throw(vm, xjs_new_error(vm, 1, "Invalid binary data receiver"));
         return xjs_undefined();
     }
@@ -163,13 +163,14 @@ static void install_accessors(XjsVm *vm, XjsVal proto, uintptr_t base) {
 
 static const char *const typed_names[] = {
     "Uint8Array", "Int32Array", "Float32Array", "Float64Array", "Uint32Array", "Int8Array",
-    "Uint8ClampedArray", "Int16Array", "Uint16Array", "BigInt64Array", "BigUint64Array", "DataView"
+    "Uint8ClampedArray", "Int16Array", "Uint16Array", "BigInt64Array", "BigUint64Array", "DataView",
+    NULL, "Float16Array"
 };
 
 static XjsVal typed_tag(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
     (void)data; (void)argc; (void)argv;
     int kind = xjs_typed_kind(vm, self);
-    return kind < 0 || kind >= 11 ? xjs_undefined() : mk_str(vm, typed_names[kind]);
+    return !xjs_typed_elements(kind) ? xjs_undefined() : mk_str(vm, typed_names[kind]);
 }
 
 static XjsVal typed_abstract_ctor(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
@@ -270,8 +271,8 @@ static XjsVal make_typed_array(XjsVm *vm, uint8_t kind, int argc, const XjsVal *
         if (count > available) return typed_error(vm, 2, "Invalid view length");
         return xjs_new_typed_view(vm, kind, argv[0], (uint32_t)off, explicit_length ? (uint32_t)count : available);
     }
-    if (source_kind >= 0 && source_kind < 11) {
-        if ((kind >= 9) != (source_kind >= 9)) return typed_error(vm, 1, "Incompatible typed array contents");
+    if (xjs_typed_elements(source_kind)) {
+        if (xjs_typed_bigint(kind) != xjs_typed_bigint(source_kind)) return typed_error(vm, 1, "Incompatible typed array contents");
         uint32_t n = 0, bytes = 0;
         uint8_t *src = xjs_typed_info(vm, argv[0], NULL, &n, &bytes, NULL, NULL);
         XjsVal out = xjs_new_typed_array(vm, kind, n);
@@ -329,14 +330,22 @@ static XjsVal data_view_access(XjsVm *vm, void *ud, XjsVal self, int argc,
         xjs_throw(vm, xjs_new_error(vm, 1, "DataView receiver required"));
         return xjs_undefined();
     }
+    unsigned op = (unsigned)(uintptr_t)ud;
+    unsigned width = op < 2 ? 1 : op < 4 || op == 8 ? 2 : op < 7 ? 4 : 8;
     double index = 0, value = 0;
+    uint64_t bits = 0;
     if (argc && !view_index(vm, argv[0], &index)) return xjs_undefined();
     if (write) {
-        value = xjs_coerce_number(vm, argc >= 2 ? argv[1] : xjs_undefined());
+        XjsVal input = argc >= 2 ? argv[1] : xjs_undefined();
+        if (op >= 9) {
+            XjsVal big = xjs_typed_value(vm, (uint8_t)op, input);
+            if (!xjs_is_bigint(big)) return xjs_undefined();
+            bits = xjs_bigint_bits(vm, big);
+        } else {
+            value = xjs_coerce_number(vm, input);
+        }
         if (xjs_has_exception(vm)) return xjs_undefined();
     }
-    unsigned op = (unsigned)(uintptr_t)ud;
-    unsigned width = op < 2 ? 1 : op < 4 ? 2 : op < 7 ? 4 : 8;
     size_t size = 0;
     uint8_t *data = xjs_typed_data(vm, self, &size);
     if (!data || width > size || index > size - width) {
@@ -346,16 +355,17 @@ static XjsVal data_view_access(XjsVm *vm, void *ud, XjsVal self, int argc,
     data += (size_t)index;
     int endian = write ? 2 : 1;
     bool le = argc > endian && xjs_to_boolean(vm, argv[endian]);
-    uint64_t bits = 0;
     if (write) {
-        if (op == 7) {
+        if (op == 8) {
+            bits = xjs_float_to_half(value);
+        } else if (op == 7) {
             memcpy(&bits, &value, sizeof(bits));
         } else if (op == 6) {
             float f = (float)value;
             uint32_t word;
             memcpy(&word, &f, sizeof(word));
             bits = word;
-        } else if (isfinite(value)) {
+        } else if (op < 6 && isfinite(value)) {
             double word = fmod(trunc(value), 4294967296.0);
             bits = (uint32_t)(word < 0 ? word + 4294967296.0 : word);
         }
@@ -378,6 +388,8 @@ static XjsVal data_view_access(XjsVm *vm, void *ud, XjsVal self, int argc,
             memcpy(&f, &word, sizeof(f));
             return xjs_f64(f);
         }
+        case 8: return xjs_f64(xjs_half_to_float((uint16_t)bits));
+        case 9: case 10: return xjs_bigint_from_bits(vm, bits, op == 9);
         default:
             memcpy(&value, &bits, sizeof(value));
             return xjs_f64(value);
@@ -395,6 +407,8 @@ static XjsVal fn_DataView_set(XjsVm *vm, void *ud, XjsVal self, int argc, const 
 static XjsVal fn_TypedProto_join(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     return xjs_join_list(vm, this_v, argc && !ud ? argv[0] : xjs_undefined(), ud != NULL, true);
 }
+
+#include "xjs_uint8.inc"
 
 void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     (void)global_obj;
@@ -445,10 +459,12 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     xjs_obj_define_prop(vm, ta_proto, xjs_well_known_symbol(0), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE,
                         xjs_native_info(vm, xjs_iterator_builtin(XJS_TYPED_VALUES), "values", 0), xjs_undefined(), xjs_undefined());
     for (uint8_t i = 0; i < sizeof typed_names / sizeof *typed_names; i++) {
+        if (!typed_names[i]) continue;
         XjsVal c = xjs_stdlib_ctor(vm, typed_names[i], i == 11 ? 1 : 3, fn_TypedArray_ctor, (void *)(uintptr_t)i);
         XjsVal proto = xjs_class_get_proto(vm, c);
         xjs_set_proto(vm, proto, i == 11 ? obj_proto : ta_proto);
         xjs_set_builtin_proto(vm, XJS_PROTO_TYPED_KIND(i), proto);
+        if (i == 0) install_uint8_codecs(vm, c, proto);
 
         if (i != 11) {
             xjs_set_proto(vm, c, ta_ctor);
@@ -463,20 +479,13 @@ void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     }
     XjsVal dv_proto = xjs_class_get_proto(vm, xjs_get_global(vm, "DataView"));
     install_accessors(vm, dv_proto, 4);
-    def_fn(vm, dv_proto, "getInt8", 1, fn_DataView_get, (void *)0);
-    def_fn(vm, dv_proto, "getUint8", 1, fn_DataView_get, (void *)1);
-    def_fn(vm, dv_proto, "getInt16", 1, fn_DataView_get, (void *)2);
-    def_fn(vm, dv_proto, "getUint16", 1, fn_DataView_get, (void *)3);
-    def_fn(vm, dv_proto, "getInt32", 1, fn_DataView_get, (void *)4);
-    def_fn(vm, dv_proto, "getUint32", 1, fn_DataView_get, (void *)5);
-    def_fn(vm, dv_proto, "getFloat32", 1, fn_DataView_get, (void *)6);
-    def_fn(vm, dv_proto, "getFloat64", 1, fn_DataView_get, (void *)7);
-    def_fn(vm, dv_proto, "setInt8", 2, fn_DataView_set, (void *)0);
-    def_fn(vm, dv_proto, "setUint8", 2, fn_DataView_set, (void *)1);
-    def_fn(vm, dv_proto, "setInt16", 2, fn_DataView_set, (void *)2);
-    def_fn(vm, dv_proto, "setUint16", 2, fn_DataView_set, (void *)3);
-    def_fn(vm, dv_proto, "setInt32", 2, fn_DataView_set, (void *)4);
-    def_fn(vm, dv_proto, "setUint32", 2, fn_DataView_set, (void *)5);
-    def_fn(vm, dv_proto, "setFloat32", 2, fn_DataView_set, (void *)6);
-    def_fn(vm, dv_proto, "setFloat64", 2, fn_DataView_set, (void *)7);
+    static const char *const types[] = { "Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32",
+                                        "Float32", "Float64", "Float16", "BigInt64", "BigUint64" };
+    for (uintptr_t i = 0; i < sizeof types / sizeof *types; ++i) {
+        char name[24];
+        snprintf(name, sizeof(name), "get%s", types[i]);
+        def_fn(vm, dv_proto, name, 1, fn_DataView_get, (void *)i);
+        snprintf(name, sizeof(name), "set%s", types[i]);
+        def_fn(vm, dv_proto, name, 2, fn_DataView_set, (void *)i);
+    }
 }

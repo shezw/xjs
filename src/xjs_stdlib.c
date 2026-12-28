@@ -703,7 +703,7 @@ static int64_t array_like_length(XjsVm *vm, XjsVal obj) {
 static bool indexed_open(XjsVm *vm, Indexed *a, XjsVal self, bool typed) {
     if (typed) {
         a->kind = xjs_typed_kind(vm, self);
-        if (a->kind < 0 || a->kind >= 11) {
+        if (!xjs_typed_elements(a->kind)) {
             throw_te(vm, "TypedArray receiver required");
             return false;
         }
@@ -763,7 +763,7 @@ static XjsVal indexed_species(XjsVm *vm, const Indexed *a) {
 static XjsVal check_typed_result(XjsVm *vm, XjsVal out, int kind, int64_t n) {
     int actual = xjs_typed_kind(vm, out);
     uint32_t len = 0;
-    if (actual < 0 || actual >= 11 || (kind >= 0 && (actual >= 9) != (kind >= 9)))
+    if (!xjs_typed_elements(actual) || (kind >= 0 && xjs_typed_bigint(actual) != xjs_typed_bigint(kind)))
         return throw_te(vm, "Incompatible TypedArray result");
     xjs_typed_info(vm, out, NULL, &len, NULL, NULL, NULL);
     if (len < n) return throw_te(vm, "TypedArray result too short");
@@ -1014,7 +1014,7 @@ static void typed_copy(XjsVm *vm, XjsVal out, uint32_t to, XjsVal src, uint32_t 
 static XjsVal fn_TypedProto_set(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)ud;
     int kind = xjs_typed_kind(vm, self);
-    if (kind < 0 || kind >= 11) return throw_te(vm, "TypedArray receiver required");
+    if (!xjs_typed_elements(kind)) return throw_te(vm, "TypedArray receiver required");
     int64_t off = argc > 1 ? integer(vm, argv[1]) : 0;
     if (xjs_has_exception(vm)) return xjs_undefined();
     if (off < 0) return throw_re(vm, "Negative TypedArray offset");
@@ -1023,10 +1023,10 @@ static XjsVal fn_TypedProto_set(XjsVm *vm, void *ud, XjsVal self, int argc, cons
     XjsVal src = argc ? argv[0] : xjs_undefined();
     int sk = xjs_typed_kind(vm, src);
     Indexed a;
-    if (!indexed_open(vm, &a, src, sk >= 0 && sk < 11)) return xjs_undefined();
+    if (!indexed_open(vm, &a, src, xjs_typed_elements(sk))) return xjs_undefined();
     if (off > length || a.len > length - off) throw_re(vm, "TypedArray source too large");
     else if (a.kind >= 0) {
-        if ((kind >= 9) != (sk >= 9)) throw_te(vm, "Incompatible typed array contents");
+        if (xjs_typed_bigint(kind) != xjs_typed_bigint(sk)) throw_te(vm, "Incompatible typed array contents");
         else typed_copy(vm, self, (uint32_t)off, src, 0, (uint32_t)a.len, true);
     } else {
         for (int64_t i = 0; i < a.len; ++i) {
@@ -1043,7 +1043,7 @@ enum { TYPED_SLICE, TYPED_SUBARRAY, BUFFER_SLICE };
 static XjsVal fn_binary_slice(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     uintptr_t op = (uintptr_t)ud;
     int kind = xjs_typed_kind(vm, self);
-    if (op == BUFFER_SLICE ? kind != 12 : kind < 0 || kind >= 11)
+    if (op == BUFFER_SLICE ? kind != 12 : !xjs_typed_elements(kind))
         return throw_te(vm, "Invalid binary array receiver");
     uint32_t length, offset;
     XjsVal buffer = xjs_undefined();
@@ -1172,8 +1172,8 @@ static uint64_t typed_order_key(const uint8_t *data, unsigned width, int kind) {
     else if (width == 4) { uint32_t word; memcpy(&word, data, 4); bits = word; }
     else memcpy(&bits, data, 8);
     uint64_t sign = UINT64_C(1) << (width * 8 - 1);
-    if (kind == 2 || kind == 3) {
-        uint64_t inf = kind == 2 ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
+    if (kind == 2 || kind == 3 || kind == 13) {
+        uint64_t inf = kind == 13 ? UINT64_C(0x7c00) : kind == 2 ? UINT64_C(0x7f800000) : UINT64_C(0x7ff0000000000000);
         if ((bits & (sign - 1)) > inf) return UINT64_MAX;
         return bits & sign ? (~bits & (sign - 1)) : bits | sign;
     }
@@ -2111,22 +2111,6 @@ static XjsVal fn_NumProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc,
 }
 
 /* Math */
-/* Half precision has 11 significant bits, with subnormals spaced 2^-24.
-   Round from binary64 directly, including exact halfway cases. */
-static double f16_round(double x) {
-    double a = fabs(x);
-    if (!isfinite(x) || a == 0) return x;
-    if (a >= 65520) return copysign(INFINITY, x);
-    int exp;
-    frexp(a, &exp);
-    int shift = exp < -13 ? -24 : exp - 11;
-    double units = ldexp(a, -shift);
-    int integer = (int)units;
-    double frac = units - integer;
-    if (frac > 0.5 || (frac == 0.5 && (integer & 1))) ++integer;
-    return copysign(ldexp(integer, shift), x);
-}
-
 static XjsVal fn_Math_unary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)this_v;
     double x = argc > 0 ? xjs_coerce_number(vm, argv[0]) : NAN;
@@ -2164,7 +2148,7 @@ static XjsVal fn_Math_unary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const 
         case 25: return xjs_f64(tanh(x));
         case 26: return xjs_f64(trunc(x));
         case 27: { uint32_t u = (uint32_t)xjs_as_i32(xjs_f64(x)); return xjs_i32(u == 0 ? 32 : __builtin_clz(u)); }
-        case 28: return xjs_f64(f16_round(x));
+        case 28: return xjs_f64(xjs_half_to_float(xjs_float_to_half(x)));
         default: return xjs_f64(NAN);
     }
 }

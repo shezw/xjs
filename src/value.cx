@@ -72,6 +72,46 @@ pub let u8 TYPED_BIGINT64 = 9;
 pub let u8 TYPED_BIGUINT64 = 10;
 pub let u8 TYPED_DATAVIEW = 11;
 pub let u8 TYPED_ARRAYBUF = 12;
+pub let u8 TYPED_FLOAT16 = 13;
+
+pub fn typed_elements(u8 kind) -> bool {
+    return kind < TYPED_DATAVIEW || kind == TYPED_FLOAT16;
+}
+
+// Round directly from binary64. An intermediate float32 can turn a value
+// on either side of a halfway point into an exact tie.
+pub fn xjs_float_to_half(f64 value) -> u16 {
+    u64 bits = 0;
+    memcpy(&bits, &value, 8);
+    u16 sign = ((bits >> 48) & 0x8000ull) as <u16>;
+    u32 exp = ((bits >> 52) & 2047ull) as <u32>;
+    u64 mant = bits & 0xFFFFFFFFFFFFFull;
+    if exp == 2047 && mant != 0 { return 0x7E00; }
+    if exp >= 1039 { return (sign | 0x7C00) as <u16>; }
+    if exp < 998 { return sign; }
+    u32 shift = exp < 1009 ? 42 + 1009 - exp : 42;
+    u32 base = exp < 1009 ? 0 : (exp - 1009) << 10;
+    mant |= 0x10000000000000ull;
+    u64 halfway = 1ull << (shift - 1);
+    u64 tail = mant & (halfway * 2ull - 1ull);
+    u32 units = (mant >> shift) as <u32>;
+    if tail > halfway || (tail == halfway && (units & 1) != 0) { units += 1; }
+    return (sign | (base + units)) as <u16>;
+}
+
+pub fn xjs_half_to_float(u16 word) -> f64 {
+    u32 exp = (word >> 10) & 31;
+    u32 mant = word & 1023;
+    if exp == 0 {
+        f64 magnitude = (mant as <f64>) / 16777216.0;
+        return (word & 0x8000) != 0 ? -magnitude : magnitude;
+    }
+    u64 bits = ((word as <u64>) & 0x8000ull) << 48;
+    bits |= ((exp == 31 ? 2047ull : (exp as <u64>) + 1008ull) << 52) | ((mant as <u64>) << 42);
+    f64 result = 0.0;
+    memcpy(&result, &bits, 8);
+    return result;
+}
 
 // Numeric stringification for JSON, property keys and ToString. Retain
 // round-trip precision and use fixed notation in the JS range [1e-6, 1e21).

@@ -117,7 +117,9 @@ const char *xjs_as_cstr(XjsVm *vm, XjsVal v, size_t *out_len);
 
 /* Zero-copy direct pointer to a TypedArray's raw bytes (returns NULL if not TypedArray). */
 uint8_t  *xjs_typed_data(XjsVm *vm, XjsVal v, size_t *out_byte_len);
-int       xjs_typed_kind(const XjsVm *vm, XjsVal v); /* 0=u8, 1=i32, 2=f32, 3=f64, 4=u32, -1=invalid */
+/* 0=u8, 1=i32, 2=f32, 3=f64, 4=u32, 5=i8, 6=u8clamped, 7=i16, 8=u16,
+   9=i64, 10=u64, 11=DataView, 12=ArrayBuffer, 13=f16, -1=invalid. */
+int       xjs_typed_kind(const XjsVm *vm, XjsVal v);
 
 /* Arrays */
 XjsVal    xjs_new_array(XjsVm *vm);
@@ -210,8 +212,8 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 #define XJS_PROTO_PROMISE  8
 #define XJS_PROTO_MAP      9
 #define XJS_PROTO_SET      10
-/* Per-kind prototypes, in the same order as xjs_typed_kind (0..12). */
-#define XJS_PROTO_TYPED_KIND(kind) (11 + (kind))
+/* Keep existing prototype slots stable when adding new view kinds. */
+#define XJS_PROTO_TYPED_KIND(kind) ((kind) < 13 ? 11 + (kind) : 30 + ((kind) - 13))
 #define XJS_PROTO_ASYNC_FUNCTION 24
 #define XJS_PROTO_GENERATOR_FUNCTION 25
 #define XJS_PROTO_ASYNC_GENERATOR_FUNCTION 26
