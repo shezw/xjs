@@ -280,6 +280,7 @@ struct FuncScope {
     bool          is_arrow = false;
     bool          has_rest = false;
     bool          has_args = false;
+    bool          local_updates = false;
     bool          is_derived_ctor = false;
     bool          static_method = false;
     bool          class_initializer = false;
@@ -340,6 +341,7 @@ struct FuncScope {
         self.is_arrow = false;
         self.has_rest = false;
         self.has_args = false;
+        self.local_updates = false;
         self.is_derived_ctor = false;
         self.static_method = false;
         self.class_initializer = false;
@@ -1296,9 +1298,45 @@ pub struct Compiler {
                op == OP_FINALLY_PUSH || op == OP_LEAVE;
     }
 
+    // A later nested function can close over the target, even when the
+    // assignment occurs earlier in the source. Decide after the entire
+    // scope has been compiled. MOV's unused C field records the distance
+    // to a local compound update in the compiler buffer only.
+    fn finish_local_updates(FuncScope* f) {
+        // A leaf function without an arguments object cannot expose
+        // its locals to a conversion hook on the right-hand side.
+        bool unaliased = f->proto_idx + 1 == self.mod->protos_len && !f->has_args;
+        for (u32 i = 0; i < f->code_len; i++) {
+            u32 save = f->code_buf[i];
+            if dec_op(save) != OP_MOV || dec_c(save) == 0 { continue; }
+            u8 tmp = dec_a(save); u8 target = dec_b(save);
+            u32 end = i + (dec_c(save) as <u32>);
+            f->code_buf[i] = enc_abc(OP_MOV, tmp, target, 0);
+            if !unaliased || end >= f->code_len { continue; }
+            // Only straight-line operations writing temporaries can be
+            // crossed. Calls, updates, branches and direct stores keep
+            // the snapshot. OP_ADDI also writes its source operand.
+            bool safe = true;
+            for (u32 j = i + 1; j < end; j++) {
+                u32 ins = f->code_buf[j];
+                u8 op = dec_op(ins);
+                if dec_a(ins) <= tmp || !((op >= OP_MOV && op <= OP_MOD) ||
+                   (op >= OP_NEG && op <= OP_NE) || op == OP_USHR || op == OP_JS_ADDI || op == OP_SUBI) {
+                    safe = false; break;
+                }
+            }
+            u32 update = f->code_buf[end];
+            if safe && dec_a(update) == target && dec_b(update) == tmp {
+                f->code_buf[i] = enc_abc(OP_NOP, 0, 0, 0);
+                f->code_buf[end] = enc_abc(dec_op(update), target, target, dec_c(update));
+            }
+        }
+    }
+
     // Forward references are known only after compiling the whole scope.
     // Discard unused TDZ slots and loop placeholders, then rebase branches.
     fn compact_code(FuncScope* f) {
+        if f->local_updates { self.finish_local_updates(f); }
         u32 first = 0;
         while first < f->code_len && dec_op(f->code_buf[first]) != OP_NOP { first += 1; }
         if first == f->code_len { return; }
@@ -3565,10 +3603,14 @@ pub struct Compiler {
                         // RHS evaluation may reassign the local, including
                         // through a closure. GetValue precedes that evaluation.
                         u8 lhs = self.alloc_reg();
-                        _ = self.emit(enc_abc(OP_MOV, lhs, lreg, 0));
+                        u32 snapshot = self.emit(enc_abc(OP_MOV, lhs, lreg, 0));
                         u8 rhs = self.alloc_reg();
                         self.compile_assign_into(rhs);
-                        _ = self.emit(enc_abc(bop, lreg, lhs, rhs));
+                        u32 update = self.emit(enc_abc(bop, lreg, lhs, rhs));
+                        if update - snapshot <= 255 {
+                            self.fs()->local_updates = true;
+                            self.fs()->code_buf[snapshot] = enc_abc(OP_MOV, lhs, lreg, (update - snapshot) as <u8>);
+                        }
                         self.free_regs_to(mark);
                         if dst != lreg { _ = self.emit(enc_abc(OP_MOV, dst, lreg, 0)); }
                     } else {

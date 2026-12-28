@@ -300,6 +300,26 @@ CASES = {
         let a; (a)=7; const b=(a)++; ++((a));
         console.log(change().join(':'),a,b);
     """, "4:12 9 7"),
+    "local-compound-order": ("""
+        function run() {
+            let n=3, y=5, s=0;
+            for(let i=0;i<10000;i++) s+=(i&7);
+            const a=n*(n=4), b=n+(n=5), c=n<<(n=2), d=n*(false?1:y);
+            n+=(n=8);
+            const before=n;
+            n+=(n++&7);
+            return [s,a,b,c,d,before,n].join('|');
+        }
+        function captured() {
+            let n=2, mask=3;
+            for(let i=0;i<2;i++) {
+                n+=(mask&7);
+                mask={valueOf(){n=100;return 2}};
+            }
+            return n;
+        }
+        console.log(run(),captured());
+    """, "35000|12|9|20|10|10|12 7"),
     "delete-name": ("""
         var declared=1; implicitProperty=3;
         console.log(delete declared,delete (implicitProperty),typeof implicitProperty,delete absent);
