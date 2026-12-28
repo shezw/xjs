@@ -335,6 +335,7 @@ pub struct JitArm32State {
     u32 sz_arr = 0;
     u32 off_arr_data = 0;
     u32 off_arr_len = 0;
+    u32 off_arr_indexed = 0;
 
     u32 sz_ta = 0;
     u32 off_ta_data = 0;
@@ -378,6 +379,7 @@ pub struct JitArm32State {
         self.sz_arr       = sizeof<JsArray>() as <u32>;
         self.off_arr_data = ((&a.data) as <usize> - ab) as <u32>;
         self.off_arr_len  = ((&a.len) as <usize> - ab) as <u32>;
+        self.off_arr_indexed = ((&a.indexed_props) as <usize> - ab) as <u32>;
 
         JsTypedArray t;
         usize tb = (&t) as <usize>;
@@ -448,7 +450,7 @@ pub struct JitArm32State {
     }
 
     fn check_callable(const FnProto* fp, const u32* code) -> bool {
-        if fp->flags != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
+        if (fp->flags & (~FN_FLAG_STRICT)) != 0 || fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
         bool wrote = false;
         u32 written_uv = 0xFFFFFFFFu;
         for (u32 i = 0; i < fp->code_len; i++) {
@@ -460,7 +462,7 @@ pub struct JitArm32State {
                 case OP_GET_UPVAL:
                     u32 uidx = (ins >> 16) & 0xFFu;
                     if wrote && uidx != written_uv { return false; }
-                case OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_JS_ADDI, OP_NEG,
+                case OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_JS_ADDI, OP_SUBI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE,
                      OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
@@ -487,7 +489,7 @@ pub struct JitArm32State {
         if jp->state == 2 { return false; }
 
         const FnProto* fp = &m->protos[proto_idx];
-        if fp->code_len == 0 || fp->code_len > 2048 || (fp->flags & FN_FLAG_ASYNC) != 0 {
+        if fp->code_len == 0 || fp->code_len > 2048 || (fp->flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR)) != 0 {
             jp->state = 2;
             return false;
         }
@@ -588,7 +590,7 @@ pub struct JitArm32State {
                     a.movt(1, 0xFFF9u); // VAL_TAG_PRIM_HI
                     a.store_r(0, ra);
 
-                case OP_ADDI, OP_JS_ADDI:
+                case OP_ADDI, OP_JS_ADDI, OP_SUBI:
                     i8 imm = ((ins >> 24) & 0xFFu) as <i8>;
                     a.load_r(0, rb);
                     a.cmp_r(1, 11);
@@ -633,6 +635,7 @@ pub struct JitArm32State {
                     u32 j_mixed2 = a.emit_bcond(A32_NE, 0);
                     u32 j_i32_ov = 0;
                     u32 j_mul_ov = 0xFFFFFFFFu;
+                    u32 j_zero_product = 0;
                     if op == OP_ADD {
                         a.adds_r(12, 0, 2);
                         j_i32_ov = a.emit_bcond(A32_VS, 0);
@@ -645,6 +648,8 @@ pub struct JitArm32State {
                         a.smull(12, 3, 0, 2);
                         a.cmp_asr31(3, 12);
                         j_mul_ov = a.emit_bcond(A32_NE, 0);
+                        a.cmp_imm8(12, 0);
+                        j_zero_product = a.emit_bcond(A32_EQ, 0); // use vmul to preserve -0
                         a.mov_r(0, 12);
                     }
                     a.mov_r(1, 11);
@@ -654,6 +659,7 @@ pub struct JitArm32State {
                     // Restore r3 = r11 if OP_MUL overflowed
                     if op == OP_MUL {
                         a.patch_bcond(j_mul_ov, A32_NE, a.len);
+                        a.patch_bcond(j_zero_product, A32_EQ, a.len);
                         a.mov_r(3, 11);
                     } else {
                         a.patch_bcond(j_i32_ov, A32_VS, a.len);
@@ -855,6 +861,8 @@ pub struct JitArm32State {
                     u32 j_np1 = a.emit_bcond(A32_NE, 0);
                     a.cmp_r(1, 3);
                     u32 j_np2 = a.emit_bcond(A32_NE, 0);
+                    a.cmp_imm8(0, 3); // extended primitives may need value comparison
+                    u32 j_extended = a.emit_bcond(A32_HI, 0);
                     a.cmp_r(0, 2);
                     u32 j_pt = a.emit_bcond(cc_t, 0);
                     a.movw(0, 2);
@@ -891,6 +899,7 @@ pub struct JitArm32State {
                     a.store_r(0, ra);
                     u32 j_done3 = a.emit_b(0);
 
+                    a.patch_bcond(j_extended, A32_HI, a.len);
                     a.patch_bcond(jb1, A32_NE, a.len);
                     a.patch_bcond(jb2, A32_NE, a.len);
                     a.emit_bail(rel);
@@ -975,9 +984,11 @@ pub struct JitArm32State {
                     a.cmp_imm_shl16(12, 1); // VAL_TAG_PRIM_HI - VAL_TAG_INT32_HI = 0x10000
                     u32 j_bail = a.emit_bcond(A32_NE, 0);
                     a.cmp_imm8(0, 3); // JS_TRUE lo == 3
+                    u32 j_extended = a.emit_bcond(A32_HI, 0);
                     u32 j_prim_take = a.emit_bcond(op == OP_JMP_FALSE ? A32_NE : A32_EQ, 0);
                     u32 j_done2 = a.emit_b(0);
 
+                    a.patch_bcond(j_extended, A32_HI, a.len);
                     a.patch_bcond(j_bail, A32_NE, a.len);
                     a.emit_bail(rel);
 
@@ -1121,12 +1132,23 @@ pub struct JitArm32State {
                     a.load_u32(1, self.sz_arr);
                     a.mul_r(1, 0, 1);
                     a.add_r(1, 8, 1); // r1 = &arrs[aid]
+                    a.ldrb_imm(3, 1, self.off_arr_indexed);
+                    a.cmp_imm8(3, 0);
+                    u32 jb_arr_desc = a.emit_bcond(A32_NE, 0);
                     a.ldr_imm(3, 1, self.off_arr_len);
                     a.cmp_r(2, 3);
                     u32 jb_arr_oob = a.emit_bcond(A32_HS, 0);
                     a.ldr_imm(1, 1, self.off_arr_data);
                     a.add_lsl3(12, 1, 2);
                     a.ldrd_imm(0, 12, 0);
+                    a.cmp_imm8(0, JS_HOLE_V as <u32>);
+                    u32 j_present = a.emit_bcond(A32_NE, 0);
+                    a.load_u32(3, (JS_HOLE_V >> 32) as <u32>);
+                    a.cmp_r(1, 3);
+                    u32 j_other = a.emit_bcond(A32_NE, 0);
+                    a.movw(0, 0); // JS_UNDEFINED
+                    a.patch_bcond(j_present, A32_NE, a.len);
+                    a.patch_bcond(j_other, A32_NE, a.len);
                     a.store_r(0, ra);
                     u32 j_done_arr = a.emit_b(0);
 
@@ -1190,6 +1212,7 @@ pub struct JitArm32State {
                     u32 j_done_u32 = a.emit_b(0);
 
                     a.patch_bcond(jb_idx, A32_NE, a.len);
+                    a.patch_bcond(jb_arr_desc, A32_NE, a.len);
                     a.patch_bcond(jb_arr_oob, A32_HS, a.len);
                     a.patch_bcond(jb_tag, A32_NE, a.len);
                     a.patch_bcond(jb_ta_oob, A32_HS, a.len);
@@ -1217,6 +1240,9 @@ pub struct JitArm32State {
                     a.load_u32(1, self.sz_arr);
                     a.mul_r(1, 0, 1);
                     a.add_r(1, 8, 1);
+                    a.ldrb_imm(3, 1, self.off_arr_indexed);
+                    a.cmp_imm8(3, 0);
+                    u32 jb_arr_desc = a.emit_bcond(A32_NE, 0);
                     a.ldr_imm(3, 1, self.off_arr_len);
                     a.cmp_r(2, 3);
                     u32 jb_arr_oob = a.emit_bcond(A32_HS, 0);
@@ -1292,6 +1318,7 @@ pub struct JitArm32State {
                     u32 j_done_u32 = a.emit_b(0);
 
                     a.patch_bcond(jb_idx, A32_NE, a.len);
+                    a.patch_bcond(jb_arr_desc, A32_NE, a.len);
                     a.patch_bcond(jb_arr_oob, A32_HS, a.len);
                     a.patch_bcond(jb_tag, A32_NE, a.len);
                     a.patch_bcond(jb_ta_oob, A32_HS, a.len);
@@ -1544,7 +1571,7 @@ pub struct JitArm32State {
             u8 op = (ins & 0xFFu) as <u8>;
             switch op {
                 case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM,
-                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_JS_ADDI, OP_NEG,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_ADDI, OP_JS_ADDI, OP_SUBI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
                      OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM,

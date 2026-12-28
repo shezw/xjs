@@ -162,6 +162,47 @@ pub let u8 OP_SET_PROP_WIDE   = 120; // R[A][const_str(C)] = R[B] fallback when 
 pub let u8 OP_CLOSE_UPVALS    = 121; // close open upvalues >= base + A
 pub let u8 OP_CALLEE          = 122; // R[A] = current executing function/closure
 pub let u8 OP_JS_ADDI         = 123; // JS + or += with an integer literal, including string concatenation
+pub let u8 OP_CHECK_BINDING   = 124; // B=0: check R[A] for TDZ, B=1: reject const write
+pub let u8 OP_DECLARE_GLOBAL  = 125; // reserve global Bx with binding kind A
+pub let u8 OP_INIT_GLOBAL     = 126; // initialize lexical global Bx from R[A]
+pub let u8 OP_LOAD_BIGINT     = 127; // parse literal stored as shared string constant Bx
+pub let u8 OP_SUBI            = 128; // subtract Number literal, C holds the negated immediate
+pub let u8 OP_ARR_HOLE        = 129; // append an elision to R[A]
+
+// XJB6 private names are runtime keys captured by the field initializer
+// and methods of one class evaluation. XJB5 used IC atoms for these ops.
+pub let u8 OP_PRIVATE_KEY     = 130; // R[A] = key for class R[B], ordinal C
+pub let u8 OP_PRIV_READ       = 131; // R[A] = R[B].#key(R[C])
+pub let u8 OP_PRIV_WRITE      = 132; // R[A].#key(R[C]) = R[B]
+pub let u8 OP_PRIV_INIT       = 133;
+pub let u8 OP_PRIV_HAS        = 134;
+pub let u8 OP_PRIV_GETTER     = 135;
+pub let u8 OP_PRIV_SETTER     = 136;
+pub let u8 OP_DEF_FIELD       = 137; // define R[A][R[C]] as own data property R[B]
+pub let u8 OP_FRESH_CLOSURE   = 138; // preserve identity even without captures
+pub let u8 OP_SUPER_READ      = 139; // R[A] is the receiver, R[B] the base class and R[C] the property
+pub let u8 OP_SUPER_STATIC    = 140;
+pub let u8 OP_SUPER_APPLY     = 141; // B=array, C=parent register, or B=255 forward all, C=parent capture
+
+// XJB7 keeps the file layout and adds resumable generator and cleanup paths.
+pub let u8 OP_GEN_START       = 142; // suspend after parameter binding, before the body
+pub let u8 OP_FINALLY_PUSH    = 143; // A=completion value, A+1=kind, sBx=cleanup
+pub let u8 OP_FINALLY_END     = 144; // resume a pending return, throw or jump
+pub let u8 OP_LEAVE           = 145; // unwind A handlers before jumping by sBx
+pub let u8 OP_ITER_OPEN       = 146; // A=iterator, A+1=next, B=iterable, C=async
+pub let u8 OP_ITER_STEP       = 147; // A=result, B=iterator, C=delegated
+pub let u8 OP_ITER_READ       = 148; // A=value, A+1=done, B=result, C=delegated
+pub let u8 OP_ITER_CLOSE      = 149; // A=iterator, B=completion kind, C=async
+pub let u8 OP_YIELD_DELEGATE  = 150; // A=sent, A+1=resume kind, B=yielded
+pub let u8 OP_DELEGATE_END    = 151; // A=completion, B=resume kind
+
+pub let u8 CAPTURE_CONTEXT    = 2;   // index identifies this, arguments or new.target
+pub let u32 PRIVATE_METHOD_BIT = 0x10000000u;
+
+pub let u8 BIND_VAR     = 1;
+pub let u8 BIND_LET     = 2;
+pub let u8 BIND_CONST   = 3;
+pub let u8 BIND_PENDING = 4;
 
 // Builtin native function IDs
 pub let u32 NATIVE_PRINT           = 0;
@@ -257,6 +298,8 @@ pub let u16 FN_FLAG_HAS_REST  = 2;
 pub let u16 FN_FLAG_GENERATOR = 4;
 pub let u16 FN_FLAG_ARROW     = 8;
 pub let u16 FN_FLAG_HAS_ARGS  = 16;
+pub let u16 FN_FLAG_STRICT    = 32;
+pub let u16 FN_FLAG_MODULE    = 64; // The entry returns module evaluation, not a script value.
 
 pub struct FnProto {
     u32  name_atom = 0;
@@ -330,6 +373,9 @@ pub struct SharedModule {
     u32          atom_ht_cap = 0;
 
     u32          entry_proto = 0;
+    // Older compilers installed private static methods as ordinary properties.
+    bool         legacy_private_keys = false;
+    bool         legacy_generators = false;
 
     fn init() {
         self.code = null; self.code_len = 0; self.code_cap = 0;
@@ -342,6 +388,8 @@ pub struct SharedModule {
         self.global_atoms = null; self.globals_len = 0; self.globals_cap = 0;
         self.atom_ht = null; self.atom_ht_cap = 0;
         self.entry_proto = 0;
+        self.legacy_private_keys = false;
+        self.legacy_generators = false;
 
         // Guarantee fixed atoms 0..10
         _ = self.intern_cstr("undefined");  // 0
@@ -565,6 +613,9 @@ pub struct SharedModule {
 
 pub let u32 XJB_MAGIC = 0x33424A58u; // "XJB3" LE
 pub let u32 XJB4_MAGIC = 0x34424A58u; // XJB3 layout with OP_JS_ADDI
+pub let u32 XJB5_MAGIC = 0x35424A58u; // same layout, checked bindings, strict functions, BigInt literals
+pub let u32 XJB6_MAGIC = 0x36424A58u; // same layout, runtime private names and module bindings
+pub let u32 XJB7_MAGIC = 0x37424A58u; // generator suspension and iterator cleanup
 
 pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
     FILE* fp = fopen(path, "wb");
@@ -573,11 +624,23 @@ pub fn xjb_save(const SharedModule* m, const char* path) -> bool {
 
     u32[10] hdr;
     hdr[0] = XJB_MAGIC;
-    // Older readers cannot distinguish JS addition from numeric increments.
-    // Keep modules without the new instruction readable by those runtimes.
+    // Emit the oldest format that describes all instructions in the module.
     for (u32 i = 0; i < m->code_len; i++) {
-        if (m->code[i] & 0xFFu) == OP_JS_ADDI { hdr[0] = XJB4_MAGIC; break; }
+        u8 op = dec_op(m->code[i]);
+        if op >= OP_GEN_START || op == OP_YIELD { hdr[0] = XJB7_MAGIC; break; }
+        if op >= OP_PRIVATE_KEY { hdr[0] = XJB6_MAGIC; }
+        if hdr[0] == XJB6_MAGIC { continue; }
+        if op >= OP_CHECK_BINDING || (op >= OP_GET_PRIV && op <= OP_HAS_PRIV) { hdr[0] = XJB5_MAGIC; }
+        if op == OP_JS_ADDI && hdr[0] == XJB_MAGIC { hdr[0] = XJB4_MAGIC; }
     }
+    for (u32 i = 0; i < m->protos_len; i++) {
+        if hdr[0] >= XJB5_MAGIC { break; }
+        if (m->protos[i].flags & FN_FLAG_STRICT) != 0 { hdr[0] = XJB5_MAGIC; break; }
+    }
+    for (u32 i = 0; i < m->upvals_len && hdr[0] < XJB6_MAGIC; i++) {
+        if m->upvals[i].is_local == CAPTURE_CONTEXT { hdr[0] = XJB6_MAGIC; }
+    }
+    if hdr[0] < XJB6_MAGIC && m->entry_proto < m->protos_len && (m->protos[m->entry_proto].flags & FN_FLAG_MODULE) != 0 { hdr[0] = XJB6_MAGIC; }
     hdr[1] = m->entry_proto;
     hdr[2] = m->code_len;
     hdr[3] = m->consts_len;
@@ -607,11 +670,13 @@ pub fn xjb_load(SharedModule* m, const char* path) -> bool {
 
     u32[10] hdr;
     if fread((&hdr[0]) as <void*>, sizeof<u32>(), 10, fp) != 10 { return false; }
-    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC { return false; }
+    if hdr[0] != XJB_MAGIC && hdr[0] != XJB4_MAGIC && hdr[0] != XJB5_MAGIC && hdr[0] != XJB6_MAGIC && hdr[0] != XJB7_MAGIC { return false; }
 
     m->code = null; m->consts = null; m->str_pool = null; m->atoms = null;
     m->protos = null; m->upvals = null; m->ic_atoms = null; m->global_atoms = null;
     m->entry_proto = hdr[1];
+    m->legacy_private_keys = hdr[0] < XJB5_MAGIC;
+    m->legacy_generators = hdr[0] < XJB7_MAGIC;
     m->code_len = hdr[2];    m->code_cap = hdr[2];
     m->consts_len = hdr[3];  m->consts_cap = hdr[3];
     m->str_len = hdr[4];     m->str_cap = hdr[4];

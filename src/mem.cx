@@ -33,7 +33,7 @@ pub struct XjsMem {
 
     fn alloc(usize size) -> void*? {
         if size == 0 { return null; }
-        if self.limit > 0 && (self.live_bytes + size > self.limit) {
+        if self.limit > 0 && size > self.limit - self.live_bytes {
             self.oom = true;
             return null;
         }
@@ -68,7 +68,7 @@ pub struct XjsMem {
         }
         if self.limit > 0 && new_size > old_size {
             usize delta = new_size - old_size;
-            if self.live_bytes + delta > self.limit {
+            if delta > self.limit - self.live_bytes {
                 self.oom = true;
                 return null;
             }
@@ -90,6 +90,14 @@ pub struct XjsMem {
             self.live_bytes = self.live_bytes >= shrink ? (self.live_bytes - shrink) : 0;
         }
         if self.live_bytes > self.peak_bytes { self.peak_bytes = self.live_bytes; }
+        return np;
+    }
+
+    fn try_shrink(void* ptr, u32 old_cap, u32 new_cap, usize stride) -> void*? {
+        if self.oom || new_cap == 0 || new_cap >= old_cap { return null; }
+        void*? np = self.realloc_sized(ptr, (old_cap as <usize>) * stride, (new_cap as <usize>) * stride);
+        // Realloc failure preserves the block. This resize was optional.
+        if np == null { self.oom = false; }
         return np;
     }
 

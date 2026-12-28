@@ -19,6 +19,7 @@ let u32 CC_HS = 2; // unsigned >=
 let u32 CC_LO = 3; // unsigned <
 let u32 CC_VS = 6; // overflow / NaN
 let u32 CC_VC = 7; // no overflow / ordered
+let u32 CC_HI = 8; // unsigned >
 let u32 CC_GE = 10;
 let u32 CC_LT = 11;
 let u32 CC_GT = 12;
@@ -383,6 +384,7 @@ pub struct JitState {
     u32 sz_arr = 0;
     u32 off_arr_data = 0;
     u32 off_arr_len = 0;
+    u32 off_arr_indexed = 0;
 
     u32 sz_ta = 0;
     u32 off_ta_data = 0;
@@ -439,6 +441,7 @@ pub struct JitState {
         self.sz_arr       = sizeof<JsArray>() as <u32>;
         self.off_arr_data = ((&a.data) as <usize> - ab) as <u32>;
         self.off_arr_len  = ((&a.len) as <usize> - ab) as <u32>;
+        self.off_arr_indexed = ((&a.indexed_props) as <usize> - ab) as <u32>;
 
         JsTypedArray t;
         usize tb = (&t) as <usize>;
@@ -524,7 +527,7 @@ pub struct JitState {
     // instead replay a failed child call, so every nested target must be
     // free of observable writes, including writes through captured variables.
     fn check_entry(const FnProto* fp, const u32* code, bool nested) -> bool {
-        if fp->flags != 0 && fp->flags != FN_FLAG_ARROW { return false; }
+        if (fp->flags & (~(FN_FLAG_STRICT | FN_FLAG_ARROW))) != 0 { return false; }
         if fp->code_len == 0 || fp->code_len > 2048 || fp->arity >= 250 { return false; }
         for (u32 i = 0; i < fp->code_len; i++) {
             u32 ins = code[fp->code_off + i];
@@ -533,7 +536,7 @@ pub struct JitState {
                 case OP_THIS, OP_SET_UPVAL, OP_SET_PROP, OP_SET_ELEM, OP_NEW_OBJ:
                     if nested { return false; }
                 case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_GET_GLOBAL,
-                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_JS_ADDI, OP_NEG,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_JS_ADDI, OP_SUBI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE,
                      OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
@@ -557,7 +560,7 @@ pub struct JitState {
         if jp->state == 2 { return false; }
 
         const FnProto* fp = &m->protos[proto_idx];
-        if fp->code_len == 0 || fp->code_len > 2048 || (fp->flags & FN_FLAG_ASYNC) != 0 {
+        if fp->code_len == 0 || fp->code_len > 2048 || (fp->flags & (FN_FLAG_ASYNC | FN_FLAG_GENERATOR)) != 0 {
             jp->state = 2;
             return false;
         }
@@ -678,7 +681,7 @@ pub struct JitState {
                     a.load_u64(0, VAL_TAG_PRIM | (rb as <u64>));
                     a.str_x(0, 19, ra * 8);
 
-                case OP_ADDI, OP_JS_ADDI:
+                case OP_ADDI, OP_JS_ADDI, OP_SUBI:
                     i8 imm = ((ins >> 24) & 0xFFu) as <i8>;
                     a.ldr_x(0, 19, rb * 8);
                     a.and_x(9, 0, 27);
@@ -725,6 +728,7 @@ pub struct JitState {
                     a.and_x(10, 1, 27); a.cmp_x(10, 26);
                     u32 j_mixed2 = a.emit_bcond(CC_NE, 0);
                     u32 j_i32_ov = 0;
+                    u32 j_zero_product = 0;
                     if op == OP_ADD {
                         a.adds_w(2, 0, 1);
                         j_i32_ov = a.emit_bcond(CC_VS, 0);
@@ -735,6 +739,7 @@ pub struct JitState {
                         a.orr_x(2, 26, 2);
                     } else {
                         a.smull(2, 0, 1);
+                        j_zero_product = a.emit_cbz_x(2, 0); // use fmul to preserve -0
                         a.sxtw(3, 2);
                         a.cmp_x(2, 3);
                         j_i32_ov = a.emit_bcond(CC_NE, 0);
@@ -747,7 +752,10 @@ pub struct JitState {
                     // Path 3: mixed i32 + f64 (or i32 overflow -> f64)
                     a.patch_bcond(j_mixed1, CC_NE, a.len);
                     a.patch_bcond(j_mixed2, CC_NE, a.len);
-                    if op == OP_MUL { a.patch_bcond(j_i32_ov, CC_NE, a.len); }
+                    if op == OP_MUL {
+                        a.patch_cbz_x(j_zero_product, 2, a.len);
+                        a.patch_bcond(j_i32_ov, CC_NE, a.len);
+                    }
                     else            { a.patch_bcond(j_i32_ov, CC_VS, a.len); }
                     u32 jb1 = a.unbox_num_to_d(0, 0);
                     u32 jb2 = a.unbox_num_to_d(1, 1);
@@ -937,6 +945,8 @@ pub struct JitState {
                     u32 j_np1 = a.emit_bcond(CC_NE, 0);
                     a.and_x(10, 1, 27); a.cmp_x(10, 11);
                     u32 j_np2 = a.emit_bcond(CC_NE, 0);
+                    a.cmp_w_imm(0, 3); // extended primitives may need value comparison
+                    u32 j_extended = a.emit_bcond(CC_HI, 0);
                     a.cmp_w(0, 1);
                     u32 j_pt = a.emit_bcond(cc_eq, 0);
                     a.load_u64(0, JS_FALSE);
@@ -967,6 +977,7 @@ pub struct JitState {
                     a.str_x(0, 19, ra * 8);
                     u32 j_done3 = a.emit_b(0);
 
+                    a.patch_bcond(j_extended, CC_HI, a.len);
                     a.patch_bcond(jb1, CC_NE, a.len);
                     a.patch_bcond(jb2, CC_NE, a.len);
                     a.emit_bail(rel);
@@ -1048,9 +1059,11 @@ pub struct JitState {
                     a.cmp_x(9, 10);
                     u32 j_bail = a.emit_bcond(CC_NE, 0);
                     a.cmp_w_imm(0, 3); // JS_TRUE has low32 == 3; undef/null/false have 0/1/2
+                    u32 j_extended = a.emit_bcond(CC_HI, 0);
                     u32 j_prim_take = a.emit_bcond(op == OP_JMP_FALSE ? CC_NE : CC_EQ, 0);
                     u32 j_done2 = a.emit_b(0);
 
+                    a.patch_bcond(j_extended, CC_HI, a.len);
                     a.patch_bcond(j_bail, CC_NE, a.len);
                     a.emit_bail(rel);
 
@@ -1365,12 +1378,19 @@ pub struct JitState {
                     // Path A: JsArray
                     a.load_u32(9, self.sz_arr);
                     a.umaddl(9, 0, 9, 23);
+                    a.ldr_b(11, 9, self.off_arr_indexed);
+                    u32 jb_arr_desc = a.emit_cbnz(11, 0);
                     a.ldr_w(10, 9, self.off_arr_len);
                     a.cmp_w(1, 10);
                     u32 jb_arr_oob = a.emit_bcond(CC_HS, 0);
                     a.ldr_x(11, 9, self.off_arr_data);
                     a.mov_w(1, 1);
                     a.ldr_x_idx8(0, 11, 1);
+                    a.load_u64(10, JS_HOLE_V);
+                    a.cmp_x(0, 10);
+                    u32 j_present = a.emit_bcond(CC_NE, 0);
+                    a.movz_x(0, 0xFFF9u, 3); // JS_UNDEFINED
+                    a.patch_bcond(j_present, CC_NE, a.len);
                     a.str_x(0, 19, ra * 8);
                     u32 j_done_arr = a.emit_b(0);
 
@@ -1447,6 +1467,7 @@ pub struct JitState {
                     u32 j_done_u32 = a.emit_b(0);
 
                     a.patch_bcond(jb_idx, CC_NE, a.len);
+                    a.patch_cbnz(jb_arr_desc, 11, a.len);
                     a.patch_bcond(jb_arr_oob, CC_HS, a.len);
                     a.patch_bcond(jb_tag, CC_NE, a.len);
                     a.patch_bcond(jb_ta_oob, CC_HS, a.len);
@@ -1477,6 +1498,8 @@ pub struct JitState {
                     // Path A: JsArray
                     a.load_u32(9, self.sz_arr);
                     a.umaddl(9, 0, 9, 23);
+                    a.ldr_b(11, 9, self.off_arr_indexed);
+                    u32 jb_arr_desc = a.emit_cbnz(11, 0);
                     a.ldr_w(10, 9, self.off_arr_len);
                     a.cmp_w(1, 10);
                     u32 jb_arr_oob = a.emit_bcond(CC_HS, 0);
@@ -1555,6 +1578,7 @@ pub struct JitState {
                     u32 j_done_u32 = a.emit_b(0);
 
                     a.patch_bcond(jb_idx, CC_NE, a.len);
+                    a.patch_cbnz(jb_arr_desc, 11, a.len);
                     a.patch_bcond(jb_arr_oob, CC_HS, a.len);
                     a.patch_bcond(jb_tag, CC_NE, a.len);
                     a.patch_bcond(jb_ta_oob, CC_HS, a.len);
@@ -1812,7 +1836,7 @@ pub struct JitState {
             u8 op = (ins & 0xFFu) as <u8>;
             switch op {
                 case OP_NOP, OP_MOV, OP_LOADK, OP_LOADI, OP_LOAD_PRIM, OP_THIS, OP_GET_GLOBAL,
-                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_JS_ADDI, OP_NEG,
+                     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_ADDI, OP_JS_ADDI, OP_SUBI, OP_NEG,
                      OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_BIT_NOT, OP_SHL, OP_SHR,
                      OP_LT, OP_LE, OP_EQ, OP_NE, OP_LOOSE_EQ, OP_LOOSE_NE, OP_JMP, OP_JMP_FALSE, OP_JMP_TRUE, OP_FOR_LT_INC,
                      OP_GET_PROP, OP_SET_PROP, OP_GET_ELEM, OP_SET_ELEM, OP_LEN, OP_NEW_OBJ,

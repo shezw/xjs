@@ -295,12 +295,12 @@ fn main(i32 argc, char** argv) -> i32 {
             if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
             u64 t0 = now_ns();
             _ = iso.run();
-            _ = iso.drain_microtasks();
+            i32 status = iso.finish_script();
             u64 t1 = now_ns();
             if show_time {
                 printf("XJS_EXEC_MS=%.3f\n", ((t1 - t0) as <f64>) / 1e6);
             }
-            return 0;
+            return status;
         }
         printf("Cannot open %s\n", argv[2]);
         return 1;
@@ -316,7 +316,8 @@ fn main(i32 argc, char** argv) -> i32 {
         defer iso.destroy();
         if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
         JsVal r = iso.run();
-        _ = iso.drain_microtasks();
+        i32 status = iso.finish_script();
+        if status != 0 { return status; }
         if r != JS_UNDEFINED { iso.print_val(r); }
         return 0;
     }
@@ -366,7 +367,8 @@ fn main(i32 argc, char** argv) -> i32 {
         defer iso.destroy();
         if use_jit { iso.attach_jit(jit_arm64_create(), jit_arm64_dispatch, jit_arm64_destroy); }
         JsVal r = iso.run();
-        _ = iso.drain_microtasks();
+        i32 status = iso.finish_script();
+        if status != 0 { return status; }
         if r != JS_UNDEFINED { iso.print_val(r); }
         return 0;
     }

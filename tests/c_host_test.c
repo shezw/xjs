@@ -23,12 +23,16 @@ typedef struct TestAlloc {
     size_t peak_bytes;
     size_t live_blocks;
     size_t total_allocs;
+    size_t attempts;
+    size_t fail_at;
     bool fail_alloc;
+    bool reject_shrink;
+    size_t shrinks;
 } TestAlloc;
 
 static void *ta_alloc(void *opaque, size_t size) {
     TestAlloc *a = (TestAlloc *)opaque;
-    if (a->fail_alloc) return NULL;
+    if (a->fail_alloc || (a->fail_at && ++a->attempts == a->fail_at)) return NULL;
     void *p = malloc(size);
     if (!p) return NULL;
     a->live_bytes += size;
@@ -41,6 +45,11 @@ static void *ta_alloc(void *opaque, size_t size) {
 static void *ta_realloc(void *opaque, void *ptr, size_t old_size, size_t new_size) {
     TestAlloc *a = (TestAlloc *)opaque;
     if (!ptr) return ta_alloc(opaque, new_size);
+    if (a->fail_at && ++a->attempts == a->fail_at) return NULL;
+    if (new_size < old_size) {
+        ++a->shrinks;
+        if (a->reject_shrink) return NULL;
+    }
     void *np = realloc(ptr, new_size);
     if (!np) return NULL;
     a->live_bytes = a->live_bytes - old_size + new_size;
@@ -342,6 +351,8 @@ static void test_host_async_event_loop(void) {
     assert(xjs_is_promise(p_res));
     assert(xjs_promise_state(vm, p_res) == 0); /* still pending on hostFetch(10) */
     assert(fq.count == 1 && fq.pending_ids[0] == 10);
+    assert(xjs_promise_is_handled(vm, fq.pending_promises[0]));
+    assert(!xjs_promise_is_handled(vm, p_res));
 
     /* Root p_res via global `pagePromise`, run GC while async frame is suspended! */
     xjs_gc_collect(vm);
@@ -502,9 +513,9 @@ static XjsVal check_log(XjsVm *vm, void *opaque, XjsVal receiver, int argc, cons
     return xjs_undefined();
 }
 
-/* Run the same scripts as bench/compare.sh, including the standard library
- * required by incremental eval. Reject missing output as well as OOM. */
-static void test_graph_budget(const char *path, int expected) {
+/* The repeated-eval path runs the original benchmark including its log.
+ * For the call path, return the same function without invoking it yet. */
+static XjsVal eval_graph(XjsVm *vm, const char *path, bool return_function) {
     FILE *file = fopen(path, "rb");
     assert(file);
     assert(fseek(file, 0, SEEK_END) == 0);
@@ -516,24 +527,501 @@ static void test_graph_budget(const char *path, int expected) {
     src[size] = 0;
     fclose(file);
 
+    if (return_function) {
+        char *call = strstr(src, "console.log(run());");
+        assert(call);
+        strcpy(call, "run;");
+        size = (long)strlen(src);
+    }
+    XjsVal result;
+    XjsStatus status = xjs_eval(vm, src, (size_t)size, &result);
+    free(src);
+    if (status != XJS_OK) fprintf(stderr, "%s eval failed, status=%d\n", path, status);
+    assert(status == XJS_OK);
+    return result;
+}
+
+static int keep_running(void *opaque) {
+    ++*(unsigned *)opaque;
+    return 0;
+}
+
+static void test_graph_budget(bool json_first, bool interpreter, int count, bool reuse) {
+    const char *paths[] = {"bench/cases/06_aster_vdom.js", "bench/cases/07_aster_json.js"};
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    unsigned interrupts = 0;
+    if (interpreter) xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    xjs_install_stdlib(vm);
+    int expected = 0;
+    XjsVal functions[2];
+    if (reuse) {
+        for (int k = 0; k < 2; ++k) {
+            functions[k] = eval_graph(vm, paths[k], true);
+            assert(xjs_is_function(functions[k]));
+            xjs_pin(vm, functions[k]);
+        }
+    } else {
+        XjsVal log = xjs_new_native_function(vm, check_log, &expected);
+        assert(xjs_obj_set(vm, xjs_get_global(vm, "console"), "log", log));
+    }
+    XjsStats stats;
+    size_t warm_peak = 0;
+    for (int i = 0; i < count; ++i) {
+        if (i || reuse) xjs_gc_collect(vm);
+        int k = (i % 2 == 0) == json_first;
+        expected = k ? 3302120 : 40000;
+        if (reuse) {
+            XjsVal result;
+            assert(xjs_call(vm, functions[k], xjs_undefined(), 0, NULL, &result) == XJS_OK);
+            assert(xjs_is_number(result) && xjs_as_f64(result) == expected);
+        } else {
+            eval_graph(vm, paths[k], false);
+            assert(expected == 0);
+        }
+        xjs_stats(vm, &stats);
+        assert(!stats.oom_triggered && stats.live_bytes == ta.live_bytes);
+        if (i == 3) warm_peak = stats.peak_bytes;
+        if (count == 4 || i == 3 || i + 1 == count) {
+            printf("[c_host_test] %s %s first=%s n=%d peak=%zu B collections=%u\n",
+                   interpreter ? "interp" : "default", reuse ? "call" : "eval",
+                   json_first ? "JSON" : "VDOM", i + 1, stats.peak_bytes, stats.gc_runs);
+        }
+    }
+    if (reuse) {
+        assert(ta.peak_bytes == warm_peak);
+        for (int k = 0; k < 2; ++k) xjs_unpin(vm, functions[k]);
+    }
+    if (interpreter) assert(interrupts > 0);
+    assert(ta.peak_bytes == stats.peak_bytes && ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+}
+
+/* Keep a hole below the pinned graph. Allocation must skip the survivors
+ * both after a successful shrink and after the host declines a resize. */
+static void test_pool_trim(bool reject) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    XjsVal root = xjs_undefined();
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 8192; ++j) {
+            XjsVal obj = xjs_new_object(vm);
+            XjsVal arr = xjs_new_array(vm);
+            XjsVal str = xjs_string(vm, i ? "new" : "old", 3);
+            if (!i && j == 137) {
+                assert(xjs_arr_push(vm, arr, str));
+                assert(xjs_obj_set(vm, obj, "items", arr));
+                root = obj;
+                xjs_pin(vm, root);
+            }
+        }
+        ta.reject_shrink = reject;
+        xjs_gc_collect(vm);
+        XjsStats stats;
+        xjs_stats(vm, &stats);
+        assert(!stats.oom_triggered && stats.live_bytes == ta.live_bytes);
+        assert(ta.shrinks >= 3);
+        if (!reject) assert(ta.live_bytes < 512 * 1024);
+        XjsVal arr = xjs_obj_get(vm, root, "items");
+        assert(xjs_arr_len(vm, arr) == 1);
+        size_t size;
+        const char *bytes = xjs_as_cstr(vm, xjs_arr_get(vm, arr, 0), &size);
+        assert(bytes && size == 3 && !memcmp(bytes, "old", 3));
+    }
+    xjs_unpin(vm, root);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
+}
+
+/* The receiver and the last argument have no pin or global reference. */
+static XjsVal collect_with_args(XjsVm *vm, void *user_data, XjsVal receiver,
+                                int argc, const XjsVal *argv) {
+    (void)user_data;
+    assert(argc == XJS_MAX_ARGS);
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 512; ++i) xjs_string(vm, "reuse", 5);
+    assert(xjs_as_i32(xjs_obj_get(vm, receiver, "marker")) == 91);
+    size_t size = 0;
+    const char *s = xjs_as_cstr(vm, argv[argc - 1], &size);
+    assert(s && size == 4 && !memcmp(s, "tail", 4));
+    return argv[0];
+}
+
+static XjsVal collect_during_ctor(XjsVm *vm, void *user_data, XjsVal receiver,
+                                  int argc, const XjsVal *argv) {
+    (void)user_data; (void)receiver; (void)argc; (void)argv;
+    assert(xjs_is_undefined(xjs_get_new_target(vm)));
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 512; ++i) xjs_new_object(vm);
+    return xjs_undefined();
+}
+
+static void test_argument_window(void) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm);
     xjs_install_stdlib(vm);
-    XjsVal log = xjs_new_native_function(vm, check_log, &expected);
-    assert(xjs_obj_set(vm, xjs_get_global(vm, "console"), "log", log));
-    XjsVal result;
-    XjsStatus status = xjs_eval(vm, src, (size_t)size, &result);
-    free(src);
-    XjsStats stats;
-    xjs_stats(vm, &stats);
-    printf("[c_host_test] %s status=%d peak=%zu B collections=%u\n",
-           path, status, stats.peak_bytes, stats.gc_runs);
-    assert(status == XJS_OK && expected == 0 && !stats.oom_triggered);
-    assert(ta.peak_bytes == stats.peak_bytes && ta.peak_bytes <= cfg.memory_limit);
+    XjsVal args[XJS_MAX_ARGS], result, ctor;
+    XjsVal fn = xjs_new_native_function(vm, collect_with_args, NULL);
+    XjsVal receiver = xjs_new_object(vm);
+    assert(xjs_obj_set(vm, receiver, "marker", xjs_i32(91)));
+    for (int i = 0; i < XJS_MAX_ARGS; ++i) args[i] = xjs_i32(i + 17);
+    args[XJS_MAX_ARGS - 1] = xjs_string(vm, "tail", 4);
+    assert(xjs_call(vm, fn, receiver, XJS_MAX_ARGS, args, &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 17);
+    assert(xjs_call(vm, fn, receiver, XJS_MAX_ARGS + 1, args, NULL) == XJS_ERR_INVALID);
+    assert(xjs_call(vm, fn, receiver, 1, NULL, NULL) == XJS_ERR_INVALID);
+    assert(xjs_call(vm, fn, receiver, -1, NULL, NULL) == XJS_ERR_INVALID);
+    const char *src = "(class {constructor(){this.n=arguments.length;this.last=arguments[254];}});";
+    assert(xjs_eval(vm, src, strlen(src), &ctor) == XJS_OK);
+    args[XJS_MAX_ARGS - 1] = xjs_i32(37);
+    assert(xjs_construct(vm, ctor, XJS_MAX_ARGS, args, &result) == XJS_OK);
+    assert(xjs_as_i32(xjs_obj_get(vm, result, "n")) == XJS_MAX_ARGS);
+    assert(xjs_as_i32(xjs_obj_get(vm, result, "last")) == 37);
+    assert(xjs_construct(vm, ctor, XJS_MAX_ARGS + 1, args, NULL) == XJS_ERR_INVALID);
+    assert(xjs_construct(vm, ctor, 1, NULL, NULL) == XJS_ERR_INVALID);
+    assert(xjs_construct(vm, ctor, -1, NULL, NULL) == XJS_ERR_INVALID);
+
+    assert(xjs_set_global(vm, "collectNow", xjs_new_native_function(vm, collect_during_ctor, NULL)));
+    const char *reentry =
+        "(class Box { #n=5; constructor(a){collectNow();"
+        " this.sum=this.#n+a+arguments[0]; this.valid=new.target===Box;}});";
+    assert(xjs_eval(vm, reentry, strlen(reentry), &ctor) == XJS_OK);
+    assert(xjs_construct(vm, ctor, 1, args, &result) == XJS_OK);
+    assert(xjs_as_i32(xjs_obj_get(vm, result, "sum")) == 39);
+    assert(xjs_as_bool(xjs_obj_get(vm, result, "valid")));
+
+    /* Wide frames hit the register budget before the frame count limit.
+       The catch handler must be able to make another call immediately. */
+    unsigned interrupts = 0;
+    xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    const char *wide =
+        "function deep(n){"
+        " let a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6,b7,b8,b9;"
+        " let c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,d0,d1,d2,d3,d4,d5,d6,d7,d8,d9;"
+        " let e0,e1,e2,e3,e4,e5,e6,e7,e8,e9,f0,f1,f2,f3,f4,f5,f6,f7,f8,f9;"
+        " let g0,g1,g2,g3,g4,g5,g6,g7,g8,g9,h0,h1,h2,h3,h4,h5,h6,h7,h8,h9;"
+        " if(!n)return 0;return deep(n-1)+1;}"
+        "let recovered=false;try{deep(220);}catch(e){recovered=e.name==='RangeError'&&deep(3)===3;}"
+        "recovered;";
+    assert(xjs_eval(vm, wide, strlen(wide), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+    xjs_set_interrupt_handler(vm, NULL, NULL);
+
+    const char *forward =
+        "const xs=[];for(let i=0;i<254;i++)xs.push(i);"
+        "function size(){return arguments.length+arguments[254];}"
+        "class A{constructor(){this.n=size(...arguments);}}"
+        "class B extends A{}"
+        "const f=size.bind(null,1), C=A.bind(null,1);"
+        "let ok=f(...xs)===508 && new C(...xs).n===508;"
+        "xs.push(254);"
+        "ok=ok && size.apply(null,xs)===509 && Reflect.apply(size,null,xs)===509"
+        " && Reflect.construct(B,xs).n===509;"
+        "let errors=0;"
+        "try{f(...xs);}catch(e){if(e.name==='RangeError')errors++;}"
+        "try{new C(...xs);}catch(e){if(e.name==='RangeError')errors++;}"
+        "xs.push(255);"
+        "for(const go of [()=>size(...xs),()=>new B(...xs),()=>size.apply(null,xs),"
+        " ()=>Reflect.apply(size,null,xs),()=>Reflect.construct(B,xs)]){"
+        " try{go();}catch(e){if(e.name==='RangeError')errors++;}}"
+        "ok && errors===7;";
+    assert(xjs_eval(vm, forward, strlen(forward), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
     xjs_vm_destroy(vm);
-    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    assert(!ta.live_bytes && !ta.live_blocks && ta.peak_bytes <= cfg.memory_limit);
+}
+
+static void test_private_and_promise_lifetimes(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    const char *create =
+        "new (class { #id=1; set #only(v){this.#id=v;}"
+        "  has(o){return #id in o && #only in o;}"
+        "})();";
+    XjsVal first, other, result;
+    assert(xjs_eval(vm, create, strlen(create), &first) == XJS_OK);
+    xjs_pin(vm, first);
+    xjs_gc_collect(vm);
+    assert(xjs_eval(vm, create, strlen(create), &other) == XJS_OK);
+    xjs_pin(vm, other);
+    xjs_gc_collect(vm);
+    XjsVal has = xjs_obj_get(vm, first, "has");
+    assert(xjs_call(vm, has, first, 1, &first, &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+    assert(xjs_call(vm, has, first, 1, &other, &result) == XJS_OK);
+    assert(xjs_is_bool(result) && !xjs_as_bool(result));
+    xjs_unpin(vm, other);
+    xjs_unpin(vm, first);
+
+    const char *stamp =
+        "class Base { constructor(o){return o;} }"
+        "class Derived extends Base { #field=2; static get(o){return o.#field;} }"
+        "const frozen=Object.freeze({});"
+        "const stamped=new Derived(frozen);"
+        "let duplicate=false;"
+        "try { new Derived(frozen); } catch(e){duplicate=e.name==='TypeError';}"
+        "stamped===frozen && duplicate && Derived.get(frozen)===2 && Reflect.ownKeys(frozen).length===0;";
+    assert(xjs_eval(vm, stamp, strlen(stamp), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+
+    /* The first resolution locks the promise even while the thenable is
+       pending. Only the saved callback pair can settle it after collection. */
+    const char *defer = "let ok,no; ({then(r,j){ok=r;no=j;}});";
+    XjsVal thenable;
+    assert(xjs_eval(vm, defer, strlen(defer), &thenable) == XJS_OK);
+    XjsVal promise = xjs_new_promise(vm);
+    xjs_pin(vm, promise);
+    assert(xjs_promise_resolve(vm, promise, thenable));
+    assert(xjs_promise_reject(vm, promise, xjs_i32(1)));
+    assert(xjs_promise_state(vm, promise) == 0);
+    xjs_gc_collect(vm);
+    assert(xjs_step_microtask(vm) == 1);
+    assert(!xjs_has_pending_jobs(vm) && xjs_promise_state(vm, promise) == 0);
+    xjs_gc_collect(vm);
+    const char *settle = "ok(23);no(44);ok(99);";
+    assert(xjs_eval(vm, settle, strlen(settle), &result) == XJS_OK);
+    assert(xjs_promise_state(vm, promise) == 1);
+    assert(xjs_as_i32(xjs_promise_result(vm, promise)) == 23);
+    xjs_unpin(vm, promise);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks && ta.peak_bytes <= cfg.memory_limit);
+}
+
+/* Force native re-entry while the only references are in registers, a
+   suspended frame or a pending async request. Reuse dead slots immediately. */
+static XjsVal collect_and_churn(XjsVm *vm, void *opaque, XjsVal receiver,
+                                int argc, const XjsVal *argv) {
+    (void)opaque; (void)receiver; (void)argc; (void)argv;
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 80; ++i) {
+        xjs_new_object(vm);
+        xjs_new_array(vm);
+        xjs_string(vm, "churn", 5);
+    }
+    return xjs_undefined();
+}
+
+static void test_suspended_lifetimes(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    assert(xjs_set_global(vm, "collect", xjs_new_native_function(vm, collect_and_churn, NULL)));
+    const char *src =
+        "const make=(n)=>({n});"
+        "function* g(o){let saved=make(o.n);"
+        "  try{yield x=>saved.n+=x;collect();yield saved.n;}"
+        "  finally{collect();yield arguments[0].n;}}"
+        "const it=g(make(12)),update=it.next().value;"
+        "collect();const a=update(3);collect();const b=it.next().value;"
+        "const c=it.return(make(9)).value;collect();const d=it.next();"
+        "const e=Error({toString(){collect();return 'read';}},"
+        "              {get cause(){collect();return make(7);}});"
+        "const t={};Object.defineProperty(t,'x',{get value(){return make(23);},"
+        "  get writable(){collect();return false;}});"
+        "const text='x😀xy'.replace(/(?<x>x)/gu,(v,x,i,s,groups)=>{"
+        "  collect();return groups.x+i;});"
+        "const matches='😀a'.matchAll(/(?<one>.)/dgu);collect();"
+        "const first=matches.next().value;collect();const second=matches.next().value;"
+        "a===15 && b===15 && c===12 && d.done && d.value.n===9 && t.x.n===23 &&"
+        "e.message==='read' && e.cause.n===7 && text==='x0😀x3y' &&"
+        "first.groups.one==='😀' && first.indices.groups.one[1]===2 && second.index===2;";
+    XjsVal result;
+    assert(xjs_eval(vm, src, strlen(src), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+
+    /* The descriptor key, coerced input and live cursors must survive a
+       collection inside ToPrimitive, valueOf and indexed getters. */
+    const char *reentry =
+        "(function(){"
+        "  const sym=Symbol('k'),obj={};"
+        "  const key={[Symbol.toPrimitive](hint){collect();return sym;}};"
+        "  Object.defineProperty(obj,key,{value:make(19)});"
+        "  const message=Error({[Symbol.toPrimitive](hint){collect();return hint;}});"
+        "  const re=/x/dg;re.lastIndex={valueOf(){collect();return 2;}};"
+        "  const item=re.exec({toString(){collect();return '😀'+'xy';}});"
+        "  const arr=[0,make(22),make(25)],cursor=arr.values();"
+        "  Object.defineProperty(arr,0,{get(){collect();return cursor.next().value;}});"
+        "  const first=cursor.next();collect();const last=cursor.next();"
+        "  const keys=new Map([[make(9),1],[make(10),2]]).keys();collect();"
+        "  const loop=[1];loop.push(loop,3);"
+        "  return obj[key].n===19 && message.message==='string' &&"
+        "    item.index===2 && item.input==='😀xy' && item.indices[0][1]===3 &&"
+        "    first.value.n===22 && last.value.n===25 && cursor.next().done &&"
+        "    keys.next().value.n===9 && keys.next().value.n===10 && String(loop)==='1,,3';"
+        "})();";
+    assert(xjs_eval(vm, reentry, strlen(reentry), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+
+    /* Nothing retains the iterator after enqueueing these requests. */
+    const char *pending =
+        "async function* series(){let o=make(18);await 0;collect();"
+        "try{const x=yield o;collect();yield make(x.n+1);}finally{yield make(8);}}"
+        "function queue(){const q=series();return Promise.all(["
+        "  q.next(), q.next(make(3)), q.return(Promise.resolve(make(41))), q.next()]);}"
+        "queue();";
+    assert(xjs_eval(vm, pending, strlen(pending), &result) == XJS_OK);
+    xjs_pin(vm, result);
+    int jobs = 0;
+    while (xjs_has_pending_jobs(vm)) {
+        xjs_gc_collect(vm);
+        assert(++jobs < 100);
+        assert(xjs_step_microtask(vm) == 1);
+    }
+    xjs_gc_collect(vm);
+    assert(xjs_promise_state(vm, result) == 1);
+    XjsVal values = xjs_promise_result(vm, result);
+    const int expected[] = {18, 4, 8, 41};
+    for (unsigned i = 0; i < 4; ++i) {
+        XjsVal item = xjs_arr_get(vm, values, i);
+        assert(xjs_as_bool(xjs_obj_get(vm, item, "done")) == (i == 3));
+        assert(xjs_as_i32(xjs_obj_get(vm, xjs_obj_get(vm, item, "value"), "n")) == expected[i]);
+    }
+    xjs_unpin(vm, result);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks && ta.peak_bytes <= cfg.memory_limit);
+    puts("[c_host_test] Generators, queued requests and native callback roots passed.");
+}
+
+/* Fail each allocation or resize in turn, including those inside pattern
+   compilation. Count the successful path first so the test follows changes
+   in allocator layout and the version of libregexp used by the host. */
+static size_t check_regexp_allocation(size_t fail_at) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    const char group[] = "(ab|cd)";
+    char pattern[1024] = "(?<head>abc|def)";
+    for (unsigned i = 0; i < 100; ++i) strcat(pattern, group);
+    ta.fail_at = fail_at;
+    XjsVal re = xjs_regexp_create(vm, pattern, strlen(pattern), "du", 2);
+    ta.fail_at = 0;
+    XjsStats st;
+    xjs_stats(vm, &st);
+    if (fail_at == SIZE_MAX) {
+        assert(!st.oom_triggered && xjs_is_object(re));
+    } else {
+        assert(ta.attempts >= fail_at && st.oom_triggered && xjs_is_undefined(re));
+    }
+    assert(st.live_bytes == ta.live_bytes && st.peak_bytes == ta.peak_bytes);
+    assert(st.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
+    return ta.attempts;
+}
+
+static void test_regexp_budget(void) {
+    size_t attempts = check_regexp_allocation(SIZE_MAX);
+    assert(attempts > 0);
+    for (size_t i = 1; i <= attempts; ++i) check_regexp_allocation(i);
+    printf("[c_host_test] RegExp allocation failures checked at %zu positions.\n", attempts);
+
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    const char pattern[] = "(?<capture>.)";
+    XjsVal re = xjs_regexp_create(vm, pattern, sizeof(pattern)-1, "dug", 3);
+    assert(xjs_is_object(re));
+    xjs_pin(vm, re);
+    for (int i = 0; i < 64; ++i) {
+        xjs_gc_collect(vm);
+        assert(xjs_obj_set(vm, re, "lastIndex", xjs_i32(0)));
+        XjsVal text = xjs_string(vm, "😀a", 5);
+        XjsVal m = xjs_regexp_exec(vm, re, text);
+        XjsVal pairs = xjs_obj_get(vm, m, "indices");
+        XjsVal pair = xjs_obj_get(vm, xjs_obj_get(vm, pairs, "groups"), "capture");
+        assert(xjs_is_array(pair) && xjs_as_i32(xjs_arr_get(vm, pair, 1)) == 2);
+        assert(xjs_regexp_test(vm, re, text));
+        assert(!xjs_regexp_test(vm, re, text));
+        XjsVal tmp = xjs_regexp_create(vm, "([ab]+)", 7, "g", 1);
+        assert(xjs_is_object(tmp));
+        XjsStats st;
+        xjs_stats(vm, &st);
+        assert(st.live_bytes == ta.live_bytes && st.peak_bytes == ta.peak_bytes);
+    }
+    xjs_unpin(vm, re);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks && ta.peak_bytes <= cfg.memory_limit);
+
+    /* Each source fits the budget. Retaining the compiled programs cannot. */
+    memset(&ta, 0, sizeof(ta));
+    cfg = make_cfg(&ta, 1024 * 1024);
+    vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    const char *src =
+        "const pattern='(ab|cd)'.repeat(100);const held=[];"
+        "for(let i=0;i<1000;i++)held.push(new RegExp(pattern,'du'));";
+    assert(xjs_eval(vm, src, strlen(src), NULL) == XJS_ERR_OOM);
+    XjsStats st;
+    xjs_stats(vm, &st);
+    assert(st.oom_triggered && st.peak_bytes <= cfg.memory_limit && st.peak_bytes == ta.peak_bytes);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
+    puts("[c_host_test] RegExp GC, UTF-16 C API and allocator cap passed.");
+}
+
+static void test_value_lifetimes(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    const char *digits = "-1234567890123456789012345678901234567890123456789";
+    XjsVal big = xjs_to_bigint(vm, xjs_string(vm, digits, strlen(digits)));
+    assert(xjs_is_bigint(big) && !xjs_is_number(big));
+    xjs_pin(vm, big);
+    const char *s = "{\"futureKey\":37}";
+    XjsVal data = xjs_json_parse_val(vm, xjs_string(vm, s, strlen(s)));
+    assert(xjs_set_global(vm, "data", data));
+    for (int i = 0; i < 3; ++i) {
+        xjs_gc_collect(vm);
+        for (int j = 0; j < 1024; ++j) xjs_string(vm, "reuse", 5);
+        size_t len = 0;
+        const char *text = xjs_as_cstr(vm, xjs_to_string(vm, big), &len);
+        assert(text && len == strlen(digits) && !memcmp(text, digits, len));
+        assert(xjs_as_i32(xjs_obj_get(vm, data, "futureKey")) == 37);
+        XjsVal result;
+        const char *read = "data.futureKey + data['future'+'Key'];";
+        assert(xjs_eval(vm, read, strlen(read), &result) == XJS_OK);
+        assert(xjs_as_i32(result) == 74);
+    }
+    /* The last assignment expression is observable through xjs_eval. */
+    const char *assign = "data.futureKey += 5;";
+    XjsVal assigned;
+    assert(xjs_eval(vm, assign, strlen(assign), &assigned) == XJS_OK);
+    assert(xjs_as_i32(assigned) == 42);
+    assert(xjs_as_i32(xjs_obj_get(vm, data, "futureKey")) == 42);
+    xjs_unpin(vm, big);
+    xjs_gc_collect(vm);
+    XjsVal sparse = xjs_new_array(vm);
+    assert(xjs_arr_set_len(vm, sparse, 4));
+    assert(xjs_arr_set(vm, sparse, 2, xjs_undefined()));
+    assert(xjs_is_undefined(xjs_arr_get(vm, sparse, 1)));
+    assert(!xjs_obj_has_own(vm, sparse, xjs_i32(1)));
+    assert(xjs_obj_has_own(vm, sparse, xjs_i32(2)));
+    assert(xjs_obj_delete(vm, sparse, xjs_i32(2)));
+    assert(!xjs_obj_has(vm, sparse, xjs_i32(2)));
+    assert(xjs_arr_len(vm, sparse) == 4);
+    const char *too_big = "2n ** 1000000000n;";
+    assert(xjs_eval(vm, too_big, strlen(too_big), NULL) == XJS_ERR_OOM);
+    assert(ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
 }
 
 static void test_hot_reentry(void) {
@@ -568,13 +1056,50 @@ static void test_hot_reentry(void) {
     assert(interrupted == 1);
     xjs_clear_exception(vm);
     xjs_set_interrupt_handler(vm, NULL, NULL);
+    assert(xjs_call(vm, fn, xjs_undefined(), 1, &n, &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 25000);
     xjs_unpin(vm, fn);
     xjs_vm_destroy(vm);
     assert(ta.live_bytes == 0 && ta.live_blocks == 0);
     printf("[c_host_test] Repeated eval, GC and host interruption passed.\n");
 }
 
-int main(void) {
+/* One fresh standard-library VM per case in tests/semantics.py. */
+static int eval_script(const char *source) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    XjsVal result;
+    XjsStatus status = xjs_eval(vm, source, strlen(source), &result);
+    if (status == XJS_OK) status = xjs_drain_microtasks(vm);
+    if (status == XJS_ERR_SYNTAX)
+        fprintf(stderr, "SyntaxError %s\n", xjs_last_error_msg(vm));
+    if (status == XJS_ERR_EXCEPTION) {
+        XjsVal error = xjs_get_exception(vm);
+        if (xjs_is_object(error)) {
+            size_t n = 0;
+            const char *name = xjs_as_cstr(vm, xjs_obj_get(vm, error, "name"), &n);
+            if (name) fprintf(stderr, "Uncaught %.*s\n", (int)n, name);
+        }
+    }
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
+    return status;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--eval")) return eval_script(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--stress")) {
+        for (int mode = 0; mode < 2; ++mode) {
+            for (int order = 0; order < 2; ++order) {
+                test_graph_budget(order, mode, 32, false);
+                test_graph_budget(order, mode, 32, true);
+            }
+        }
+        return 0;
+    }
     test_dom_cycle_gc_and_callbacks();
     test_zero_copy_typed_array_and_exceptions();
     test_tight_budget_oom_containment();
@@ -584,8 +1109,17 @@ int main(void) {
     test_weak_target_order();
     test_gc_mark_oom();
     test_object_churn();
-    test_graph_budget("bench/cases/06_aster_vdom.js", 40000);
-    test_graph_budget("bench/cases/07_aster_json.js", 3302120);
+    for (int interpreter = 0; interpreter <= 1; ++interpreter) {
+        test_graph_budget(true, interpreter, 4, false);
+        test_graph_budget(false, interpreter, 4, false);
+    }
+    test_pool_trim(false);
+    test_pool_trim(true);
+    test_argument_window();
+    test_private_and_promise_lifetimes();
+    test_suspended_lifetimes();
+    test_regexp_budget();
+    test_value_lifetimes();
     printf("[c_host_test] ALL PURE-C11 EMBEDDING TESTS PASSED!\n");
     return 0;
 }

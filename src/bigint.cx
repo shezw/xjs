@@ -1,0 +1,364 @@
+// XJS Engine
+// src/bigint.cx    2026-12-28
+//  ______     __  __     ______     ______     __     __
+// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+//
+// @link    : https://github.com/shezw/xjs
+// @author  : shezw
+// @email   : hello@shezw.com
+
+// Little-endian base 2^32 magnitude, with a separate sign. A view over
+// immutable heap data has cap=0. Only scratch buffers own their storage.
+extern "C" include "string.h";
+extern "C" include "stdio.h";
+extern "C" include "math.h";
+
+import mem;
+import utf16;
+import bytecode;
+
+pub struct BigDigits {
+    u32*? words = null;
+    u32 len = 0;
+    u32 cap = 0;
+    bool neg = false;
+    u32 small = 0; // stable backing for a borrowed immediate
+
+    fn init(XjsMem* mem, u32 size) -> bool {
+        self.len = 0;
+        self.neg = false;
+        if size == 0 { return true; }
+        // Bit positions and output lengths must remain representable in u32.
+        if size >= 0x07FFFFFFu { mem->oom = true; return false; }
+        if let p = mem->zalloc((size as <usize>) * sizeof<u32>()) {
+            self.words = p as <u32*>;
+            self.cap = size;
+            return true;
+        }
+        return false;
+    }
+
+    fn release(XjsMem* mem) {
+        if self.cap != 0 { mem->free_sized(self.words as <void*>, (self.cap as <usize>) * sizeof<u32>()); }
+        self.cap = 0; self.words = null; self.len = 0;
+    }
+
+    fn normalize() {
+        while self.len > 0 && self.words[self.len - 1] == 0 { self.len -= 1; }
+        if self.len == 0 { self.neg = false; }
+    }
+
+    const fn word(u32 pos) -> u32 {
+        return pos < self.len ? self.words[pos] : 0;
+    }
+
+    const fn low64() -> u64 {
+        u64 v = (self.word(0) as <u64>) | ((self.word(1) as <u64>) << 32);
+        return self.neg ? (0ull - v) : v;
+    }
+
+    fn set_u64(XjsMem* mem, u64 value, bool negative) -> bool {
+        if !self.init(mem, 2) { return false; }
+        self.words[0] = value as <u32>;
+        self.words[1] = (value >> 32) as <u32>;
+        self.neg = negative; self.len = 2;
+        self.normalize();
+        return true;
+    }
+
+    // A literal has already lost its n suffix, but can contain separators.
+    // String conversion accepts a decimal sign, or an unsigned base prefix.
+    fn parse(XjsMem* mem, const u8* s, u32 n, bool literal) -> bool {
+        u32 i = 0;
+        if !literal { trim_numeric_string(s, &i, &n); }
+        if i == n { return !literal; }
+        bool sign = false;
+        u32 base = 10;
+        if !literal && (s[i] == 43 || s[i] == 45) {
+            sign = s[i] == 45; i += 1;
+        } else if s[i] == 48 && n - i > 1 {
+            u8 c = s[i+1] | 32u;
+            if c == 120 { base = 16; }
+            else if c == 98 { base = 2; }
+            else if c == 111 { base = 8; }
+            if base != 10 { i += 2; }
+            else if literal { return false; }
+        }
+        if i == n || !self.init(mem, (n - i) / 8 + 1) { return false; }
+        bool digit = false;
+        for (; i < n; i++) {
+            u32 c = s[i] as <u32>;
+            if c == 95 && literal && digit { digit = false; continue; }
+            if c >= 48 && c <= 57 { c -= 48; }
+            else if (c | 32u) >= 97 && (c | 32u) <= 102 { c = (c | 32u) - 87; }
+            else { return false; }
+            if c >= base { return false; }
+            digit = true;
+            u64 carry = c as <u64>;
+            for (u32 j = 0; j < self.len; j++) {
+                carry += (self.words[j] as <u64>) * (base as <u64>);
+                self.words[j] = carry as <u32>;
+                carry >>= 32;
+            }
+            if carry != 0 { self.words[self.len] = carry as <u32>; self.len += 1; }
+        }
+        self.neg = sign && self.len > 0;
+        return digit;
+    }
+
+    fn from_number(XjsMem* mem, f64 d) -> bool {
+        if d != d || d > 1.7976931348623157e308 || d < -1.7976931348623157e308 || trunc(d) != d { return false; }
+        if d > -9007199254740992.0 && d < 9007199254740992.0 {
+            return self.set_u64(mem, fabs(d) as <u64>, d < 0.0);
+        }
+        // %.0f emits every digit of the integer actually represented by d.
+        char[312] buf;
+        i32 n = snprintf(&buf[0], 312, "%.0f", d);
+        return n > 0 && n < 312 && self.parse(mem, (&buf[0]) as <const u8*>, n as <u32>, false);
+    }
+
+    const fn compare_abs(const BigDigits* other) -> i32 {
+        if self.len != other->len { return self.len < other->len ? -1 : 1; }
+        u32 i = self.len;
+        while i != 0 {
+            i -= 1;
+            if self.words[i] != other->words[i] { return self.words[i] < other->words[i] ? -1 : 1; }
+        }
+        return 0;
+    }
+
+    const fn compare(const BigDigits* other) -> i32 {
+        if self.neg != other->neg { return self.neg ? -1 : 1; }
+        i32 cmp = self.compare_abs(other);
+        return self.neg ? -cmp : cmp;
+    }
+
+    // The destination never aliases either operand.
+    fn add(XjsMem* mem, const BigDigits* a, const BigDigits* b, bool subtract) -> bool {
+        bool bneg = b->neg != subtract;
+        bool diff = a->neg != bneg;
+        bool swap = diff && a->compare_abs(b) < 0;
+        const BigDigits* x = swap ? b : a;
+        const BigDigits* y = swap ? a : b;
+        u32 n = x->len > y->len ? x->len : y->len;
+        if !self.init(mem, n + 1) { return false; }
+        self.neg = swap ? bneg : a->neg;
+        u64 carry = 0;
+        for (u32 i = 0; i < n; i++) {
+            u64 u = x->word(i) as <u64>;
+            u64 v = y->word(i) as <u64>;
+            u64 r = diff ? u - v - carry : u + v + carry;
+            self.words[i] = r as <u32>;
+            carry = (r >> 32) & 1ull;
+        }
+        self.words[n] = carry as <u32>;
+        self.len = n + 1; self.normalize();
+        return true;
+    }
+
+    fn multiply(XjsMem* mem, const BigDigits* a, const BigDigits* b) -> bool {
+        if a->len == 0 || b->len == 0 { return true; }
+        if !self.init(mem, a->len + b->len) { return false; }
+        for (u32 i = 0; i < a->len; i++) {
+            u64 carry = 0;
+            for (u32 j = 0; j < b->len; j++) {
+                carry += (a->words[i] as <u64>) * (b->words[j] as <u64>) + (self.words[i+j] as <u64>);
+                self.words[i+j] = carry as <u32>;
+                carry >>= 32;
+            }
+            self.words[i+b->len] = carry as <u32>;
+        }
+        self.neg = a->neg != b->neg;
+        self.len = a->len + b->len; self.normalize();
+        return true;
+    }
+
+    fn divide(XjsMem* mem, const BigDigits* a, const BigDigits* b, bool modulo) -> bool {
+        if b->len == 0 { return false; }
+        BigDigits temp;
+        defer temp.release(mem);
+        BigDigits* rem = modulo ? &self : &temp;
+        if !rem->init(mem, b->len + 1) { return false; }
+        if !modulo && !self.init(mem, a->len) { return false; }
+        u32 bit = a->len * 32;
+        while bit > 0 {
+            bit -= 1;
+            u32 carry = (a->words[bit >> 5] >> (bit & 31u)) & 1u;
+            for (u32 i = 0; i < rem->len; i++) {
+                u32 w = rem->words[i];
+                rem->words[i] = (w << 1) | carry;
+                carry = w >> 31;
+            }
+            if carry != 0 { rem->words[rem->len] = carry; rem->len += 1; }
+            if rem->compare_abs(b) >= 0 {
+                u64 borrow = 0;
+                for (u32 i = 0; i < rem->len; i++) {
+                    u64 d = (rem->words[i] as <u64>) - (b->word(i) as <u64>) - borrow;
+                    rem->words[i] = d as <u32>;
+                    borrow = d >> 63;
+                }
+                rem->normalize();
+                if !modulo { self.words[bit >> 5] |= 1u << (bit & 31u); }
+            }
+        }
+        if !modulo { self.len = a->len; }
+        self.neg = modulo ? a->neg : (a->neg != b->neg);
+        self.normalize();
+        return true;
+    }
+
+    fn power(XjsMem* mem, const BigDigits* a, const BigDigits* b) -> bool {
+        if b->neg { return false; }
+        if b->len == 0 { return self.set_u64(mem, 1, false); }
+        if a->len == 0 { return true; }
+        if a->len == 1 && a->words[0] == 1 {
+            return self.set_u64(mem, 1, a->neg && (b->words[0] & 1u) != 0);
+        }
+        if b->len > 1 || b->words[0] >= 0x80000000u { return false; }
+        u32 exp = b->words[0];
+        // Reject results that cannot fit before starting the squaring loop.
+        u32 high = a->words[a->len - 1];
+        u32 log2_floor = 32 * (a->len - 1);
+        while high > 1 { high >>= 1; log2_floor += 1; }
+        u64 min_bits = (log2_floor as <u64>) * (exp as <u64>) + 1;
+        u64 min_words = (min_bits + 31) >> 5;
+        if min_words >= 0x07FFFFFFull { return false; }
+        if mem->limit != 0 && min_words * 4 > ((mem->limit - mem->live_bytes) as <u64>) {
+            mem->oom = true; return false;
+        }
+        if a->len == 1 && (a->words[0] & (a->words[0] - 1)) == 0 {
+            if !self.init(mem, min_words as <u32>) { return false; }
+            self.len = min_words as <u32>;
+            self.words[self.len - 1] = 1u << (((min_bits - 1) as <u32>) & 31u);
+            self.neg = a->neg && (exp & 1u) != 0;
+            return true;
+        }
+        if !self.set_u64(mem, 1, false) { return false; }
+        u32 mask = 1;
+        while mask <= exp / 2 { mask <<= 1; }
+        while mask > 0 {
+            BigDigits sq;
+            if !sq.multiply(mem, &self, &self) { return false; }
+            self.release(mem);
+            if (exp & mask) != 0 {
+                bool ok = self.multiply(mem, &sq, a);
+                sq.release(mem);
+                if !ok { return false; }
+            } else { *(&self) = sq; }
+            mask >>= 1;
+        }
+        return true;
+    }
+
+    fn shift(XjsMem* mem, const BigDigits* a, const BigDigits* b, bool left) -> bool {
+        if a->len == 0 { return true; }
+        if b->neg { left = !left; }
+        u32 n = b->len > 1 ? 0xFFFFFFFFu : b->word(0);
+        u32 skip = n / 32;
+        u32 bits = n & 31u;
+        if left {
+            if skip >= 0x07FFFFFFu - a->len - 1 { return false; }
+            if !self.init(mem, a->len + skip + 1) { return false; }
+            u64 carry = 0;
+            for (u32 i = 0; i < a->len; i++) {
+                carry |= (a->words[i] as <u64>) << bits;
+                self.words[i+skip] = carry as <u32>;
+                carry >>= 32;
+            }
+            self.words[a->len+skip] = carry as <u32>;
+        } else {
+            if skip >= a->len { return self.set_u64(mem, a->neg ? 1ull : 0ull, a->neg); }
+            if !self.init(mem, a->len - skip + 1) { return false; }
+            bool lost = (a->words[skip] & ((1u << bits) - 1u)) != 0;
+            for (u32 i = 0; i < skip; i++) { if a->words[i] != 0 { lost = true; } }
+            u64 carry = a->neg && lost ? 1ull : 0ull;
+            for (u32 i = skip; i < a->len; i++) {
+                u64 pair = ((a->word(i+1) as <u64>) << 32) | (a->words[i] as <u64>);
+                carry += (pair >> bits) & 0xFFFFFFFFull;
+                self.words[i-skip] = carry as <u32>;
+                carry >>= 32;
+            }
+            self.words[a->len-skip] = carry as <u32>;
+        }
+        self.len = self.cap; self.neg = a->neg; self.normalize();
+        return true;
+    }
+
+    const fn twos_word(u32 i, u64* carry) -> u32 {
+        u32 w = self.word(i);
+        if !self.neg { return w; }
+        u64 v = ((~w) as <u64>) + *carry;
+        *carry = v >> 32;
+        return v as <u32>;
+    }
+
+    fn narrow(XjsMem* mem, const BigDigits* a, u32 bits, bool signed_result) -> bool {
+        if bits == 0 { return true; }
+        u32 n = (bits - 1) / 32 + 1;
+        if !self.init(mem, n) { return false; }
+        u64 carry = 1;
+        for (u32 i = 0; i < n; i++) { self.words[i] = a->twos_word(i, &carry); }
+        u32 sign = 1u << ((bits - 1) & 31u);
+        u32 mask = sign | (sign - 1u);
+        self.len = n;
+        if signed_result && (self.words[n-1] & sign) != 0 {
+            self.words[n-1] |= ~mask;
+            self.neg = true;
+            carry = 1;
+            for (u32 i = 0; i < n; i++) { self.words[i] = self.twos_word(i, &carry); }
+        } else { self.words[n-1] &= mask; }
+        self.normalize();
+        return true;
+    }
+
+    fn bitwise(XjsMem* mem, const BigDigits* a, const BigDigits* b, u8 op) -> bool {
+        u32 n = (a->len > b->len ? a->len : b->len) + 1;
+        if !self.init(mem, n) { return false; }
+        u64 ac = 1; u64 bc = 1;
+        for (u32 i = 0; i < n; i++) {
+            u32 x = a->twos_word(i, &ac); u32 y = b->twos_word(i, &bc);
+            self.words[i] = op == OP_BIT_AND ? (x & y) : (op == OP_BIT_OR ? (x | y) : (x ^ y));
+        }
+        self.len = n;
+        if self.words[n-1] != 0 {
+            self.neg = true;
+            u64 carry = 1;
+            for (u32 i = 0; i < n; i++) { self.words[i] = self.twos_word(i, &carry); }
+        }
+        self.normalize();
+        return true;
+    }
+
+    // Caller provides 32 * len + 2 bytes, including sign and trailing NUL.
+    const fn format(XjsMem* mem, u32 base, u8* out) -> u32 {
+        BigDigits tmp;
+        if !tmp.init(mem, self.len) { return 0; }
+        defer tmp.release(mem);
+        if self.len > 0 { memcpy(tmp.words, self.words, (self.len as <usize>) * sizeof<u32>()); }
+        tmp.len = self.len;
+        u32 pos = 0;
+        if tmp.len == 0 { out[pos] = 48; pos += 1; }
+        while tmp.len > 0 {
+            u64 rem = 0;
+            u32 i = tmp.len;
+            while i > 0 {
+                i -= 1;
+                rem = (rem << 32) | (tmp.words[i] as <u64>);
+                tmp.words[i] = (rem / (base as <u64>)) as <u32>;
+                rem %= base as <u64>;
+            }
+            out[pos] = (rem < 10 ? rem + 48 : rem + 87) as <u8>;
+            pos += 1;
+            tmp.normalize();
+        }
+        if self.neg { out[pos] = 45; pos += 1; }
+        out[pos] = 0;
+        for (u32 i = 0; i < pos / 2; i++) {
+            u8 c = out[i]; out[i] = out[pos - i - 1]; out[pos - i - 1] = c;
+        }
+        return pos;
+    }
+}

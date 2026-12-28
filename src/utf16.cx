@@ -1,0 +1,210 @@
+// XJS Engine
+// src/utf16.cx    2026-12-28
+//  ______     __  __     ______     ______     __     __
+// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+//
+// @link    : https://github.com/shezw/xjs
+// @author  : shezw
+// @email   : hello@shezw.com
+
+// Keep the existing UTF-8 byte layout for atoms, C callers and bytecode.
+// A lone UTF-16 surrogate uses its three-byte WTF-8 representation. When
+// the other half arrives, write one normal UTF-8 scalar at the boundary.
+
+extern "C" include "string.h";
+
+pub let u32 UTF_END = 0xFFFFFFFFu;
+
+pub fn utf8_next(const u8* p, u32 n, u32* off) -> u32 {
+    u32 i = *off;
+    if i >= n { return UTF_END; }
+    u32 c = p[i] as <u32>;
+    i += 1;
+    *off = i;
+    if c < 128 { return c; }
+    if c < 0xC2u || c > 0xF4u { return 0xFFFDu; }
+    u32 count = c < 0xE0u ? 1u : (c < 0xF0u ? 2u : 3u);
+    if n - i < count { return 0xFFFDu; }
+    c &= 0x3Fu >> count;
+    for (u32 j = 0; j < count; j++) {
+        u32 b = p[i+j] as <u32>;
+        if (b & 0xC0u) != 0x80u { return 0xFFFDu; }
+        c = (c << 6) | (b & 63u);
+    }
+    if (count == 2 && c < 0x800u) || (count == 3 && c < 0x10000u) || c > 0x10FFFFu {
+        return 0xFFFDu;
+    }
+    *off = i + count;
+    return c;
+}
+
+pub fn js_whitespace(u32 c) -> bool {
+    return (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680u ||
+           (c >= 0x2000u && c <= 0x200Au) || c == 0x2028u || c == 0x2029u ||
+           c == 0x202Fu || c == 0x205Fu || c == 0x3000u || c == 0xFEFFu;
+}
+
+pub fn trim_numeric_string(const u8* p, u32* start, u32* end) {
+    u32 i = *start;
+    u32 n = *end;
+    while i < n {
+        u32 pos = i;
+        if !js_whitespace(utf8_next(p, n, &pos)) { break; }
+        i = pos;
+    }
+    while n > i {
+        u32 j = n - 1;
+        while j > i && (p[j] & 0xC0u) == 0x80u { j -= 1; }
+        u32 pos = j;
+        if !js_whitespace(utf8_next(p, n, &pos)) || pos != n { break; }
+        n = j;
+    }
+    *start = i; *end = n;
+}
+
+pub fn utf8_append(u8* dst, u32* off, u32 cp) {
+    u32 i = *off;
+    if cp >= 0xDC00u && cp <= 0xDFFFu && i >= 3 && dst[i-3] == 0xEDu &&
+       (dst[i-2] & 0xF0u) == 0xA0u && (dst[i-1] & 0xC0u) == 0x80u {
+        u32 hi = (((dst[i-2] & 15u) as <u32>) << 6) | ((dst[i-1] & 63u) as <u32>);
+        cp = 0x10000u + (hi << 10) + (cp - 0xDC00u);
+        i -= 3;
+    }
+    if cp < 0x80u {
+        dst[i] = cp as <u8>; i += 1;
+    } else {
+        if cp < 0x800u {
+            dst[i] = (0xC0u | (cp >> 6)) as <u8>; i += 1;
+        } else {
+            if cp < 0x10000u {
+                dst[i] = (0xE0u | (cp >> 12)) as <u8>; i += 1;
+            } else {
+                dst[i] = (0xF0u | (cp >> 18)) as <u8>; i += 1;
+                dst[i] = (0x80u | ((cp >> 12) & 63u)) as <u8>; i += 1;
+            }
+            dst[i] = (0x80u | ((cp >> 6) & 63u)) as <u8>; i += 1;
+        }
+        dst[i] = (0x80u | (cp & 63u)) as <u8>; i += 1;
+    }
+    *off = i;
+}
+
+// In-place normalization for C input and joins of individual code units.
+pub fn utf8_pair_surrogates(u8* p, u32 n) -> u32 {
+    if n < 6 || memchr(p, 0xED, n as <usize>) == null { return n; }
+    u32 dst = 0;
+    u32 src = 0;
+    while src < n {
+        if p[src] == 0xEDu && n - src >= 3 && (p[src+1] & 0xF0u) == 0xB0u && (p[src+2] & 0xC0u) == 0x80u {
+            u32 off = src;
+            utf8_append(p, &dst, utf8_next(p, n, &off));
+            src = off;
+        } else {
+            p[dst] = p[src];
+            src += 1; dst += 1;
+        }
+    }
+    p[dst] = 0;
+    return dst;
+}
+
+pub fn utf16_length(const u8* p, u32 n) -> u32 {
+    u32 units = 0;
+    u32 i = 0;
+    while i < n {
+        if n - i >= 8 {
+            u64 word = 0;
+            memcpy(&word, &p[i], 8);
+            if (word & 0x8080808080808080ull) == 0 {
+                units += 8; i += 8;
+                continue;
+            }
+        }
+        if p[i] < 128 { units += 1; i += 1; continue; }
+        u32 cp = utf8_next(p, n, &i);
+        units += cp > 0xFFFFu ? 2 : 1;
+    }
+    return units;
+}
+
+pub struct Utf16Cursor {
+    const u8*? data = null;
+    u32 len = 0;
+    u32 pos = 0;
+    u32 low = 0;
+
+    fn init(const u8* p, u32 n) {
+        self.data = p; self.len = n;
+        self.pos = 0; self.low = 0;
+    }
+
+    fn next() -> u32 {
+        if self.low != 0 {
+            u32 unit = self.low;
+            self.low = 0;
+            return unit;
+        }
+        u32 cp = utf8_next(self.data as <const u8*>, self.len, &self.pos);
+        if cp == UTF_END || cp <= 0xFFFFu { return cp; }
+        cp -= 0x10000u;
+        self.low = 0xDC00u + (cp & 1023u);
+        return 0xD800u + (cp >> 10);
+    }
+
+    fn skip(u32 count) -> u32 {
+        u32 i = 0;
+        while i < count && self.next() != UTF_END { i += 1; }
+        return i;
+    }
+}
+
+pub fn utf16_at(const u8* p, u32 n, u32 index, bool point) -> u32 {
+    if index >= n { return UTF_END; }
+    if index == 0 && p[0] < 128 { return p[0] as <u32>; }
+    Utf16Cursor cur;
+    cur.init(p, n);
+    _ = cur.skip(index);
+    if point && cur.low == 0 { return utf8_next(p, n, &cur.pos); }
+    return cur.next();
+}
+
+// A lone surrogate at either edge can match half of a scalar in the
+// input. In all other cases canonical UTF-8 preserves substring matches.
+pub fn needs_unit_match(const u8* key, u32 len) -> bool {
+    return len >= 3 && (key[0] == 0xEDu || key[len-3] == 0xEDu);
+}
+
+// Work in code units even if a match starts or ends inside a pair.
+pub fn utf16_find(const u8* p, u32 n, const u8* key, u32 klen, u32 start, bool anchored, bool last) -> i32 {
+    Utf16Cursor cur;
+    cur.init(p, n);
+    u32 i = last ? 0u : cur.skip(start);
+    i32 found = -1;
+    if klen == 0 { return last ? (cur.skip(start) as <i32>) : (i as <i32>); }
+    Utf16Cursor needle;
+    needle.init(key, klen);
+    u32 first = needle.next();
+    while true {
+        u32 unit = cur.next();
+        if unit == UTF_END || (last && i > start) { return found; }
+        if unit == first {
+            Utf16Cursor a; Utf16Cursor b;
+            *(&a) = cur; *(&b) = needle;
+            while true {
+                u32 c = b.next();
+                if c == UTF_END {
+                    if !last { return i as <i32>; }
+                    found = i as <i32>;
+                    break;
+                }
+                if a.next() != c { break; }
+            }
+        }
+        if anchored { return -1; }
+        i += 1;
+    }
+    return -1;
+}

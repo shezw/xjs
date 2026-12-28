@@ -1,8 +1,6 @@
-// XJS Engine: Static ES Modules Graph Loader & AOT Bundler (`module_loader.cx`, Phase 4A)
-// Resolves relative `import`/`export ... from` module graphs in topological order,
-// guarantees single execution on diamond dependencies, detects cycles cleanly, and lowers
-// the full multi-file graph into isolated module scopes inside a single `SharedModule`
-// (directly serializable to `.xjb` for parserless `xjs-rt` embedded deployment!).
+// Static ES module graph loader. Only declarations and module expressions
+// are lowered here. The compiler resolves imported identifiers in lexical
+// scope and emits ordinary bytecode for the complete graph.
 
 extern "C" include "stdio.h";
 extern "C" include "stdlib.h";
@@ -11,69 +9,88 @@ extern "C" include "string.h";
 import bytecode;
 import compiler;
 
+let u32 MOD_NONE = 0xFFFFFFFFu;
+let u64 MOD_MISSING = 0xFFFFFFFFFFFFFFFFu;
+let u64 MOD_AMBIGUOUS = 0xFFFFFFFFFFFFFFFEu;
+
 struct StrBuf {
     u8*? data = null;
     u32  len = 0;
     u32  cap = 0;
+    bool failed = false;
 
     fn destroy() {
         if let p = self.data { free(p as <void*>); self.data = null; }
         self.len = 0; self.cap = 0;
     }
 
-    fn reserve(u32 extra) {
-        if self.len + extra + 1 <= self.cap { return; }
-        u32 ncap = self.cap == 0 ? 1024 : self.cap * 2;
-        while ncap < self.len + extra + 1 { ncap *= 2; }
-        self.data = realloc(self.data as <void*>, ncap as <usize>) as <u8*>;
-        self.cap = ncap;
-    }
-
     fn push_bytes(const u8* s, u32 n) {
-        if n == 0 { return; }
-        self.reserve(n);
-        memcpy((&self.data[self.len]) as <void*>, s as <const void*>, n as <usize>);
+        if self.failed || n == 0 { return; }
+        if n > 0x3FFFFFFFu - self.len { self.failed = true; return; }
+        if self.len + n + 1 > self.cap {
+            u32 cap = self.cap == 0 ? 512 : self.cap;
+            while cap < self.len + n + 1 { cap *= 2; }
+            void* p = realloc(self.data as <void*>, cap as <usize>);
+            if p != null {
+                self.data = p as <u8*>;
+                self.cap = cap;
+            } else { self.failed = true; return; }
+        }
+        memcpy(&self.data[self.len], s, n as <usize>);
         self.len += n;
         self.data[self.len] = 0;
     }
 
-    fn push_str(str s) {
-        self.push_bytes(s.ptr as <const u8*>, s.len as <u32>);
-    }
+    fn push(str s) { self.push_bytes(s.ptr as <const u8*>, s.len as <u32>); }
+    fn atom(SharedModule* m, u32 id) { self.push_bytes(m->atom_ptr(id), m->atom_len(id)); }
 
-    fn push_cstr(const char* s) {
-        self.push_bytes(s as <const u8*>, strlen(s) as <u32>);
-    }
-
-    fn push_ch(u8 c) {
-        self.reserve(1);
-        self.data[self.len] = c;
-        self.len += 1;
-        self.data[self.len] = 0;
-    }
-
-    fn push_u32(u32 v) {
-        char[32] buf = { 0 };
-        i32 n = snprintf(&buf[0], 32, "%u", v);
+    fn number(u32 v) {
+        char[16] buf;
+        i32 n = snprintf(&buf[0], 16, "%u", v);
         if n > 0 { self.push_bytes((&buf[0]) as <const u8*>, n as <u32>); }
+    }
+
+    fn url(const char* path) {
+        self.push("file://");
+        for (usize i = 0; path[i] != '\0'; i++) {
+            u8 c = path[i] as <u8>;
+            if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+                || c == 47 || c == 45 || c == 46 || c == 95 || c == 126 {
+                self.push_bytes(&c, 1);
+            } else {
+                char[4] hex;
+                _ = snprintf(&hex[0], 4, "%%%02X", c as <u32>);
+                self.push_bytes((&hex[0]) as <const u8*>, 3);
+            }
+        }
     }
 }
 
 struct ModNode {
-    char[512] path;
-    u8*?      src = null;
-    u32       src_len = 0;
-    u32       id = 0;
-    u8        visit = 0; // 0=new, 1=visiting, 2=done
+    char*? path = null;
+    StrBuf body;
+    u8[64] deps;
+    u32    count = 0;
+    u64    stars = 0;
+    bool   meta = false;
+
+    fn add_dependency(u32 dep) {
+        for (u32 i = 0; i < self.count; i++) { if self.deps[i] == dep { return; } }
+        self.deps[self.count] = dep as <u8>;
+        self.count += 1;
+    }
 }
 
 pub struct ModuleLoader {
     ModNode[64] mods;
-    u32         mod_count = 0;
-    u32[64]     topo_order;
-    u32         topo_count = 0;
-    bool        has_error = false;
-    char[256]   err_msg;
+    ModuleScope[64] scopes;
+    SharedModule*? m = null;
+    u32 mod_count = 0;
+    u32 default_atom = 0;
+    u32 search_id = 0;
+    bool dynamic = false;
+    bool has_error = false;
+    char[256] err_msg;
 
     fn fail(const char* msg) {
         if !self.has_error {
@@ -84,591 +101,579 @@ pub struct ModuleLoader {
 
     fn destroy() {
         for (u32 i = 0; i < self.mod_count; i++) {
-            if let p = self.mods[i].src { free(p as <void*>); self.mods[i].src = null; }
+            if let p = self.mods[i].path { free(p as <void*>); }
+            if let p = self.scopes[i].bindings { free(p as <void*>); }
+            self.mods[i].body.destroy();
         }
         self.mod_count = 0;
-        self.topo_count = 0;
+    }
+
+    // Canonicalize before interning. An already registered module may still
+    // be loading, including a back-edge in a cyclic graph.
+    fn register_module(u32 from, const u8* spec, u32 n, bool lazy) -> u32 {
+        StrBuf path;
+        defer path.destroy();
+        if n == 0 || memchr(spec, 0, n as <usize>) != null { self.fail("invalid module path"); return MOD_NONE; }
+        if from != MOD_NONE && spec[0] != '/' as <u8> {
+            const char* base = self.mods[from].path as <const char*>;
+            u32 end = strlen(base) as <u32>;
+            while end > 0 && base[end - 1] != '/' { end -= 1; }
+            path.push_bytes(base as <const u8*>, end);
+        }
+        path.push_bytes(spec, n);
+        if path.failed { self.fail("cannot allocate module path"); return MOD_NONE; }
+        char*? canonical = realpath(path.data as <const char*>, null);
+        if canonical == null {
+            if !lazy {
+                self.has_error = true;
+                _ = snprintf(&self.err_msg[0], 256, "cannot open module: %s", path.data as <const char*>);
+            }
+            return MOD_NONE;
+        }
+        for (u32 i = 0; i < self.mod_count; i++) {
+            if strcmp(self.mods[i].path as <const char*>, canonical as <const char*>) == 0 {
+                free(canonical as <void*>);
+                return i;
+            }
+        }
+        if self.mod_count >= 64 {
+            free(canonical as <void*>);
+            self.fail("too many ES modules (max 64)");
+            return MOD_NONE;
+        }
+        u32 id = self.mod_count;
+        self.mod_count += 1;
+        ModNode node;
+        ModuleScope info;
+        node.path = canonical;
+        self.mods[id] = node;
+        self.scopes[id] = info;
+        return id;
     }
 
     fn read_file(const char* path, u32* out_len) -> u8*? {
         FILE* fp = fopen(path, "rb");
         if fp == null { return null; }
         defer fclose(fp);
-        _ = fseek(fp, 0, SEEK_END);
+        if fseek(fp, 0, SEEK_END) != 0 { return null; }
         i64 sz = ftell(fp) as <i64>;
-        _ = fseek(fp, 0, SEEK_SET);
-        if sz < 0 { return null; }
+        if sz < 0 || sz > 0x3FFFFFFF || fseek(fp, 0, SEEK_SET) != 0 { return null; }
         u8* buf = malloc((sz as <usize>) + 1) as <u8*>;
         if buf == null { return null; }
         usize rd = fread(buf as <void*>, 1, sz as <usize>, fp);
+        if rd != (sz as <usize>) { free(buf as <void*>); return null; }
         buf[rd] = 0;
         *out_len = rd as <u32>;
         return buf;
     }
 
-    // Resolve `spec` relative to `base_file` and normalize `.` / `..` segments
-    fn resolve_path(const char* base_file, const u8* spec, u32 spec_len, char* out, usize out_cap) {
-        char[512] joined = { 0 };
-        if spec_len > 0 && spec[0] == '/' as <u8> {
-            u32 cl = spec_len < 511 ? spec_len : 511;
-            memcpy((&joined[0]) as <void*>, spec as <const void*>, cl as <usize>);
-            joined[cl] = '\0';
+    fn specifier(u32 mid, Compiler* lx, bool lazy) -> u32 {
+        if lx->cur.kind != TK_STR || lx->pos != lx->cur.start + lx->cur.len + 1 {
+            self.fail("expected a string literal module specifier");
+            return MOD_NONE;
+        }
+        u32 start = lx->cur.start;
+        u32 len = lx->cur.len;
+        u32 dep = MOD_NONE;
+        if memchr(&lx->src[start], 92, len as <usize>) == null {
+            dep = self.register_module(mid, &lx->src[start], len, lazy);
         } else {
-            usize blen = strlen(base_file);
-            usize slash = 0;
-            bool has_slash = false;
-            for (usize i = 0; i < blen; i++) {
-                if base_file[i] == '/' { slash = i; has_slash = true; }
-            }
-            usize pos = 0;
-            if has_slash {
-                usize dlen = slash + 1;
-                if dlen > 256 { dlen = 256; }
-                memcpy((&joined[0]) as <void*>, base_file as <const void*>, dlen);
-                pos = dlen;
-            }
-            u32 cl = spec_len;
-            if pos + (cl as <usize>) >= 511 { cl = (511 - pos) as <u32>; }
-            memcpy((&joined[pos]) as <void*>, spec as <const void*>, cl as <usize>);
-            joined[pos + (cl as <usize>)] = '\0';
+            u32 atom = lx->intern_escaped_str(start, len);
+            dep = self.register_module(mid, self.m->atom_ptr(atom), self.m->atom_len(atom), lazy);
         }
+        if !lazy && dep != MOD_NONE { self.mods[mid].add_dependency(dep); }
+        return dep;
+    }
 
-        // Normalize path segments (`/./` and `/../`)
-        char[64][64] segs;
-        u32 nsegs = 0;
-        bool abs = (joined[0] == '/');
-        usize i = 0;
-        usize jlen = strlen(&joined[0]);
-        while i < jlen {
-            while i < jlen && joined[i] == '/' { i += 1; }
-            if i >= jlen { break; }
-            usize s = i;
-            while i < jlen && joined[i] != '/' { i += 1; }
-            usize sl = i - s;
-            if sl == 1 && joined[s] == '.' {
-                continue;
-            } else if sl == 2 && joined[s] == '.' && joined[s + 1] == '.' {
-                if nsegs > 0 { nsegs -= 1; }
-                continue;
+    fn take_name(Compiler* lx, bool local) -> u32 {
+        if (local && lx->cur.kind != TK_IDENT) || !lx->is_prop_name_tok(lx->cur.kind) {
+            self.fail("expected an identifier in module declaration"); return MOD_NONE;
+        }
+        u32 atom = self.m->intern_atom(&lx->src[lx->cur.start], lx->cur.len);
+        lx->next_token();
+        return atom;
+    }
+
+    fn bind(u32 mid, bool imported, u32 name, u32 source) {
+        if self.has_error { return; }
+        ModuleScope* info = &self.scopes[mid];
+        if info->find(name, imported) >= 0 {
+            if imported { self.fail("duplicate module import"); }
+            else { self.fail("duplicate module export"); }
+            return;
+        }
+        ModuleBinding b;
+        b.name = name;
+        b.source = source;
+        b.imported = imported;
+        if !info->append(b) { self.fail("cannot allocate module binding"); }
+    }
+
+    // Both import and re-export lists map a public source to a new name.
+    // A local export list ends at '}', even if the next statement has no ';'.
+    fn parse_list(u32 mid, Compiler* lx, bool imported) -> u32 {
+        ModuleScope* info = &self.scopes[mid];
+        u32 first = info->count;
+        bool star = false;
+        if imported && lx->cur.kind == TK_STR {
+            _ = self.specifier(mid, lx, false);
+            return lx->pos;
+        }
+        bool list = true;
+        if imported && lx->cur.kind == TK_IDENT {
+            u32 name = self.take_name(lx, true);
+            self.bind(mid, true, name, self.default_atom);
+            list = lx->cur.kind == TK_COMMA;
+            if list { lx->next_token(); }
+        }
+        if list && lx->cur.kind == TK_STAR {
+            lx->next_token();
+            if lx->is_cur_kw("as") {
+                lx->next_token();
+                self.bind(mid, imported, self.take_name(lx, imported), MOD_NONE);
+            } else if !imported { star = true; }
+            else { self.fail("expected 'as' after import *"); }
+        } else if list && lx->cur.kind == TK_LBRACE {
+            lx->next_token();
+            while lx->cur.kind != TK_RBRACE && !self.has_error {
+                bool identifier = lx->cur.kind == TK_IDENT;
+                u32 source = self.take_name(lx, false);
+                u32 name = source;
+                if lx->is_cur_kw("as") {
+                    lx->next_token();
+                    name = self.take_name(lx, imported);
+                } else if imported && !identifier { self.fail("expected an import alias"); }
+                self.bind(mid, imported, name, source);
+                if lx->cur.kind != TK_COMMA { break; }
+                lx->next_token();
             }
-            if nsegs < 64 {
-                usize c = sl < 63 ? sl : 63;
-                memcpy((&segs[nsegs][0]) as <void*>, (&joined[s]) as <const void*>, c);
-                segs[nsegs][c] = '\0';
-                nsegs += 1;
+            if lx->cur.kind != TK_RBRACE { self.fail("expected '}' in module declaration"); return lx->pos; }
+            u32 end = lx->pos;
+            lx->next_token();
+            if !imported && !lx->is_cur_kw("from") {
+                lx->pos = end;
+                lx->cur.kind = TK_RBRACE;
+                return end;
+            }
+        } else if list { self.fail("invalid module declaration"); return lx->pos; }
+        if !lx->is_cur_kw("from") { self.fail("expected 'from' in module declaration"); return lx->pos; }
+        lx->next_token();
+        u32 dep = self.specifier(mid, lx, false);
+        if dep == MOD_NONE { return lx->pos; }
+        if star { self.mods[mid].stars |= (1 as <u64>) << dep; }
+        for (u32 i = first; i < info->count; i++) { info->bindings[i].dep = dep; }
+        return lx->pos;
+    }
+
+    // Record names with a lookahead cursor. The actual declaration stays in
+    // the body and gets normal block scoping, hoisting and TDZ checks.
+    fn declaration(u32 mid, Compiler* lx, bool is_default) -> bool {
+        Compiler look;
+        look.src = lx->src;
+        look.src_len = lx->src_len;
+        look.mod = self.m;
+        look.line = lx->line;
+        look.pos = lx->cur.start;
+        look.next_token();
+        if !is_default && (look.cur.kind == TK_VAR || look.cur.kind == TK_LET || look.cur.kind == TK_CONST) {
+            look.export_names = &self.scopes[mid];
+            while !look.has_error {
+                look.next_token();
+                if look.cur.kind != TK_IDENT && look.cur.kind != TK_LBRACE && look.cur.kind != TK_LBRACK {
+                    self.fail("expected an exported binding"); return false;
+                }
+                look.prescan_pattern_idents(BIND_CONST);
+                if look.cur.kind == TK_ASSIGN { look.next_token(); look.skip_decl_init_expr(); }
+                if look.cur.kind != TK_COMMA { break; }
+            }
+            if look.has_error { self.fail(&look.err_msg[0]); }
+            return false;
+        }
+        if look.is_cur_async() { look.next_token(); }
+        if look.cur.kind == TK_FUNC || look.cur.kind == TK_CLASS {
+            look.next_token();
+            if look.cur.kind == TK_STAR { look.next_token(); }
+            if look.cur.kind == TK_IDENT {
+                u32 name = self.take_name(&look, true);
+                self.bind(mid, false, is_default ? self.default_atom : name, name);
+                return false;
             }
         }
-        usize op = 0;
-        if abs && op + 1 < out_cap { out[op] = '/'; op += 1; }
-        for (u32 k = 0; k < nsegs; k++) {
-            if k > 0 && op + 1 < out_cap { out[op] = '/'; op += 1; }
-            usize sl = strlen(&segs[k][0]);
-            if op + sl >= out_cap { sl = out_cap - op - 1; }
-            memcpy((&out[op]) as <void*>, (&segs[k][0]) as <const void*>, sl);
-            op += sl;
-        }
-        out[op] = '\0';
-    }
-
-    fn find_mod(const char* norm_path) -> i32 {
-        for (u32 i = 0; i < self.mod_count; i++) {
-            if strcmp(&self.mods[i].path[0], norm_path) == 0 { return i as <i32>; }
-        }
-        return -1;
-    }
-
-    fn is_ws(u8 c) -> bool {
-        return c == ' ' as <u8> || c == '\t' as <u8> || c == '\r' as <u8> || c == '\n' as <u8>;
-    }
-
-    fn is_id_start(u8 c) -> bool {
-        return (c >= 'a' as <u8> && c <= 'z' as <u8>)
-            || (c >= 'A' as <u8> && c <= 'Z' as <u8>)
-            || c == '_' as <u8> || c == '$' as <u8>;
-    }
-
-    fn is_id_part(u8 c) -> bool {
-        return self.is_id_start(c) || (c >= '0' as <u8> && c <= '9' as <u8>);
-    }
-
-    fn skip_ws_comments(const u8* s, u32 len, u32 p) -> u32 {
-        while p < len {
-            u8 c = s[p];
-            if self.is_ws(c) { p += 1; continue; }
-            if c == '/' as <u8> && p + 1 < len && s[p + 1] == '/' as <u8> {
-                p += 2;
-                while p < len && s[p] != '\n' as <u8> { p += 1; }
-                continue;
-            }
-            if c == '/' as <u8> && p + 1 < len && s[p + 1] == '*' as <u8> {
-                p += 2;
-                while p + 1 < len && !(s[p] == '*' as <u8> && s[p + 1] == '/' as <u8>) { p += 1; }
-                if p + 1 < len { p += 2; }
-                continue;
-            }
-            break;
-        }
-        return p;
-    }
-
-    fn match_word(const u8* s, u32 len, u32 p, str kw) -> bool {
-        if p + (kw.len as <u32>) > len { return false; }
-        if memcmp((&s[p]) as <const void*>, kw.ptr as <const void*>, kw.len) != 0 { return false; }
-        if p + (kw.len as <u32>) < len && self.is_id_part(s[p + (kw.len as <u32>)]) { return false; }
+        if !is_default { self.fail("expected an exported declaration"); return false; }
+        self.bind(mid, false, self.default_atom, self.m->intern_cstr("@value"));
         return true;
     }
 
-    fn skip_string(const u8* s, u32 len, u32 p) -> u32 {
-        u8 q = s[p]; p += 1;
-        while p < len && s[p] != q {
-            if s[p] == '\\' as <u8> && p + 1 < len { p += 2; }
-            else { p += 1; }
+    fn scan_template(u32 mid, Compiler* lx, u32* copied, u32 nesting) {
+        if nesting > 64 { self.fail("module template nesting limit exceeded"); return; }
+        while lx->pos < lx->src_len && !self.has_error {
+            u8 c = lx->src[lx->pos];
+            lx->pos += 1;
+            if c == 96 { lx->prev_can_end_expr = true; return; }
+            if c == 92 && lx->pos < lx->src_len { lx->pos += 1; continue; }
+            if c == 10 { lx->line += 1; }
+            if c == 36 && lx->pos < lx->src_len && lx->src[lx->pos] == 123 {
+                lx->pos += 1;
+                lx->prev_can_end_expr = false;
+                self.scan_body(mid, lx, copied, nesting + 1);
+            }
         }
-        if p < len { p += 1; }
-        return p;
+        self.fail("unterminated module template");
     }
 
-    fn skip_stmt_end(const u8* s, u32 len, u32 p) -> u32 {
-        i32 depth = 0;
-        while p < len {
-            p = self.skip_ws_comments(s, len, p);
-            if p >= len { break; }
-            u8 c = s[p];
-            if c == '"' as <u8> || c == '\'' as <u8> || c == '`' as <u8> {
-                p = self.skip_string(s, len, p);
+    fn scan_body(u32 mid, Compiler* lx, u32* copied, u32 nesting) {
+        ModNode* node = &self.mods[mid];
+        u32 depth = 0;
+        i32 prev = TK_SEMI;
+        while !self.has_error && !lx->has_error {
+            lx->next_token();
+            i32 k = lx->cur.kind;
+            if k == TK_EOF { break; }
+            if k == TK_BACKTICK {
+                self.scan_template(mid, lx, copied, nesting);
+                prev = TK_STR;
                 continue;
             }
-            if c == '{' as <u8> || c == '(' as <u8> || c == '[' as <u8> { depth += 1; p += 1; continue; }
-            if c == '}' as <u8> || c == ')' as <u8> || c == ']' as <u8> {
-                if depth > 0 { depth -= 1; }
-                p += 1;
-                continue;
-            }
-            if depth == 0 && c == ';' as <u8> { return p + 1; }
-            if depth == 0 && c == '\n' as <u8> { return p + 1; }
-            p += 1;
-        }
-        return p;
-    }
-
-    // Load a module file and recursively DFS-load all its static `import ... from` & `export ... from` deps
-    fn load_dfs(const char* path) -> i32 {
-        char[512] norm = { 0 };
-        self.resolve_path("", path as <const u8*>, strlen(path) as <u32>, &norm[0], 512);
-        i32 existing = self.find_mod(&norm[0]);
-        if existing >= 0 {
-            if self.mods[existing as <u32>].visit == 1 {
-                self.fail("circular ES module dependency detected");
-                return -1;
-            }
-            return existing;
-        }
-        if self.mod_count >= 64 { self.fail("too many ES modules (max 64)"); return -1; }
-
-        u32 slen = 0;
-        u8*? sbuf = self.read_file(&norm[0], &slen);
-        if sbuf == null {
-            char[256] eb = { 0 };
-            _ = snprintf(&eb[0], 256, "cannot open module: %s", &norm[0]);
-            self.fail(&eb[0]);
-            return -1;
-        }
-        u32 mid = self.mod_count;
-        self.mod_count += 1;
-        _ = snprintf(&self.mods[mid].path[0], 512, "%s", &norm[0]);
-        self.mods[mid].src = sbuf;
-        self.mods[mid].src_len = slen;
-        self.mods[mid].id = mid;
-        self.mods[mid].visit = 1;
-
-        // Scan top-level statements for `import ... from "..."` / `import "..."` / `export { ... } from "..."`
-        const u8* s = sbuf as <const u8*>;
-        u32 p = 0;
-        i32 brace_depth = 0;
-        while p < slen && !self.has_error {
-            p = self.skip_ws_comments(s, slen, p);
-            if p >= slen { break; }
-            u8 c = s[p];
-            if c == '"' as <u8> || c == '\'' as <u8> || c == '`' as <u8> {
-                p = self.skip_string(s, slen, p);
-                continue;
-            }
-            if c == '{' as <u8> { brace_depth += 1; p += 1; continue; }
-            if c == '}' as <u8> { if brace_depth > 0 { brace_depth -= 1; } p += 1; continue; }
-
-            if brace_depth == 0 && (self.match_word(s, slen, p, "import") || self.match_word(s, slen, p, "export")) {
-                bool is_imp = self.match_word(s, slen, p, "import");
-                u32 q = self.skip_ws_comments(s, slen, p + 6);
-                if is_imp && q < slen && (s[q] == '"' as <u8> || s[q] == '\'' as <u8>) {
-                    u32 sp_start = q + 1;
-                    u32 sp_end = self.skip_string(s, slen, q) - 1;
-                    char[512] dep = { 0 };
-                    self.resolve_path(&self.mods[mid].path[0], &s[sp_start], sp_end - sp_start, &dep[0], 512);
-                    _ = self.load_dfs(&dep[0]);
-                    p = sp_end + 1;
-                    continue;
+            if k == TK_LBRACE || k == TK_LBRACK || k == TK_LPAREN { depth += 1; }
+            if k == TK_RBRACE || k == TK_RBRACK || k == TK_RPAREN {
+                if depth == 0 {
+                    if nesting != 0 && k == TK_RBRACE { return; }
+                    self.fail("unexpected closing delimiter in module"); return;
                 }
-                // Scan until `;` or newline for `from "..."`
-                u32 scan = q;
-                i32 d = 0;
-                while scan < slen {
-                    scan = self.skip_ws_comments(s, slen, scan);
-                    if scan >= slen { break; }
-                    u8 sc = s[scan];
-                    if sc == '{' as <u8> { d += 1; scan += 1; continue; }
-                    if sc == '}' as <u8> { if d > 0 { d -= 1; } scan += 1; continue; }
-                    if d == 0 && sc == ';' as <u8> { scan += 1; break; }
-                    if d == 0 && self.match_word(s, slen, scan, "from") {
-                        u32 fq = self.skip_ws_comments(s, slen, scan + 4);
-                        if fq < slen && (s[fq] == '"' as <u8> || s[fq] == '\'' as <u8>) {
-                            u32 sp_start = fq + 1;
-                            u32 sp_end = self.skip_string(s, slen, fq) - 1;
-                            char[512] dep = { 0 };
-                            self.resolve_path(&self.mods[mid].path[0], &s[sp_start], sp_end - sp_start, &dep[0], 512);
-                            _ = self.load_dfs(&dep[0]);
-                            scan = sp_end + 1;
-                            break;
-                        }
-                    }
-                    if sc == '"' as <u8> || sc == '\'' as <u8> || sc == '`' as <u8> {
-                        scan = self.skip_string(s, slen, scan);
-                        continue;
-                    }
-                    if !is_imp && d == 0 && (sc == '=' as <u8> || sc == '(' as <u8>) { break; }
-                    scan += 1;
-                }
-                p = scan;
-                continue;
+                depth -= 1;
             }
-            p += 1;
-        }
-
-        self.mods[mid].visit = 2;
-        self.topo_order[self.topo_count] = mid;
-        self.topo_count += 1;
-        return mid as <i32>;
-    }
-
-    // Lower a single module's `import` / `export` syntax into isolated JS writing to `__xjs_mod_<mid>`
-    fn lower_module(u32 mid, StrBuf* out) {
-        const u8* s = self.mods[mid].src as <const u8*>;
-        u32 len = self.mods[mid].src_len;
-        const char* cur_path = &self.mods[mid].path[0];
-
-        out->push_str("const __xjs_mod_"); out->push_u32(mid); out->push_str(" = {};\n");
-        out->push_str("(() => {\n");
-
-        u32 p = 0;
-        i32 brace_depth = 0;
-        while p < len && !self.has_error {
-            u32 ws_end = self.skip_ws_comments(s, len, p);
-            if ws_end > p { out->push_bytes(&s[p], ws_end - p); p = ws_end; }
-            if p >= len { break; }
-
-            u8 c = s[p];
-            if c == '"' as <u8> || c == '\'' as <u8> || c == '`' as <u8> {
-                u32 e = self.skip_string(s, len, p);
-                out->push_bytes(&s[p], e - p);
-                p = e;
-                continue;
+            bool top = depth == 0 && nesting == 0;
+            if (k != TK_IMPORT && k != TK_EXPORT) || prev == TK_DOT || prev == TK_QUEST_DOT {
+                prev = k; continue;
             }
-            if c == '{' as <u8> { brace_depth += 1; out->push_ch(c); p += 1; continue; }
-            if c == '}' as <u8> { if brace_depth > 0 { brace_depth -= 1; } out->push_ch(c); p += 1; continue; }
-
-            // ─── Top-level `import` ───────────────────────────────────────────
-            if brace_depth == 0 && self.match_word(s, len, p, "import") {
-                u32 q = self.skip_ws_comments(s, len, p + 6);
-                // Side-effect import: `import "./init.mjs";`
-                if q < len && (s[q] == '"' as <u8> || s[q] == '\'' as <u8>) {
-                    q = self.skip_string(s, len, q);
-                    q = self.skip_ws_comments(s, len, q);
-                    if q < len && s[q] == ';' as <u8> { q += 1; }
-                    p = q;
-                    continue;
-                }
-
-                // Collect bindings before `from`
-                u32 def_start = 0; u32 def_len = 0;
-                u32 ns_start = 0; u32 ns_len = 0;
-                u32[32] imp_orig_s; u32[32] imp_orig_l;
-                u32[32] imp_loc_s;  u32[32] imp_loc_l;
-                u32 imp_cnt = 0;
-
-                if q < len && s[q] == '*' as <u8> {
-                    q = self.skip_ws_comments(s, len, q + 1);
-                    if self.match_word(s, len, q, "as") { q = self.skip_ws_comments(s, len, q + 2); }
-                    ns_start = q;
-                    while q < len && self.is_id_part(s[q]) { q += 1; }
-                    ns_len = q - ns_start;
+            u32 start = lx->cur.start;
+            u32 end = lx->pos;
+            i32 line = lx->line;
+            lx->next_token();
+            bool expr = k == TK_IMPORT && (lx->cur.kind == TK_DOT || lx->cur.kind == TK_LPAREN);
+            if !top && !expr {
+                lx->pos = end; lx->line = line; lx->prev_can_end_expr = true;
+                prev = k; continue;
+            }
+            node->body.push_bytes(&lx->src[*copied], start - *copied);
+            if expr && lx->cur.kind == TK_DOT {
+                lx->next_token();
+                if !lx->is_cur_kw("meta") { self.fail("expected import.meta"); return; }
+                node->meta = true;
+                node->body.push("@meta");
+                end = lx->pos;
+            } else if expr {
+                lx->next_token();
+                if !top && lx->cur.kind == TK_RPAREN && (prev == TK_LBRACE || prev == TK_COMMA) {
+                    // Object or class method named import().
+                    node->body.push("import()");
                 } else {
-                    if q < len && self.is_id_start(s[q]) {
-                        def_start = q;
-                        while q < len && self.is_id_part(s[q]) { q += 1; }
-                        def_len = q - def_start;
-                        q = self.skip_ws_comments(s, len, q);
-                        if q < len && s[q] == ',' as <u8> { q = self.skip_ws_comments(s, len, q + 1); }
-                    }
-                    if q < len && s[q] == '{' as <u8> {
-                        q += 1;
-                        while q < len {
-                            q = self.skip_ws_comments(s, len, q);
-                            if q >= len || s[q] == '}' as <u8> { if q < len { q += 1; } break; }
-                            u32 os = q;
-                            while q < len && self.is_id_part(s[q]) { q += 1; }
-                            u32 ol = q - os;
-                            u32 ls = os; u32 ll = ol;
-                            q = self.skip_ws_comments(s, len, q);
-                            if self.match_word(s, len, q, "as") {
-                                q = self.skip_ws_comments(s, len, q + 2);
-                                ls = q;
-                                while q < len && self.is_id_part(s[q]) { q += 1; }
-                                ll = q - ls;
-                            }
-                            if imp_cnt < 32 && ol > 0 {
-                                imp_orig_s[imp_cnt] = os; imp_orig_l[imp_cnt] = ol;
-                                imp_loc_s[imp_cnt] = ls;  imp_loc_l[imp_cnt] = ll;
-                                imp_cnt += 1;
-                            }
-                            q = self.skip_ws_comments(s, len, q);
-                            if q < len && s[q] == ',' as <u8> { q += 1; }
-                        }
-                    }
+                    u32 dep = self.specifier(mid, lx, true);
+                    if self.has_error { return; }
+                    lx->next_token();
+                    if lx->cur.kind == TK_COMMA { lx->next_token(); }
+                    if lx->cur.kind != TK_RPAREN { self.fail("expected ')' after dynamic import"); return; }
+                    self.dynamic = true;
+                    if dep == MOD_NONE { node->body.push("@missing()"); }
+                    else { node->body.push("@dynamic("); node->body.number(dep); node->body.push(")"); }
                 }
-
-                q = self.skip_ws_comments(s, len, q);
-                if !self.match_word(s, len, q, "from") { self.fail("expected 'from' in import"); return; }
-                q = self.skip_ws_comments(s, len, q + 4);
-                if q >= len || (s[q] != '"' as <u8> && s[q] != '\'' as <u8>) { self.fail("expected module path string"); return; }
-                u32 sp_start = q + 1;
-                u32 sp_end = self.skip_string(s, len, q) - 1;
-                char[512] dep_path = { 0 };
-                self.resolve_path(cur_path, &s[sp_start], sp_end - sp_start, &dep_path[0], 512);
-                i32 dep_id = self.find_mod(&dep_path[0]);
-                if dep_id < 0 { self.fail("unresolved module dependency"); return; }
-
-                if ns_len > 0 {
-                    out->push_str("const "); out->push_bytes(&s[ns_start], ns_len);
-                    out->push_str(" = __xjs_mod_"); out->push_u32(dep_id as <u32>); out->push_str(";\n");
+                end = lx->pos;
+            } else if k == TK_IMPORT || lx->cur.kind == TK_LBRACE || lx->cur.kind == TK_STAR {
+                end = self.parse_list(mid, lx, k == TK_IMPORT);
+                node->body.push(";\n");
+            } else {
+                bool is_default = lx->cur.kind == TK_DEFAULT;
+                if is_default {
+                    end = lx->pos;
+                    line = lx->line;
+                    lx->next_token();
                 }
-                if def_len > 0 {
-                    out->push_str("const "); out->push_bytes(&s[def_start], def_len);
-                    out->push_str(" = __xjs_mod_"); out->push_u32(dep_id as <u32>); out->push_str(".default;\n");
-                }
-                for (u32 ii = 0; ii < imp_cnt; ii++) {
-                    out->push_str("const "); out->push_bytes(&s[imp_loc_s[ii]], imp_loc_l[ii]);
-                    out->push_str(" = __xjs_mod_"); out->push_u32(dep_id as <u32>);
-                    out->push_ch('.' as <u8>); out->push_bytes(&s[imp_orig_s[ii]], imp_orig_l[ii]);
-                    out->push_str(";\n");
-                }
-
-                q = self.skip_ws_comments(s, len, sp_end + 1);
-                if q < len && s[q] == ';' as <u8> { q += 1; }
-                p = q;
-                continue;
+                if self.declaration(mid, lx, is_default) { node->body.push("const @value = "); }
+                lx->pos = end; lx->line = line;
             }
-
-            // ─── Top-level `export` ───────────────────────────────────────────
-            if brace_depth == 0 && self.match_word(s, len, p, "export") {
-                u32 q = self.skip_ws_comments(s, len, p + 6);
-
-                // 1. `export default ...`
-                if self.match_word(s, len, q, "default") {
-                    q = self.skip_ws_comments(s, len, q + 7);
-                    // `export default [async] function name(...) { ... }` or `export default class Name { ... }`
-                    bool is_fn_or_cls = self.match_word(s, len, q, "function") || self.match_word(s, len, q, "class")
-                        || (self.match_word(s, len, q, "async") && self.match_word(s, len, self.skip_ws_comments(s, len, q + 5), "function"));
-                    if is_fn_or_cls {
-                        u32 kw_end = q;
-                        if self.match_word(s, len, kw_end, "async") { kw_end = self.skip_ws_comments(s, len, kw_end + 5); }
-                        if self.match_word(s, len, kw_end, "function") { kw_end = self.skip_ws_comments(s, len, kw_end + 8); }
-                        else if self.match_word(s, len, kw_end, "class") { kw_end = self.skip_ws_comments(s, len, kw_end + 5); }
-                        u32 ns = kw_end;
-                        u32 ne = ns;
-                        while ne < len && self.is_id_part(s[ne]) { ne += 1; }
-                        // Find matching closing '}' of function/class body
-                        u32 body_end = ne;
-                        while body_end < len && s[body_end] != '{' as <u8> { body_end += 1; }
-                        if body_end < len {
-                            i32 d = 1; body_end += 1;
-                            while d > 0 && body_end < len {
-                                u8 bc = s[body_end];
-                                if bc == '"' as <u8> || bc == '\'' as <u8> || bc == '`' as <u8> { body_end = self.skip_string(s, len, body_end); continue; }
-                                if bc == '{' as <u8> { d += 1; } else if bc == '}' as <u8> { d -= 1; }
-                                body_end += 1;
-                            }
-                        }
-                        if ne > ns {
-                            out->push_bytes(&s[q], body_end - q);
-                            out->push_str("\n__xjs_mod_"); out->push_u32(mid); out->push_str(".default = ");
-                            out->push_bytes(&s[ns], ne - ns); out->push_str(";\n");
-                        } else {
-                            out->push_str("__xjs_mod_"); out->push_u32(mid); out->push_str(".default = ");
-                            out->push_bytes(&s[q], body_end - q); out->push_str(";\n");
-                        }
-                        p = body_end;
-                        continue;
-                    } else {
-                        u32 end_e = self.skip_stmt_end(s, len, q);
-                        u32 trim = end_e;
-                        while trim > q && (self.is_ws(s[trim - 1]) || s[trim - 1] == ';' as <u8>) { trim -= 1; }
-                        out->push_str("__xjs_mod_"); out->push_u32(mid); out->push_str(".default = (");
-                        out->push_bytes(&s[q], trim - q);
-                        out->push_str(");\n");
-                        p = end_e;
-                        continue;
-                    }
-                }
-
-                // 2. `export { a, b as c } [from "./dep.mjs"];`
-                if q < len && s[q] == '{' as <u8> {
-                    u32[32] loc_s; u32[32] loc_l;
-                    u32[32] exp_s; u32[32] exp_l;
-                    u32 cnt = 0;
-                    q += 1;
-                    while q < len {
-                        q = self.skip_ws_comments(s, len, q);
-                        if q >= len || s[q] == '}' as <u8> { if q < len { q += 1; } break; }
-                        u32 ls = q;
-                        while q < len && self.is_id_part(s[q]) { q += 1; }
-                        u32 ll = q - ls;
-                        u32 es = ls; u32 el = ll;
-                        q = self.skip_ws_comments(s, len, q);
-                        if self.match_word(s, len, q, "as") {
-                            q = self.skip_ws_comments(s, len, q + 2);
-                            es = q;
-                            while q < len && self.is_id_part(s[q]) { q += 1; }
-                            el = q - es;
-                        }
-                        if cnt < 32 && ll > 0 {
-                            loc_s[cnt] = ls; loc_l[cnt] = ll;
-                            exp_s[cnt] = es; exp_l[cnt] = el;
-                            cnt += 1;
-                        }
-                        q = self.skip_ws_comments(s, len, q);
-                        if q < len && s[q] == ',' as <u8> { q += 1; }
-                    }
-                    q = self.skip_ws_comments(s, len, q);
-                    i32 re_dep = -1;
-                    if self.match_word(s, len, q, "from") {
-                        q = self.skip_ws_comments(s, len, q + 4);
-                        u32 sp_start = q + 1;
-                        u32 sp_end = self.skip_string(s, len, q) - 1;
-                        char[512] dep_path = { 0 };
-                        self.resolve_path(cur_path, &s[sp_start], sp_end - sp_start, &dep_path[0], 512);
-                        re_dep = self.find_mod(&dep_path[0]);
-                        q = self.skip_ws_comments(s, len, sp_end + 1);
-                    }
-                    if q < len && s[q] == ';' as <u8> { q += 1; }
-                    for (u32 ei = 0; ei < cnt; ei++) {
-                        out->push_str("__xjs_mod_"); out->push_u32(mid); out->push_ch('.' as <u8>);
-                        out->push_bytes(&s[exp_s[ei]], exp_l[ei]); out->push_str(" = ");
-                        if re_dep >= 0 {
-                            out->push_str("__xjs_mod_"); out->push_u32(re_dep as <u32>); out->push_ch('.' as <u8>);
-                        }
-                        out->push_bytes(&s[loc_s[ei]], loc_l[ei]); out->push_str(";\n");
-                    }
-                    p = q;
-                    continue;
-                }
-
-                // 3. `export [async] function foo(...) { ... }` or `export class Foo ... { ... }`
-                if self.match_word(s, len, q, "function") || self.match_word(s, len, q, "class")
-                    || (self.match_word(s, len, q, "async") && self.match_word(s, len, self.skip_ws_comments(s, len, q + 5), "function")) {
-                    u32 kw_end = q;
-                    if self.match_word(s, len, kw_end, "async") { kw_end = self.skip_ws_comments(s, len, kw_end + 5); }
-                    if self.match_word(s, len, kw_end, "function") { kw_end = self.skip_ws_comments(s, len, kw_end + 8); }
-                    else if self.match_word(s, len, kw_end, "class") { kw_end = self.skip_ws_comments(s, len, kw_end + 5); }
-                    u32 ns = kw_end; u32 ne = ns;
-                    while ne < len && self.is_id_part(s[ne]) { ne += 1; }
-                    u32 body_end = ne;
-                    while body_end < len && s[body_end] != '{' as <u8> { body_end += 1; }
-                    if body_end < len {
-                        i32 d = 1; body_end += 1;
-                        while d > 0 && body_end < len {
-                            u8 bc = s[body_end];
-                            if bc == '"' as <u8> || bc == '\'' as <u8> || bc == '`' as <u8> { body_end = self.skip_string(s, len, body_end); continue; }
-                            if bc == '{' as <u8> { d += 1; } else if bc == '}' as <u8> { d -= 1; }
-                            body_end += 1;
-                        }
-                    }
-                    out->push_bytes(&s[q], body_end - q);
-                    out->push_str("\n__xjs_mod_"); out->push_u32(mid); out->push_ch('.' as <u8>);
-                    out->push_bytes(&s[ns], ne - ns); out->push_str(" = ");
-                    out->push_bytes(&s[ns], ne - ns); out->push_str(";\n");
-                    p = body_end;
-                    continue;
-                }
-
-                // 4. `export const/let/var name = expr;`
-                if self.match_word(s, len, q, "const") || self.match_word(s, len, q, "let") || self.match_word(s, len, q, "var") {
-                    u32 kw_len = self.match_word(s, len, q, "const") ? 5 : 3;
-                    u32 ns = self.skip_ws_comments(s, len, q + kw_len);
-                    u32 ne = ns;
-                    while ne < len && self.is_id_part(s[ne]) { ne += 1; }
-                    u32 end_e = self.skip_stmt_end(s, len, q);
-                    out->push_bytes(&s[q], end_e - q);
-                    if ne > ns {
-                        out->push_str("\n__xjs_mod_"); out->push_u32(mid); out->push_ch('.' as <u8>);
-                        out->push_bytes(&s[ns], ne - ns); out->push_str(" = ");
-                        out->push_bytes(&s[ns], ne - ns); out->push_str(";\n");
-                    }
-                    p = end_e;
-                    continue;
-                }
-            }
-
-            out->push_ch(c);
-            p += 1;
+            *copied = end;
+            lx->prev_can_end_expr = expr;
+            prev = expr ? TK_RPAREN : TK_SEMI;
         }
-        out->push_str("\n})();\n");
+        if lx->has_error { self.fail(&lx->err_msg[0]); }
+        if depth != 0 || nesting != 0 { self.fail("unclosed delimiter in module"); }
     }
 
-    // Check whether a file uses ES Module syntax (`.mjs` extension or top-level `import`/`export`)
-    pub fn is_es_module(const char* path, const u8* src, u32 len) -> bool {
-        usize plen = strlen(path);
-        if plen >= 4 && strcmp(&path[plen - 4], ".mjs") == 0 { return true; }
-        u32 p = 0;
-        while p < len {
-            p = self.skip_ws_comments(src, len, p);
-            if p >= len { break; }
-            if self.match_word(src, len, p, "import") || self.match_word(src, len, p, "export") {
-                return true;
+    fn scan_module(u32 mid) {
+        ModNode* node = &self.mods[mid];
+        u32 n = 0;
+        if let src = self.read_file(node->path as <const char*>, &n) {
+            defer free(src as <void*>);
+            Compiler lx;
+            lx.src = src;
+            lx.src_len = n;
+            lx.mod = self.m;
+            u32 copied = 0;
+            self.scan_body(mid, &lx, &copied, 0);
+            if !self.has_error { node->body.push_bytes(&src[copied], n - copied); }
+            if node->body.failed { self.fail("cannot allocate module body"); }
+        } else {
+            self.has_error = true;
+            _ = snprintf(&self.err_msg[0], 256, "cannot read module: %s", node->path as <const char*>);
+        }
+    }
+
+    fn collect_star_names() {
+        // A star never forwards default. Explicit exports have already been
+        // installed and win over candidates, regardless of source order.
+        bool changed = true;
+        while changed && !self.has_error {
+            changed = false;
+            for (u32 mid = 0; mid < self.mod_count; mid++) {
+                ModuleScope* info = &self.scopes[mid];
+                u64 stars = self.mods[mid].stars;
+                if stars == 0 { continue; }
+                for (u32 d = 0; d < self.mod_count; d++) {
+                    if (stars & ((1 as <u64>) << d)) == 0 { continue; }
+                    ModuleScope* other = &self.scopes[d];
+                    for (u32 i = 0; i < other->count; i++) {
+                        ModuleBinding* e = &other->bindings[i];
+                        if e->imported || e->name == self.default_atom || info->find(e->name, false) >= 0 { continue; }
+                        ModuleBinding b;
+                        b.name = e->name;
+                        b.source = e->name;
+                        b.dep = d;
+                        b.via_star = true;
+                        if !info->append(b) { self.fail("cannot allocate export list"); return; }
+                        changed = true;
+                    }
+                }
             }
-            break;
+        }
+    }
+
+    // Resolve to (module, local name), not to an intermediate export alias.
+    // Two paths through a diamond can legally name the very same binding.
+    fn origin(u32 mid, u32 name, u32 depth) -> u64 {
+        if name == MOD_NONE { return ((mid as <u64>) << 32) | (MOD_NONE as <u64>); }
+        ModuleScope* info = &self.scopes[mid];
+        i32 idx = info->find(name, false);
+        if idx < 0 { return MOD_MISSING; }
+        ModuleBinding* e = &info->bindings[idx as <u32>];
+        // Visit each (module, export) once per lookup, including shared
+        // tails of export-star diamonds. Revisiting every path is exponential.
+        if depth == 0 { self.search_id += 1; }
+        if e->search_id == self.search_id { return MOD_MISSING; }
+        if depth >= 256 { self.fail("module re-export chain too deep"); return MOD_MISSING; }
+        e->search_id = self.search_id;
+        u64 result = MOD_MISSING;
+        if e->via_star {
+            u64 stars = self.mods[mid].stars;
+            for (u32 d = 0; d < self.mod_count; d++) {
+                if (stars & ((1 as <u64>) << d)) == 0 { continue; }
+                u64 target = self.origin(d, name, depth + 1);
+                if target == MOD_MISSING { continue; }
+                if result != MOD_MISSING && target != result { result = MOD_AMBIGUOUS; break; }
+                result = target;
+            }
+        } else if e->dep != MOD_NONE {
+            result = self.origin(e->dep, e->source, depth + 1);
+        } else {
+            i32 alias = info->find(e->source, true);
+            if alias >= 0 {
+                ModuleBinding* link = &info->bindings[alias as <u32>];
+                result = self.origin(link->dep, link->source, depth + 1);
+            } else {
+                result = ((mid as <u64>) << 32) | (e->source as <u64>);
+            }
+        }
+        return result;
+    }
+
+    fn link() {
+        self.collect_star_names();
+        for (u32 mid = 0; mid < self.mod_count && !self.has_error; mid++) {
+            ModuleScope* info = &self.scopes[mid];
+            for (u32 i = 0; i < info->count; i++) {
+                ModuleBinding* e = &info->bindings[i];
+                if e->dep == MOD_NONE { continue; }
+                u64 target = e->via_star ? self.origin(mid, e->name, 0) : self.origin(e->dep, e->source, 0);
+                if target == MOD_AMBIGUOUS && e->via_star { e->ambiguous = true; continue; }
+                if target == MOD_AMBIGUOUS || target == MOD_MISSING {
+                    self.has_error = true;
+                    _ = snprintf(&self.err_msg[0], 256, "%s export '%.*s' imported by %s",
+                        target == MOD_MISSING ? "missing" : "ambiguous",
+                        self.m->atom_len(e->source) as <i32>, self.m->atom_ptr(e->source), self.mods[mid].path as <const char*>);
+                    return;
+                }
+                // Forward reads directly to an actual exported local. This
+                // also breaks cycles of forwarding namespace getters.
+                u32 owner = (target >> 32) as <u32>;
+                u32 local = target as <u32>;
+                e->dep = owner;
+                e->via_star = false;
+                if local == MOD_NONE { e->source = MOD_NONE; continue; }
+                ModuleScope* remote = &self.scopes[owner];
+                for (u32 j = 0; j < remote->count; j++) {
+                    ModuleBinding* src = &remote->bindings[j];
+                    if !src->imported && src->dep == MOD_NONE && src->source == local {
+                        e->source = src->name; break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn before(u32 a, u32 b) -> bool {
+        u32 na = self.m->atom_len(a); u32 nb = self.m->atom_len(b);
+        i32 cmp = memcmp(self.m->atom_ptr(a), self.m->atom_ptr(b), (na < nb ? na : nb) as <usize>);
+        return cmp == 0 ? na < nb : cmp < 0;
+    }
+
+    fn emit_namespace(u32 mid, StrBuf* out) {
+        ModuleScope* info = &self.scopes[mid];
+        // Insert keys in namespace enumeration order.
+        for (u32 i = 1; i < info->count; i++) {
+            u32 j = i;
+            while j > 0 && self.before(info->bindings[j].name, info->bindings[j-1].name) {
+                ModuleBinding temp;
+                *(&temp) = info->bindings[j];
+                info->bindings[j] = info->bindings[j-1];
+                info->bindings[j-1] = temp;
+                j -= 1;
+            }
+        }
+        out->push("@ns["); out->number(mid); out->push("]=@freeze({");
+        for (u32 i = 0; i < info->count; i++) {
+            ModuleBinding* e = &info->bindings[i];
+            if e->imported || e->ambiguous { continue; }
+            out->push("get "); out->atom(self.m as <SharedModule*>, e->name); out->push("(){return ");
+            if e->dep == MOD_NONE {
+                out->atom(self.m as <SharedModule*>, e->source);
+            } else {
+                out->push("@ns["); out->number(e->dep); out->push("]");
+                if e->source != MOD_NONE { out->push("."); out->atom(self.m as <SharedModule*>, e->source); }
+            }
+            out->push(";},");
+        }
+        out->push("});\n");
+    }
+
+    fn emit_module(u32 mid, StrBuf* out) {
+        ModuleScope* info = &self.scopes[mid];
+        ModNode* node = &self.mods[mid];
+        out->push("@fn["); out->number(mid); out->push("]=function()");
+        info->brace_pos = out->len;
+        out->push("{\n");
+        if node->meta {
+            out->push("const @meta={url:'");
+            out->url(node->path as <const char*>);
+            out->push("'};\n");
+        }
+        for (u32 i = 0; i < info->count; i++) {
+            ModuleBinding* e = &info->bindings[i];
+            if !e->imported { continue; }
+            out->push("const "); out->atom(self.m as <SharedModule*>, e->name); out->push("=@ns;\n");
+        }
+        self.emit_namespace(mid, out);
+        // Publish the namespace before traversing edges. A cyclic reader can
+        // call hoisted functions now, while uninitialized lexicals still throw.
+        if node->count == 1 {
+            out->push("const @job=@start("); out->number(node->deps[0] as <u32>); out->push(");if(@job) await @job;\n");
+        } else if node->count > 1 {
+            out->push("const @wait=[];let @job;\n");
+            for (u32 i = 0; i < node->count; i++) {
+                out->push("@job=@start("); out->number(node->deps[i] as <u32>); out->push(");if(@job)@wait.push(@job);\n");
+            }
+            out->push("if(@wait.length===1) await @wait[0]; else if(@wait.length) await @all(@wait);\n");
+        }
+        info->body_pos = out->len;
+        out->push_bytes(node->body.data as <const u8*>, node->body.len);
+        out->push("\n};\n");
+    }
+
+    fn emit_bundle(StrBuf* out) {
+        out->push("\"use strict\";\n(function(){\n");
+        out->push("const @ns=[],@fn=[],@jobs=[],@seen=[];\n");
+        out->push("const @freeze=o=>Object.freeze(o),@all=a=>Promise.all(a);\n");
+        if self.dynamic { out->push("const @failed=[],@errors=[];\n"); }
+        out->push("function @start(i){\n");
+        if self.dynamic { out->push("if(@failed[i])throw @errors[i];\n"); }
+        out->push("if(@seen[i])return @jobs[i];@seen[i]=true;const f=@fn[i];\n");
+        if self.dynamic { out->push("try{"); }
+        out->push("const job=f();@jobs[i]=job;return job;");
+        if self.dynamic { out->push("}catch(err){@errors[i]=err;@failed[i]=true;throw err;}"); }
+        out->push("}\n");
+        if self.dynamic {
+            out->push("const @dynamic=i=>Promise.resolve().then(()=>@start(i)).then(()=>@ns[i]);\n");
+            out->push("const @missing=()=>Promise.reject(new TypeError('Module not found'));\n");
+        }
+        for (u32 i = 0; i < self.mod_count; i++) { self.emit_module(i, out); }
+        out->push("return @start(0);\n})()\n");
+    }
+
+    fn mark_async_modules() {
+        // The compiler records actual top-level awaits, excluding nested
+        // functions and the conditional awaits in generated dependency code.
+        bool changed = true;
+        while changed {
+            changed = false;
+            for (u32 i = 0; i < self.mod_count; i++) {
+                if self.scopes[i].top_await { continue; }
+                for (u32 j = 0; j < self.mods[i].count; j++) {
+                    if self.scopes[self.mods[i].deps[j]].top_await {
+                        self.scopes[i].top_await = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for (u32 i = 0; i < self.mod_count; i++) {
+            if self.scopes[i].proto >= self.m->protos_len { self.fail("missing module body"); return; }
+            if self.scopes[i].top_await { self.m->protos[self.scopes[i].proto].flags |= FN_FLAG_ASYNC; }
+        }
+        self.m->protos[self.m->entry_proto].flags |= FN_FLAG_MODULE;
+    }
+
+    pub fn is_es_module(const char* path, const u8* src, u32 len) -> bool {
+        usize n = strlen(path);
+        if n >= 4 && strcmp(&path[n - 4], ".mjs") == 0 { return true; }
+        Compiler lx;
+        lx.src = src;
+        lx.src_len = len;
+        i32 prev = TK_SEMI;
+        u32 depth = 0;
+        while !lx.has_error {
+            lx.next_token();
+            i32 k = lx.cur.kind;
+            if k == TK_EOF { break; }
+            if k == TK_BACKTICK { lx.skip_template_literal(); }
+            if k == TK_LBRACE || k == TK_LBRACK || k == TK_LPAREN { depth += 1; }
+            if depth == 0 && prev != TK_DOT && prev != TK_QUEST_DOT && (k == TK_EXPORT || k == TK_IMPORT) { return true; }
+            if depth > 0 && (k == TK_RBRACE || k == TK_RBRACK || k == TK_RPAREN) { depth -= 1; }
+            prev = k;
         }
         return false;
     }
 
-    // Compile an entry ES Module file and its full transitive dependency graph into one `SharedModule`
     pub fn compile_entry(SharedModule* m, const char* entry_path) -> bool {
+        defer self.destroy();
+        self.m = m;
         self.has_error = false;
-        self.mod_count = 0;
-        self.topo_count = 0;
-        self.err_msg[0] = '\0';
-
-        i32 root = self.load_dfs(entry_path);
-        if root < 0 || self.has_error {
-            self.destroy();
-            return false;
-        }
-
+        self.dynamic = false;
+        self.default_atom = m->intern_cstr("default");
+        _ = self.register_module(MOD_NONE, entry_path as <const u8*>, strlen(entry_path) as <u32>, false);
+        for (u32 i = 0; i < self.mod_count && !self.has_error; i++) { self.scan_module(i); }
+        if self.has_error { return false; }
+        self.link();
+        if self.has_error { return false; }
         StrBuf bundled;
         defer bundled.destroy();
-        for (u32 i = 0; i < self.topo_count; i++) {
-            self.lower_module(self.topo_order[i], &bundled);
-            if self.has_error {
-                self.destroy();
-                return false;
-            }
+        self.emit_bundle(&bundled);
+        if bundled.failed { self.fail("cannot allocate module bundle"); return false; }
+        Compiler compiler;
+        compiler.modules = &self.scopes[0];
+        compiler.module_count = self.mod_count;
+        if !compiler.compile(m, bundled.data as <const u8*>, bundled.len) {
+            self.fail(&compiler.err_msg[0]); return false;
         }
-        self.destroy();
-
-        Compiler comp;
-        bool ok = comp.compile(m, bundled.data as <const u8*>, bundled.len);
-        if !ok {
-            _ = snprintf(&self.err_msg[0], 256, "%s", &comp.err_msg[0]);
-            return false;
-        }
-        return true;
+        self.mark_async_modules();
+        return !self.has_error;
     }
 }

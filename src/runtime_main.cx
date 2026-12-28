@@ -27,7 +27,8 @@ fn main(i32 argc, char** argv) -> i32 {
     iso.init(&m);
     defer iso.destroy();
     JsVal res = iso.run();
-    _ = iso.drain_microtasks();
+    i32 status = iso.finish_script();
+    if status != 0 { return status; }
     if res != JS_UNDEFINED {
         iso.print_val(res);
     }

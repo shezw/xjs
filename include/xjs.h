@@ -72,6 +72,9 @@ void      xjs_stats(const XjsVm *vm, XjsStats *out_stats);
 
 /* ─── Evaluation, Bytecode & Calls ──────────────────────────────────────── */
 XjsStatus xjs_eval(XjsVm *vm, const char *src, size_t len, XjsVal *out_result);
+/* xjs_call and xjs_construct take 0..XJS_MAX_ARGS values. A nonzero
+ * argc requires a non-null argv. Out-of-range calls return XJS_ERR_INVALID. */
+#define XJS_MAX_ARGS 255
 XjsStatus xjs_call(XjsVm *vm, XjsVal fn, XjsVal this_val, int argc, const XjsVal *argv, XjsVal *out_result);
 bool      xjs_has_exception(const XjsVm *vm);
 XjsVal    xjs_get_exception(const XjsVm *vm);
@@ -84,13 +87,21 @@ XjsVal    xjs_null(void);
 XjsVal    xjs_bool(bool b);
 XjsVal    xjs_i32(int32_t n);
 XjsVal    xjs_f64(double d);
+/* Lengths here and in xjs_as_cstr are bytes. Lone UTF-16 surrogates
+   round-trip as WTF-8, normal scalar values use UTF-8. */
 XjsVal    xjs_string(XjsVm *vm, const char *utf8, size_t len);
+/* Core String methods and unit/code-point iteration for the optional library. */
+XjsVal    xjs_json_builtin(bool stringify);
+XjsVal    xjs_bigint_builtin(void);
+XjsVal    xjs_string_builtin(const char *name);
+XjsVal    xjs_string_chars(XjsVm *vm, XjsVal text, bool by_point, uint32_t limit);
 
 bool      xjs_is_undefined(XjsVal v);
 bool      xjs_is_null(XjsVal v);
 bool      xjs_is_bool(XjsVal v);
 bool      xjs_is_i32(XjsVal v);
 bool      xjs_is_number(XjsVal v);
+bool      xjs_is_bigint(XjsVal v);
 bool      xjs_is_string(XjsVal v);
 bool      xjs_is_object(XjsVal v);
 bool      xjs_is_array(XjsVal v);
@@ -213,6 +224,7 @@ bool      xjs_obj_define_prop(XjsVm *vm, XjsVal obj, XjsVal key, uint8_t flags, 
 bool      xjs_obj_get_desc(XjsVm *vm, XjsVal obj, XjsVal key, uint8_t *out_flags, XjsVal *out_val, XjsVal *out_get, XjsVal *out_set);
 XjsVal    xjs_obj_own_keys(XjsVm *vm, XjsVal obj, uint8_t include_non_enum, uint8_t include_symbols);
 void      xjs_obj_freeze(XjsVm *vm, XjsVal obj);
+bool      xjs_obj_is_frozen(XjsVm *vm, XjsVal obj);
 void      xjs_obj_prevent_extensions(XjsVm *vm, XjsVal obj);
 bool      xjs_obj_is_extensible(XjsVm *vm, XjsVal obj);
 void      xjs_obj_set_special(XjsVm *vm, XjsVal obj, uint8_t kind, XjsVal a0, XjsVal a1, XjsVal a2, double f0);
@@ -256,6 +268,9 @@ XjsVal    xjs_map_entries_arr(XjsVm *vm, XjsVal map_obj);
 bool      xjs_strict_eq(XjsVm *vm, XjsVal a, XjsVal b);
 XjsVal    xjs_to_string(XjsVm *vm, XjsVal v);
 XjsVal    xjs_to_number(XjsVm *vm, XjsVal v);
+XjsVal    xjs_to_bigint(XjsVm *vm, XjsVal v);
+/* Shared Error constructors for the standard library and script execution. */
+XjsVal    xjs_error_constructor(XjsVm *vm, const char *name);
 XjsVal    xjs_new_error(XjsVm *vm, int err_class_id, const char *msg);
 const char *xjs_last_error_msg(const XjsVm *vm);
 XjsVal    xjs_format_stack(XjsVm *vm, const char *header);

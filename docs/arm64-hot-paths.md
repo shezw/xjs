@@ -1,6 +1,6 @@
 # XJS on macOS ARM64 · 2026-12-27 to 2026-12-28
 
-The first pass improved parameter-bound loops, nested calls and reads across two common object layouts. The [second pass](#object-allocation-and-deep-reads) measured temporary objects, deep property reads and closure captures against `a3a822f`. The [third pass](#large-graphs-under-an-8-mib-budget) brought the full VDOM and JSON fixtures under the 8 MiB host allocator limit.
+The first pass improved parameter-bound loops, nested calls and reads across two common object layouts. The [second pass](#object-allocation-and-deep-reads) measured temporary objects, deep property reads and closure captures against `a3a822f`. The [third pass](#large-graphs-under-an-8-mib-budget) brought the full VDOM and JSON fixtures under the 8 MiB host allocator limit. The [current tests](#reusing-one-vm) run both fixtures in either order on one VM and [measure the cost of the semantic changes](#semantic-regressions-and-performance).
 
 ## Method
 
@@ -105,14 +105,14 @@ In a 31-run recheck, VDOM went from 17.24 to 16.33 ms, JSON from 24.09 to 24.05 
 
 ## Large graphs under an 8 MiB budget
 
-The [C host tests](../tests/c_host_test.c) run the original [VDOM](../bench/cases/06_aster_vdom.js) and [JSON](../bench/cases/07_aster_json.js) scripts. Each starts a fresh VM, installs the standard library and checks the single value passed to `console.log`. Both scripts previously returned `XJS_ERR_OOM` at 8 MiB. The table compares completed executions with the preceding pass at a 32 MiB limit. The new peaks were identical at 8 MiB, including with JIT dispatch disabled.
+At `f997238` the [C host tests](../tests/c_host_test.c) ran the original [VDOM](../bench/cases/06_aster_vdom.js) and [JSON](../bench/cases/07_aster_json.js) scripts. Each started a fresh VM, installed the standard library and checked the single value passed to `console.log`. Both scripts previously returned `XJS_ERR_OOM` at 8 MiB. The table compares completed executions with the preceding pass at a 32 MiB limit. The new peaks were identical at 8 MiB, including with JIT dispatch disabled.
 
 | Fixture | Result | Peak before | Peak now | Reduction | GC runs before → now |
 |---|---:|---:|---:|---:|---:|
 | 4,000 rows, five VDOM diffs | 40,000 | 16,663,983 B | 6,736,754 B | 59.6% | 6 → 9 |
 | 3,000 items, five JSON round trips | 3,302,120 | 20,780,876 B | 7,310,439 B | 64.8% | 5 → 12 |
 
-The custom allocator and `xjs_stats` agreed on each peak. Destruction left zero live blocks. The limit covers VM allocations routed through `XjsMem`. Source files, compiler and module storage outside that allocator, the C stack, native code pages and allocator overhead need their own memory. The two fixtures run separately. A second experiment pinned each fixture's `run` function and called it ten times in the same VM. Each call produced the expected result and the live byte count at return stayed constant.
+The custom allocator and `xjs_stats` agreed on each peak. Destruction left zero live blocks. The limit covers VM allocations routed through `XjsMem`. Source files, compiler and module storage outside that allocator, the C stack, native code pages and allocator overhead need their own memory. These measurements used separate VMs. A second experiment pinned each fixture's `run` function and called it ten times in the same VM. Each call produced the expected result and the live byte count at return stayed constant.
 
 ### Where the savings came from
 
@@ -124,9 +124,56 @@ The custom allocator and `xjs_stats` agreed on each peak. Destruction left zero 
 
 The sum of the 15 per-script medians over 11 alternating CLI runs fell from 174.61 to 164.87 ms. In a separate 31-run check the VDOM median rose from 15.00 to 15.71 ms (+4.7%). JSON fell from 21.72 to 16.53 ms (−23.9%). The class tree was flat at 8.82 → 8.84 ms. The size-optimized runtime's ARM64 `__text` grew by 584 bytes to 68,612 bytes.
 
-The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. The reader still accepts XJB3 and the writer keeps XJB3 for modules without that opcode.
+The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. At `f997238` the writer kept XJB3 for modules without that opcode. The [current writer](../README.md#building-and-verifying) selects XJB3 through XJB7 according to the instructions used.
 
 ## Reusing one VM
+
+The [C11 host test](../tests/c_host_test.c) now alternates four evaluations on
+one VM with an 8 MiB limit and the standard library installed. It calls
+`xjs_gc_collect(vm)` between scripts. The first evaluation in each row gives
+the fresh-VM peak. The two runs with an interrupt handler force interpreter
+dispatch and produce the same peaks as the default ARM64 runs.
+
+| Evaluation order | First peak | Peak over four evaluations | Remaining budget |
+|---|---:|---:|---:|
+| JSON → VDOM → JSON → VDOM | 7,297,441 B | 7,300,788 B | 1,087,820 B |
+| VDOM → JSON → VDOM → JSON | 6,722,686 B | 7,301,580 B | 1,087,028 B |
+
+Every VDOM evaluation returned 40,000 and every JSON evaluation returned
+3,302,120 through the log callback. The host and VM agreed on peak bytes.
+The host counted zero live bytes and blocks after each VM was destroyed.
+
+Explicit collection on an idle VM can now shrink the object, array and string
+pools. A pool must have at least 2,048 slots and be able to release at least
+half its capacity without moving a live entry to a different slot. A successful
+resize rebuilds its free list. A high live slot can prevent shrinking. If the
+allocator declines the resize, the original pool remains valid. The test pins
+a graph across both outcomes and verifies that later allocations preserve it.
+Automatic collection keeps the existing pool growth and reuse policy.
+
+### Repeated evaluation and pinned functions
+
+Run `build/c_host_test --stress` after the [C11 build](../README.md#cross-engine-and-c-host-tests)
+to alternate the fixtures 32 times. The first variant passes the original
+source to `xjs_eval` each time. The second replaces the final log statement
+with `run;`, evaluates each source once, pins both returned functions and
+checks each `xjs_call` result. The test collects between calls. It runs both
+orders with and without JIT dispatch, giving 256 verified results.
+
+| First fixture | Eval peak at 4 | Eval peak at 32 | Pinned peak at 4 | Pinned peak at 32 |
+|---|---:|---:|---:|---:|
+| VDOM | 7,301,580 B | 7,319,052 B | 7,300,284 B | 7,300,284 B |
+| JSON | 7,300,788 B | 7,318,260 B | 7,300,284 B | 7,300,284 B |
+
+Each new evaluation appends compiled code to the shared module and grows
+the [VM's inline cache](../src/vm.cx). Across 14 additional pairs of scripts
+the tracked peak rose by 17,472 bytes. The two scripts add 45 cache entries
+per pair, accounting for `14 × 45 × 24 = 15,120` bytes of that increase.
+A long-lived host can reuse compiled functions for recurring work. The
+test checks that the peak stays flat after warmup and that destruction
+releases all tracked blocks.
+
+### Baseline at `f997238`
 
 The two fresh-VM checks answer whether each fixture fits on its own. To check
 page transitions, a separate C host linked the `f997238` archive, installed
@@ -150,7 +197,7 @@ held 52,488 slots and the JSON-only pool held 23,328. On this build the differen
 is `29,160 × 104 = 3,032,640` bytes, accounting for 99.9% of the extra 3,035,582 B
 over the JSON-only peak.
 
-**Experiment only.** A temporary build shrank unused tails of object, array
+**Early prototype.** A temporary build shrank unused tails of object, array
 and string pools after an explicit host collection, preserving live slot IDs.
 After VDOM, tracked usage fell to 383,161 B. VDOM → JSON → VDOM → JSON then
 completed at a peak of 7,314,578 B. This experiment leaves a pool large when a
@@ -178,11 +225,134 @@ VDOM spent about 0.49 ms more in GC per run. More frequent collections cut
 its longest pause roughly in half. These runs use different timing and sampling
 from the [README comparison](../README.md#performance).
 
+## Semantic regressions and performance
+
+The baseline is [`f997238`](https://github.com/shezw/xjs/commit/f9972384cb464e6e2828df1b32eceac263672e8f).
+Each cell is the median time in milliseconds for 21 fresh `bench-file` runs
+on the same M4 at `-O3`. The middle build includes the UTF-16, JSON, BigInt,
+binding, class, module and Promise changes through XJB6. The current build
+adds generator support, error options, iterators and the [optional RegExp
+engine](../README.md#enabling-regexp). Each round shuffles the script and
+mode pairs and rotates the three builds for each pair. All 1,890 outputs
+matched the corresponding Node and QuickJS results. The last row adds
+individual medians. The [cross-engine table](../README.md#performance)
+uses the best of three runs.
+
+| Script | Baseline JIT | XJB6 JIT | Current JIT | Baseline interpreter | XJB6 interpreter | Current interpreter |
+|---|---:|---:|---:|---:|---:|---:|
+| 01_tight_loop | 16.686 | 15.536 | 15.379 | 67.649 | 63.823 | 57.644 |
+| 02_fib32 | 15.524 | 15.468 | 15.525 | 116.077 | 116.803 | 124.813 |
+| 03_obj_ic_prop | 11.105 | 9.205 | 9.311 | 44.075 | 45.913 | 44.117 |
+| 04_sieve200k | 3.080 | 3.057 | 3.284 | 8.340 | 8.749 | 8.204 |
+| 05_physics_f64 | 60.029 | 56.661 | 57.988 | 200.734 | 184.597 | 180.539 |
+| 06_aster_vdom | 15.029 | 15.635 | 15.561 | 15.297 | 16.129 | 16.108 |
+| 07_aster_json | 16.271 | 14.105 | 14.605 | 16.628 | 14.638 | 15.601 |
+| 08_aster_numeric | 4.238 | 4.236 | 4.140 | 14.321 | 14.122 | 13.492 |
+| 09_closures_hof | 7.057 | 7.463 | 7.317 | 10.601 | 11.589 | 11.059 |
+| 10_class_dom_tree | 8.521 | 9.052 | 8.740 | 9.854 | 9.970 | 9.574 |
+| 11_try_catch_error | 2.732 | 2.852 | 3.010 | 2.731 | 2.801 | 3.035 |
+| 12_typed_array_dsp | 1.446 | 1.390 | 1.394 | 5.987 | 5.247 | 5.020 |
+| 13_array_str_hof | 0.939 | 1.132 | 1.210 | 0.955 | 1.119 | 1.196 |
+| 14_async_promise | 0.479 | 0.555 | 0.630 | 0.471 | 0.553 | 0.634 |
+| 15_modern_es_collections | 0.748 | 0.821 | 0.864 | 0.731 | 0.773 | 0.828 |
+| Sum of medians | 163.884 | 157.168 | 158.958 | 514.451 | 496.826 | 491.864 |
+
+Against `f997238`, the sum of medians was 3.0% lower with JIT and
+4.4% lower with the interpreter. Relative to the XJB6 build, the sum
+was 1.1% higher with JIT and 1.0% lower with the interpreter.
+In the latter comparison, the JIT took 1.327 ms longer on floating-point
+physics and 0.500 ms longer on JSON. The interpreter saved 6.179 ms on
+the tight loop but took 8.010 ms longer on recursive Fibonacci.
+
+Summing each round separately, the current build ran faster than the
+baseline in 19 of 21 rounds in each mode. It ran faster than the XJB6
+build in 14 rounds with JIT and 13 with the interpreter. The middle half of
+the paired differences against XJB6 ranged from −2.8% to +0.9% with JIT
+and from −2.3% to +1.3% with the interpreter. The small aggregate changes
+against XJB6 are sensitive to sampling and machine load.
+
+The compiler drops unused copies of assignment results in expression
+statements. In `03_obj_ic_prop` this removes two moves per iteration.
+The final expression of an evaluated script still returns its value to C.
+In `13_array_str_hof`, indexing and search respect UTF-16 offsets. Boolean
+searches at the default offset can compare canonical UTF-8 bytes when the
+search term cannot split a surrogate pair.
+
+The [VM](../src/vm.cx) stores `arguments` and `new.target` on the call frame
+that owns them. Collection traces each live frame. Returning from an
+optimized loop or unwinding a throw exposes the same caller context as an
+ordinary return. The frame flags now share the padding before the first
+64-bit value. This saves 8 bytes on each of the 256 ARM64 frames.
+Suspended async functions retain their captured cells across `await`.
+A thenable's getter runs synchronously, while the call to its `then`
+method runs as a queued job.
+
+The [module loader](../src/module_loader.cx) resolves imported names against
+local declarations and re-exports. Each lookup visits a given module and
+export name at most once. Namespace getters read the current values and
+allow hoisted functions to be called while a cycle is being evaluated.
+Only modules with top-level `await` or async dependencies are marked async.
+The compiler emits one bytecode bundle, so the standalone reader needs
+neither a file loader nor a parser for dependencies.
+
+Generator calls bind arguments before suspending at the body. Resumption
+restores the saved registers, handlers and pending completion. The VM
+serializes async generator requests. Delegation forwards `next`, `throw`
+and `return`, and early exit from iteration takes the cleanup path. XJB7
+marks these instructions, including the new control flow for `finally`.
+
+### Memory and code size
+
+The first eight object slots can store non-enumerable, writable and
+configurable data properties without a separate descriptor record. This
+covers common fields such as `Error.message` and `Error.cause`. Other
+attributes use the descriptor path. Combining liveness and mark state
+leaves the ARM64 sizes at 104 bytes per object and 32 bytes per array.
+This change saved 6,912 tracked bytes in the repeated host tests.
+In a separate 21-round comparison before and after the slot change, the
+exception workload's JIT median fell from 3.620 to 3.302 ms. The later
+build ran faster in 20 rounds. The preceding XJB6 build measured 3.054 ms
+in this comparison.
+
+The compact standalone runtime grew from 101,128 bytes at `f997238` to
+118,024 bytes at XJB6 and 151,256 bytes now. Its `__text` measured 68,612,
+91,312 and 118,080 bytes respectively. Linking the [RegExp backend](../include/xjs_regex.h)
+brings the current executable to 236,312 bytes with 152,784 bytes of native
+instructions. Only the standalone runtime sets `XJS_RUNTIME_ONLY`. The CLI
+and C library retain JIT dispatch and embedding hooks.
+
+RegExp objects own their compiled programs. Runtime compilation and matching
+charge the VM allocator for programs and scratch space. The adapter tracks
+temporary blocks during each call. If an allocation fails during pattern
+compilation it stops emission, releases the blocks and propagates the VM's
+allocation failure. The host tests cover a 1 MiB budget and inject failures
+at 35 allocation or resize positions. The allocator returns to zero live
+blocks on VM destruction.
+
 ## Verification
 
-- The 15 scripts matched QuickJS and Node/V8 output. The CLI with JIT enabled and disabled, the bytecode-only runtime, and the hot-path tests were also checked against QuickJS.
-- The CLI self-tests, C host tests, standard library tests and 15 scripts ran with AddressSanitizer and UndefinedBehaviorSanitizer. Compiler sanitizers check generated C and host code. They do not instrument the JIT's machine instructions.
-- The ARM32 entry points passed CX translation and host C compilation. ARM32 execution and device memory use remain unmeasured.
+- [166 scripts](../tests/semantics.py) passed 664 XJS checks across the CLI, interpreter, C host with the standard library and compile/runtime path. [22 RegExp cases](../tests/regexp.py) passed another 88 checks with libregexp enabled. Node and QuickJS matched all 188 expectations.
+- [58 module graphs](../tests/modules.py) passed 224 XJS checks, including rejection, pending evaluation and running bytecode after hiding the source tree. Node matched all 58 expectations. QuickJS matched the 55 enabled cases. The runner lists the three exceptions. Test262 coverage remains unmeasured.
+- The compact build passed the script and module suites. Both builds read XJB3 through XJB7 fixtures with the CLI and standalone runtime. All four readers matched all 15 benchmark results for bundles from four compiler versions. Older readers rejected unsupported headers. Upgrade readers first and recompile to pick up compiler fixes.
+- The CLI self-tests, C11 and standard library tests, all 976 XJS checks and 15 benchmark scripts passed with AddressSanitizer and UndefinedBehaviorSanitizer. The sanitizers cover generated C and host code. They cannot instrument native instructions emitted by the JIT.
+- The ARM32 CLI and library entry points passed CX translation and host C compilation. With JIT disabled, the CLI produced byte-for-byte identical bundles to the compact ARM64 CLI for 120 scripts and modules, rejected six invalid scripts and read all 60 benchmark bundles. This checks the entry point on the M4. ARM32 execution and device memory use remain unmeasured.
+
+### Checking the ARM32 CLI on the host
+
+Run the [compact build](../README.md#building-and-verifying) first. Use
+`--no-jit` on the host so that the entry point never runs ARM32 instructions.
+
+```bash
+d=build/arm32-check
+mkdir -p "$d"
+../../cxc/build/cxc2 emit-c src/main_arm32.cx --root src -o "$d/arm32.c"
+clang -O1 -fwrapv -DNDEBUG -Wno-parentheses-equality -Iinclude -Isrc -I../../cxc0/runtime \
+    "$d/arm32.c" -o "$d/arm32-host" -lm -lpthread
+"$d/arm32-host" --no-jit compile tests/esm/app.mjs "$d/entry.xjb"
+cmp "$d/entry.xjb" build/app.xjb
+"$d/arm32-host" --no-jit run-bc build/app.xjb
+build/xjs-rt "$d/entry.xjb"
+```
 
 ## Linked C host size
 

@@ -13,6 +13,8 @@
 //   0xFFFF -> PROMISE (IsolateHeap Promise handle)
 
 extern "C" include "math.h";
+extern "C" include "stdio.h";
+extern "C" include "stdlib.h";
 extern "C" include "string.h";
 
 pub type JsVal = u64;
@@ -36,10 +38,16 @@ pub let JsVal JS_FALSE      = 0xFFF9000000000002ull;
 pub let JsVal JS_TRUE       = 0xFFF9000000000003ull;
 pub let JsVal JS_EXCEPTION_V= 0xFFF9000000000004ull;
 pub let JsVal JS_UNINIT_V   = 0xFFF9000000000005ull;
+pub let JsVal JS_HOLE_V     = 0xFFF9000000000006ull; // internal to JsArray storage
 
 pub let u32 PRIM_SYMBOL_BIT = 0x80000000u;
 pub let u32 PRIM_BIGINT_BIT = 0x40000000u;
 pub let u32 PRIM_ID_MASK    = 0x3FFFFFFFu;
+// BigInt uses a sign bit and either a small magnitude or a pool index.
+pub let JsVal JS_BIGINT_ZERO = 0xFFF9000040000000ull;
+pub let u32 BIG_SIGN_BIT = 0x20000000u;
+pub let u32 BIG_DIGITS_BIT = 0x10000000u;
+pub let u32 BIG_MAG_MASK = 0x0FFFFFFFu;
 
 pub let u32 STR_SHARED_BIT   = 0x80000000u;
 pub let u32 FUNC_NATIVE_BIT       = 0x80000000u;
@@ -48,6 +56,7 @@ pub let u32 FUNC_CLASS_BIT        = 0x20000000u;
 pub let u32 FUNC_RESOLVER_BIT     = 0x10000000u;
 pub let u32 FUNC_RESOLVER_REJ_BIT = 0x08000000u;
 pub let u32 FUNC_RESOLVER_ID_MASK = 0x07FFFFFFu;
+pub let u32 FUNC_REACTION_BIT     = 0x04000000u; // Resolving pair for one thenable adoption.
 pub let u32 FUNC_KIND_MASK        = 0xF0000000u;
 
 pub let u8 TYPED_UINT8   = 0;
@@ -63,6 +72,52 @@ pub let u8 TYPED_BIGINT64 = 9;
 pub let u8 TYPED_BIGUINT64 = 10;
 pub let u8 TYPED_DATAVIEW = 11;
 pub let u8 TYPED_ARRAYBUF = 12;
+
+// Numeric stringification for JSON, property keys and ToString. Retain
+// round-trip precision and use fixed notation in the JS range [1e-6, 1e21).
+// The caller provides at least 32 bytes including the trailing NUL.
+pub fn js_number_text(char* out, f64 d) -> u32 {
+    if d != d { memcpy(out, "NaN", 4); return 3; }
+    if d == 0.0 { memcpy(out, "0", 2); return 1; }
+    if d > 1.7976931348623157e308 { memcpy(out, "Infinity", 9); return 8; }
+    if d < -1.7976931348623157e308 { memcpy(out, "-Infinity", 10); return 9; }
+    char[32] tmp;
+    i32 n = 0;
+    if fabs(d) < 2.2250738585072014e-308 {
+        // Adjacent subnormals can differ in the first significant digit.
+        for (i32 digits = 1; digits <= 17; digits++) {
+            n = snprintf(&tmp[0], 32, "%.*g", digits, d);
+            if strtod(&tmp[0], null) == d { break; }
+        }
+    } else { n = snprintf(&tmp[0], 32, "%.15g", d); }
+    if strtod(&tmp[0], null) != d {
+        n = snprintf(&tmp[0], 32, "%.16g", d);
+        if strtod(&tmp[0], null) != d { n = snprintf(&tmp[0], 32, "%.17g", d); }
+    }
+    i32 e = 0;
+    while e < n && tmp[e] != 'e' { e += 1; }
+    if e == n { memcpy(out, &tmp[0], (n + 1) as <usize>); return n as <u32>; }
+    i32 exp = atoi(&tmp[e+1]);
+    if exp < -6 || exp >= 21 {
+        memcpy(out, &tmp[0], e as <usize>);
+        return (e + snprintf(&out[e], (32 - e) as <usize>, "e%+d", exp)) as <u32>;
+    }
+    i32 pos = 0;
+    if d < 0.0 { out[0] = '-'; pos = 1; }
+    i32 digits = 0;
+    if exp < 0 {
+        out[pos] = '0'; out[pos+1] = '.'; pos += 2;
+        while exp < -1 { out[pos] = '0'; pos += 1; exp += 1; }
+    }
+    for (i32 i = d < 0.0 ? 1 : 0; i < e; i++) {
+        if tmp[i] == '.' { continue; }
+        if exp >= 0 && digits == exp + 1 { out[pos] = '.'; pos += 1; }
+        out[pos] = tmp[i]; pos += 1; digits += 1;
+    }
+    while digits <= exp { out[pos] = '0'; pos += 1; digits += 1; }
+    out[pos] = 0 as <char>;
+    return pos as <u32>;
+}
 
 pub fn val_i32(i32 n) -> JsVal {
     return VAL_TAG_INT32 | ((n as <u32>) as <u64>);
@@ -160,7 +215,15 @@ pub fn val_is_symbol(JsVal v) -> bool {
 }
 
 pub fn val_is_bigint(JsVal v) -> bool {
-    return (v & VAL_TAG_MASK) == VAL_TAG_PRIM && ((val_as_u32(v) & PRIM_BIGINT_BIT) != 0);
+    return (v & 0xFFFF0000C0000000ull) == JS_BIGINT_ZERO;
+}
+
+pub fn val_is_heap_bigint(JsVal v) -> bool {
+    return (v & 0xFFFF0000D0000000ull) == 0xFFF9000050000000ull;
+}
+
+pub fn val_big_negate(JsVal v) -> JsVal {
+    return v == JS_BIGINT_ZERO ? v : v ^ (BIG_SIGN_BIT as <u64>);
 }
 
 pub fn val_symbol_id(JsVal v) -> u32 {
@@ -256,7 +319,11 @@ pub fn val_to_i32(JsVal v) -> i32 {
     }
     if val_is_f64(v) {
         f64 d = val_as_f64(v);
-        if d != d || d == 0.0 { return 0; }
+        // Every finite double of magnitude >= 2^84 is a multiple of 2^32.
+        // Keep the cast defined for NaN, infinity and very large Numbers.
+        u64 mag = v & 0x7FFFFFFFFFFFFFFFull;
+        if mag >= 0x4530000000000000ull { return 0; }
+        if mag >= 0x43E0000000000000ull { d = fmod(d, 4294967296.0); }
         i64 i64v = d as <i64>;
         return (i64v as <u32>) as <i32>;
     }
@@ -268,7 +335,7 @@ pub fn val_truthy(JsVal v) -> bool {
     if val_is_i32(v) {
         return val_as_i32(v) != 0;
     }
-    if v == JS_FALSE || v == JS_NULL || v == JS_UNDEFINED {
+    if v == JS_FALSE || v == JS_NULL || v == JS_UNDEFINED || v == JS_BIGINT_ZERO {
         return false;
     }
     if v == JS_TRUE {

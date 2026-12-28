@@ -41,7 +41,8 @@ fn main(i32 argc, char** argv) -> i32 {
         return 0;
     }
     const char* cmd = argv[argi];
-    if (strcmp(cmd, "run") == 0 || strcmp(cmd, "bench-file") == 0) && argi + 1 < argc {
+    bool compile_file = strcmp(cmd, "compile") == 0 && argi + 2 < argc;
+    if (compile_file || strcmp(cmd, "run") == 0 || strcmp(cmd, "bench-file") == 0) && argi + 1 < argc {
         bool show_time = (strcmp(cmd, "bench-file") == 0);
         const char* path = argv[argi + 1];
         u32 len = 0;
@@ -69,6 +70,16 @@ fn main(i32 argc, char** argv) -> i32 {
                 }
             }
             defer m.destroy();
+            if compile_file {
+                const char* output = argv[argi + 2];
+                if !xjb_save(&m, output) {
+                    printf("Cannot save bytecode %s\n", output);
+                    return 1;
+                }
+                printf("Compiled %s -> %s (%zu bytes module, %u insns, %u ICs)\n",
+                       path, output, m.byte_footprint(), m.code_len, m.ic_total);
+                return 0;
+            }
             VmIsolate iso;
             iso.init(&m);
             defer iso.destroy();
@@ -77,25 +88,33 @@ fn main(i32 argc, char** argv) -> i32 {
             }
             u64 t0 = now_ns();
             _ = iso.run();
-            _ = iso.drain_microtasks();
+            i32 status = iso.finish_script();
             u64 t1 = now_ns();
             if show_time {
                 printf("XJS_EXEC_MS=%.3f\n", ((t1 - t0) as <f64>) / 1e6);
             }
-            return 0;
+            return status;
         }
         printf("Cannot open %s\n", path);
         return 1;
     }
-    if strcmp(cmd, "eval") == 0 && argi + 1 < argc {
-        str code = str_from_cstr(argv[argi + 1]);
+    bool run_bytecode = strcmp(cmd, "run-bc") == 0;
+    if (run_bytecode || strcmp(cmd, "eval") == 0) && argi + 1 < argc {
         SharedModule m;
-        m.init();
-        Compiler c;
-        if !c.compile(&m, code.ptr as <const u8*>, code.len as <u32>) {
-            printf("Compile error: %s\n", &c.err_msg[0]);
-            m.destroy();
-            return 1;
+        if run_bytecode {
+            if !xjb_load(&m, argv[argi + 1]) {
+                printf("Cannot load bytecode %s\n", argv[argi + 1]);
+                return 1;
+            }
+        } else {
+            str code = str_from_cstr(argv[argi + 1]);
+            m.init();
+            Compiler c;
+            if !c.compile(&m, code.ptr as <const u8*>, code.len as <u32>) {
+                printf("Compile error: %s\n", &c.err_msg[0]);
+                m.destroy();
+                return 1;
+            }
         }
         defer m.destroy();
         VmIsolate iso;
@@ -105,7 +124,8 @@ fn main(i32 argc, char** argv) -> i32 {
             iso.attach_jit(jit_arm32_create(), jit_arm32_dispatch, jit_arm32_destroy);
         }
         JsVal r = iso.run();
-        _ = iso.drain_microtasks();
+        i32 status = iso.finish_script();
+        if status != 0 { return status; }
         if r != JS_UNDEFINED { iso.print_val(r); }
         return 0;
     }

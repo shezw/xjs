@@ -3,9 +3,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-XJS="$ROOT/build/xjs"
-XJS_SZ="$ROOT/build/xjs_sz"
-XJS_RT="$ROOT/build/xjs-rt"
+BUILD_DIR="${XJS_BUILD_DIR:-$ROOT/build}"
+XJS="$BUILD_DIR/xjs"
+XJS_SZ="$BUILD_DIR/xjs_sz"
+XJS_RT="$BUILD_DIR/xjs-rt"
 QJS="$ROOT/bench/quickjs/qjs"
 CASES_DIR="$ROOT/bench/cases"
 
@@ -19,10 +20,15 @@ if [[ ! -x "$QJS" ]]; then
 fi
 
 python3 - "$XJS" "$XJS_SZ" "$XJS_RT" "$QJS" "$CASES_DIR" <<'PY'
-import glob, os, re, subprocess, sys, time
+import glob, os, re, subprocess, sys, tempfile, time
+from pathlib import Path
 
 xjs, xjs_sz, xjs_rt, qjs, cases_dir = sys.argv[1:6]
 cases = sorted(glob.glob(os.path.join(cases_dir, "*.js")))
+if not cases:
+    sys.exit("No benchmark scripts found")
+scratch = tempfile.TemporaryDirectory(prefix="xjs-compare-")
+wrappers = Path(scratch.name)
 
 def mach_text_bytes(path):
     try:
@@ -47,7 +53,7 @@ def run_timed(cmd, runs=3):
 
 def run_xjs_internal(path, runs=3):
     best_ms = 1e18
-    val = ""
+    val = None
     for _ in range(runs):
         p = subprocess.run([xjs, "bench-file", path], check=True, capture_output=True, text=True)
         lines = [ln.strip() for ln in p.stdout.strip().splitlines() if ln.strip()]
@@ -56,11 +62,14 @@ def run_xjs_internal(path, runs=3):
         ms = float(ms_line[0].split("=")[1])
         if ms < best_ms:
             best_ms = ms
-        val = "\n".join(val_lines)
+        current = "\n".join(val_lines)
+        if val is not None and current != val:
+            sys.exit(f"Output changed between runs of {p.args}")
+        val = current
     return best_ms, val
 
 def run_engine_wrapped(engine_cmd, js_path, engine_kind, runs=3):
-    src = open(js_path).read()
+    src = Path(js_path).read_text(encoding="utf-8")
     is_async = "const __done =" in src
     if engine_kind == "qjs":
         # QuickJS built-in std/os high-res timer
@@ -72,8 +81,8 @@ const __t0 = os.now();
 {tail}const __t1 = os.now();
 console.log("ENGINE_MS=" + (__t1 - __t0));
 """
-        tmp = "/tmp/xjs_cmp_qjs.mjs"
-        open(tmp, "w").write(wrapper)
+        tmp = wrappers / "qjs.mjs"
+        tmp.write_text(wrapper, encoding="utf-8")
         cmd = [qjs, "--module", tmp]
     else:
         if is_async:
@@ -94,12 +103,12 @@ const __t0 = performance.now();
 const __t1 = performance.now();
 console.log("ENGINE_MS=" + (__t1 - __t0).toFixed(3));
 """
-        tmp = "/tmp/xjs_cmp_node.cjs"
-        open(tmp, "w").write(wrapper)
+        tmp = wrappers / "node.cjs"
+        tmp.write_text(wrapper, encoding="utf-8")
         cmd = engine_cmd + [tmp]
 
     best_ms = 1e18
-    val = ""
+    val = None
     for _ in range(runs):
         p = subprocess.run(cmd, check=True, capture_output=True, text=True)
         lines = [ln.strip() for ln in p.stdout.strip().splitlines() if ln.strip()]
@@ -108,29 +117,32 @@ console.log("ENGINE_MS=" + (__t1 - __t0).toFixed(3));
         ms = float(ms_line[0].split("=")[1])
         if ms < best_ms:
             best_ms = ms
-        val = "\n".join(val_lines)
+        current = "\n".join(val_lines)
+        if val is not None and current != val:
+            sys.exit(f"Output changed between runs of {p.args}")
+        val = current
     return best_ms, val
 
 print("=" * 104)
-print(" [1] Binary Footprint Comparison (macOS arm64, stripped / --release --size)")
+print(" [1] Binary Footprint Comparison (file and Mach-O __text sizes)")
 print("=" * 104)
 qjs_lib = os.path.join(os.path.dirname(qjs), "libquickjs.a")
 qjs_core_o = os.path.join(os.path.dirname(qjs), ".obj", "quickjs.o")
 for label, path in [
-    ("xjs-rt (AOT VM only, no parser)", xjs_rt),
-    ("xjs_sz (Full: compiler + VM + MC)", xjs_sz),
+    ("xjs-rt (bytecode interpreter)", xjs_rt),
+    ("xjs_sz (compiler, VM and JIT)", xjs_sz),
     ("qjs    (QuickJS official binary)", qjs),
 ]:
     fsz = os.path.getsize(path)
     tsz = mach_text_bytes(path)
-    print(f"  {label:<36} | file = {fsz:>9,} B ({fsz/1024:>6.1f} KB) | __text = {tsz:>8,} B ({tsz/1024:>5.1f} KB)")
+    print(f"  {label:<36} | file = {fsz:>9,} B ({fsz/1024:>6.1f} KiB) | __text = {tsz:>8,} B ({tsz/1024:>5.1f} KiB)")
 if os.path.exists(qjs_core_o):
     csz = os.path.getsize(qjs_core_o)
     ctsz = mach_text_bytes(qjs_core_o)
-    print(f"  {'quickjs.o (core only, no Intl/lib)':<36} | file = {csz:>9,} B ({csz/1024:>6.1f} KB) | __text = {ctsz:>8,} B ({ctsz/1024:>5.1f} KB)")
+    print(f"  {'quickjs.o (core only, no Intl/lib)':<36} | file = {csz:>9,} B ({csz/1024:>6.1f} KiB) | __text = {ctsz:>8,} B ({ctsz/1024:>5.1f} KiB)")
 if os.path.exists(qjs_lib):
     lsz = os.path.getsize(qjs_lib)
-    print(f"  {'libquickjs.a (static archive)':<36} | file = {lsz:>9,} B ({lsz/1024:>6.1f} KB)")
+    print(f"  {'libquickjs.a (static archive)':<36} | file = {lsz:>9,} B ({lsz/1024:>6.1f} KiB)")
 
 print("\n" + "=" * 104)
 print(" [2] Same-Machine Execution & Exact Output Verification (best of 3 runs, internal VM timer)")
@@ -157,5 +169,5 @@ for c in cases:
 
 if not all_ok:
     sys.exit(1)
-print("\n[Verification] All benchmark outputs match bit-for-bit across XJS, QuickJS, and Node/V8!")
+print("\n[Verification] All benchmark outputs match across XJS, QuickJS, and Node/V8!")
 PY
