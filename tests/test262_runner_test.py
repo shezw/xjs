@@ -146,6 +146,35 @@ class HostTests(unittest.TestCase):
         rows = self.check_results({"pass": 9}, 0, "--no-jit")
         self.assertFalse(any("_FIXTURE" in r["path"] for r in rows))
 
+    def test_file_imports(self):
+        (self.test / "data_FIXTURE.js").write_text(
+            "export let n=1;export function inc(){n++;}")
+        self.add("computed.js", "async", """
+            const path='./data_FIXTURE.js';
+            Promise.all([import(path),import('././data_FIXTURE.js')]).then(([a,b])=>{
+                a.inc();
+                if (a!==b || b.n!==2 || Reflect.set(b,'n',3)) throw 1;
+                $DONE();
+            });
+        """)
+        self.add("eval.js", "async", """
+            eval("import('./data_FIXTURE.js')").then(m=>{if(m.n===1) $DONE();});
+        """)
+        self.add("namespace.js", "module", """
+            import * as ns from './data_FIXTURE.js';
+            if (Object.getPrototypeOf(ns)!==null ||
+                Object.prototype.toString.call(ns)!=='[object Module]') throw 1;
+            if (Reflect.set(ns,'n',2) || Reflect.set(ns,'missing',1)) throw 2;
+            if (!Reflect.defineProperty(ns,'n',{value:1})) throw 3;
+        """)
+        self.add("missing.js", "async", """
+            import('./absent.js').catch(e=>{if(e instanceof TypeError) $DONE();});
+        """)
+        self.add("not-a-module.js", "noStrict", "import './data_FIXTURE.js';",
+                 "negative: {phase: parse, type: SyntaxError}")
+        for args in ((), ("--no-jit",)):
+            self.check_results({"pass": 8}, 0, *args)
+
     def test_false_positives(self):
         wrong = "negative: {phase: runtime, type: TypeError}"
         self.add("string.js", "noStrict", "throw 'TypeError';", wrong)

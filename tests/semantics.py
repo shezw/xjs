@@ -1507,6 +1507,41 @@ CASES = {
         }
     """, "true true true\nTypeError\nTypeError\nTypeError\nTypeError"),
     "uncaught-mixed": ("1n+1;", ("uncaught", "TypeError")),
+    "function-declaration-binding": ("""
+        function outer() {
+            function declared(){return declared;}
+            let saved=declared;
+            declared=7;
+            console.log(saved(),declared);
+        }
+        outer();
+    """, "7 7"),
+    "function-expression-binding": ("""
+        const f=function inner() {
+            console.log(inner=1,inner===f);
+            return ()=>inner=3;
+        };
+        const strict=function name() {
+            'use strict';
+            try { name=9; } catch(e) { console.log(e.name,name===strict); }
+        };
+        console.log(f()());
+        strict();
+    """, "1 true\n3\nTypeError true"),
+    "invalid-strict-name": ("function eval(){'use strict';}", None),
+    "invalid-strict-binding": ("'use strict';var public;", None),
+    "invalid-duplicate-label": ("label: {label: break label;}", None),
+    "strict-async-name": ("'use strict';async function await(){} console.log(typeof await);", "function"),
+    "delete-unary-expression": ("""
+        let calls=0;
+        const o={x:3};
+        console.log(delete void (calls++,o.x),delete !o.x,calls,o.x);
+    """, "true true 1 3"),
+    "invalid-new-target-value": ("""
+        for (const v of [null,undefined,1,'a',false]) {
+            try { new v(); } catch(e) { console.log(e.name); }
+        }
+    """, "TypeError\nTypeError\nTypeError\nTypeError\nTypeError"),
     "uncaught-const": ("const x=1;x=2;", ("uncaught", "TypeError")),
     "uncaught-tdz": ("{typeof x;let x;}", ("uncaught", "ReferenceError")),
     "uncaught-strict": ("'use strict';absent=1;", ("uncaught", "ReferenceError")),

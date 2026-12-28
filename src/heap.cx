@@ -60,6 +60,7 @@ pub let u8 OBJ_KIND_INDEX_ITER = 14;
 pub let u8 OBJ_KIND_BOXED_STRING = 15;
 pub let u8 OBJ_KIND_BOXED_PRIMITIVE = 16;
 pub let u8 OBJ_KIND_REVOKER = 17;
+pub let u8 OBJ_KIND_NAMESPACE = 18;
 
 pub let u8 PROP_WRITABLE     = 1;
 pub let u8 PROP_ENUMERABLE   = 2;
@@ -2576,7 +2577,8 @@ pub struct IsolateHeap {
                 self.resolve_atom(m, atom, &p, &len);
                 if p == null { continue; }
                 at = strings;
-                u32 idx = array_index(p as <const u8*>, len);
+                // A namespace is inserted in UTF-16 order, including index names.
+                u32 idx = self.objs[oid].special_kind == OBJ_KIND_NAMESPACE ? 0xFFFFFFFFu : array_index(p as <const u8*>, len);
                 if idx != 0xFFFFFFFFu {
                     u32 lo = 0; u32 hi = indexes;
                     while lo < hi {

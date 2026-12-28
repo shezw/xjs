@@ -1142,6 +1142,7 @@ pub struct JitState {
                     a.patch_b(j_gdone, a.len);
 
                 case OP_NEW_OBJ:
+                    if rb != 0 { a.emit_bail(rel); continue; }
                     a.ldr_x(0, 28, self.off_env_heap);
                     a.ldr_x(9, 28, self.off_env_new_obj);
                     a.stp_pre(29, 30, -2);

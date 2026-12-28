@@ -18,21 +18,30 @@ extern "C" include "string.h";
 import capi;
 import module_loader;
 
-pub fn test262_module(XjsVm* handle, const char* path, bool check_only) -> i32 {
+pub fn test262_entry(XjsVm* handle, const char* path, bool check_only, const char*? script, u32 len) -> i32 {
     XjsVmImpl* vm = (handle as <void*>) as <XjsVmImpl*>;
     ModuleLoader loader;
+    defer loader.destroy();
+    loader.runtime_lookup = true;
     loader.regexp_driver = vm->iso.regexp_driver;
-    if !loader.compile_entry(&vm->mod, path) {
+    if let src = script {
+        if !loader.needs_loader(path, src as <const u8*>, len, true) {
+            return xjs_eval(handle, src, len as <usize>, null);
+        }
+    }
+    if !loader.compile_entry(&vm->mod, path, script as <const u8*?>, len) {
         memcpy(&vm->last_err[0], &loader.err_msg[0], 256);
         return loader.resolution_error ? 6 : 1;
     }
     if check_only { return 0; }
     vm->iso.sync_module(&vm->mod);
     if vm->iso.heap.mem.oom { return 3; }
+    loader.attach(&vm->iso);
+    defer loader.detach();
     _ = vm->iso.run();
     if vm->iso.heap.mem.oom { return 3; }
     if vm->iso.has_exception { return 2; }
     if vm->iso.module_pending { return 13; }
     if vm->iso.has_error { return 5; }
-    return 0;
+    return xjs_drain_microtasks(handle);
 }

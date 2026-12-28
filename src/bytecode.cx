@@ -43,7 +43,7 @@ pub let u8 OP_JMP_FALSE     = 23;  // if !truthy(R[A]) pc += sBx
 pub let u8 OP_JMP_TRUE      = 24;  // if truthy(R[A])  pc += sBx
 pub let u8 OP_FOR_LT_INC    = 25;  // R[A] += 1; if R[A] < R[A+1] pc += sBx
 
-pub let u8 OP_NEW_OBJ       = 26;  // R[A] = new Object()
+pub let u8 OP_NEW_OBJ       = 26;  // R[A] = new Object(), B=1 for a module namespace
 pub let u8 OP_GET_PROP      = 27;  // R[A] = R[B].prop[ic=C] (Own + Prototype Monomorphic IC!)
 pub let u8 OP_SET_PROP      = 28;  // R[A].prop[ic=C] = R[B] (Monomorphic IC!)
 

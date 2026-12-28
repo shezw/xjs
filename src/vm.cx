@@ -600,16 +600,7 @@ pub struct VmIsolate {
         const u8*? bp = null; u32 blen = 0;
         self.get_str_slice(a, &ap, &alen);
         self.get_str_slice(b, &bp, &blen);
-        Utf16Cursor ac; Utf16Cursor bc;
-        ac.init(ap as <const u8*>, alen);
-        bc.init(bp as <const u8*>, blen);
-        while true {
-            u32 x = ac.next(); u32 y = bc.next();
-            if x == UTF_END { return y == UTF_END ? 0 : -1; }
-            if y == UTF_END { return 1; }
-            if x != y { return x < y ? -1 : 1; }
-        }
-        return 0;
+        return utf16_compare(ap as <const u8*>, alen, bp as <const u8*>, blen);
     }
 
     pub fn to_bigint(JsVal v, bool literal) -> JsVal {
@@ -907,6 +898,9 @@ pub struct VmIsolate {
     // Inherited keys and Proxy [[HasProperty]] are observable. Do not
     // call getters here or convert a user-supplied property key twice.
     fn has_property(JsVal obj, u32 atom) -> bool {
+        // [[HasProperty]] examines the export list without reading a
+        // possibly uninitialized binding, unlike [[GetOwnProperty]].
+        if self.module_namespace(obj) { return self.heap.obj_has_own_prop(val_as_u32(obj), atom); }
         if self.is_proxy(obj) { return self.proxy_test(obj, atom, false); }
         if val_is_obj(obj) {
             u32 cur = val_as_u32(obj);
@@ -1920,7 +1914,15 @@ pub struct VmIsolate {
 
     // Array elements live outside their ordinary property object. Use the
     // same integrity state for both stores without a descriptor per index.
+    fn module_namespace(JsVal obj) -> bool {
+        return val_is_obj(obj) && self.heap.objs[val_as_u32(obj)].special_kind == OBJ_KIND_NAMESPACE &&
+               self.heap.objs[val_as_u32(obj)].frozen != 0;
+    }
+
     pub fn restrict_object(JsVal obj, bool freeze) {
+        if freeze && self.module_namespace(obj) && !self.is_frozen(obj) {
+            self.throw_type_error("Cannot freeze module exports"); return;
+        }
         if val_is_typed(obj) && freeze && self.heap.typeds[val_as_u32(obj)].kind < TYPED_DATAVIEW &&
            self.heap.typeds[val_as_u32(obj)].len > 0 {
             self.throw_type_error("Cannot freeze typed array elements"); return;
@@ -1950,7 +1952,10 @@ pub struct VmIsolate {
         if !self.object_like(obj) { return true; }
         u32 oid = self.property_object(obj, false);
         if oid >= self.heap.objs_len { return false; }
-        if self.heap.objs[oid].frozen != 0 { return true; }
+        if self.heap.objs[oid].frozen != 0 {
+            // The only own key of an empty namespace is @@toStringTag.
+            return !self.module_namespace(obj) || self.heap.shapes[self.heap.objs[oid].shape_id].prop_count <= 1;
+        }
         if self.is_extensible(obj) { return false; }
         JsVal keys = self.own_property_names(obj, NATIVE_OWN_KEYS);
         if self.has_exception || self.heap.mem.oom { return false; }
@@ -2189,6 +2194,7 @@ pub struct VmIsolate {
                     break;
                 }
             }
+            if self.module_namespace(cur) { return false; }
             if self.is_proxy(cur) { return self.proxy_set(cur, atom, value, receiver); }
             u32 oid = self.property_object(cur, false);
             if self.read_own_descriptor(cur, oid, atom, &desc, &previous) {
@@ -2903,6 +2909,16 @@ pub struct VmIsolate {
             }
         }
         if let d = self.heap.obj_find_desc(oid, atom) { *attr = *d; }
+        // Keep the getter as the live cell internally. Reflection sees
+        // a writable, non-configurable data property at its current value.
+        if (attr->flags & PROP_ACCESSOR) != 0 && self.module_namespace(obj) {
+            JsVal dummy = JS_UNDEFINED;
+            *value = self.call_value_at(attr->getter, obj, &dummy, 0, self.reg_sp + 8);
+            attr->flags = PROP_ENUMERABLE | PROP_WRITABLE;
+            attr->getter = JS_UNDEFINED;
+            attr->setter = JS_UNDEFINED;
+            return !self.has_exception;
+        }
         if (attr->flags & PROP_ACCESSOR) == 0 { *value = self.heap.obj_get_prop_no_ic(oid, atom); }
         if self.heap.objs[oid].frozen != 0 { attr->flags &= ~(PROP_WRITABLE | PROP_CONFIGURABLE); }
         return true;
@@ -3016,6 +3032,16 @@ pub struct VmIsolate {
         JsPropDesc attr;
         JsVal prior = JS_UNDEFINED;
         bool exists = self.read_own_descriptor(obj, oid, atom, &attr, &prior);
+        if self.has_exception { return JS_UNDEFINED; }
+        if self.module_namespace(obj) && (atom & ATOM_SYM_BIT) == 0 {
+            bool unchanged = exists && !accessor &&
+                ((present & 1u) == 0 || self.truthy(v[0])) &&
+                ((present & 2u) == 0 || !self.truthy(v[1])) &&
+                ((present & 4u) == 0 || self.same_value(v[2], prior)) &&
+                ((present & 8u) == 0 || self.truthy(v[3]));
+            if !unchanged && !reflect { self.throw_type_error("Cannot redefine module export"); }
+            return reflect ? val_bool(unchanged) : obj;
+        }
         u8 old = exists ? attr.flags : 0;
         JsVal old_get = attr.getter;
         JsVal old_set = attr.setter;
@@ -6793,7 +6819,15 @@ pub struct VmIsolate {
         self.heap.own_keys(self.mod as <const SharedModule*>, oid, non_enum, symbols, &keys);
         defer keys.release(&self.heap.mem);
         for (u32 i = 0; i < keys.count && !self.heap.mem.oom; i++) {
-            self.heap.arr_push(out_id, self.key_atom_to_val(self.heap.shapes[keys.ids[i]].atom_id));
+            u32 atom = self.heap.shapes[keys.ids[i]].atom_id;
+            if !non_enum && self.heap.objs[oid].special_kind == OBJ_KIND_NAMESPACE {
+                JsPropDesc attr; JsVal data = JS_UNDEFINED;
+                self.heap.pin_val(val_arr(out_id));
+                _ = self.read_own_descriptor(val_obj(oid), oid, atom, &attr, &data);
+                self.heap.unpin_val(val_arr(out_id));
+                if self.has_exception { return; }
+            }
+            self.heap.arr_push(out_id, self.key_atom_to_val(atom));
         }
     }
 
@@ -6823,6 +6857,10 @@ pub struct VmIsolate {
     pub fn has_own(JsVal obj, JsVal key) -> bool {
         u32 ka = self.property_key(key);
         if self.has_exception || self.heap.mem.oom { return false; }
+        if self.module_namespace(obj) {
+            JsPropDesc attr; JsVal data = JS_UNDEFINED;
+            return self.read_own_descriptor(obj, val_as_u32(obj), ka, &attr, &data);
+        }
         if self.is_proxy(obj) {
             JsPropDesc attr; JsVal data = JS_UNDEFINED;
             return self.proxy_descriptor(obj, ka, &attr, &data);
@@ -7542,7 +7580,9 @@ pub struct VmIsolate {
                     }
 
                 case OP_NEW_OBJ:
-                    R[a] = val_obj(self.heap.new_object());
+                    u32 oid = self.heap.new_object();
+                    if dec_b(ins) == 1 && !self.heap.mem.oom { self.heap.objs[oid].special_kind = OBJ_KIND_NAMESPACE; }
+                    R[a] = val_obj(oid);
 
                 case OP_EQ:
                     R[a] = val_bool(self.val_equals(R[(ins >> 16) & 0xFFu], R[(ins >> 24) & 0xFFu]));
@@ -7750,10 +7790,8 @@ pub struct VmIsolate {
                             if (m->protos[cur_proto].flags & FN_FLAG_HAS_REST) != 0 { self.pack_rest_args(R, m->protos[cur_proto].arity, argc); }
                             pc = m->protos[cur_proto].code_off;
                         }
-                    } else if val_is_obj(cv) {
-                        R[a] = self.construct_value_at(cv, &R[(a as <u32>) + 1], argc, base + (a as <u32>) + (argc as <u32>) + 4);
                     } else {
-                        R[a] = JS_UNDEFINED;
+                        R[a] = self.construct_value_at(cv, &R[(a as <u32>) + 1], argc, base + (a as <u32>) + (argc as <u32>) + 4);
                     }
 
                 case OP_SUPER_CALL, OP_SUPER_APPLY:

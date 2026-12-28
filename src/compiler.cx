@@ -171,6 +171,7 @@ pub struct ModuleScope {
     ModuleBinding*? bindings = null;
     u32 count = 0;
     u32 brace_pos = 0;
+    u32 namespace_pos = 0xFFFFFFFFu;
     u32 body_pos = 0;
     u32 proto = 0xFFFFFFFFu;
     bool top_await = false;
@@ -227,6 +228,7 @@ let u8 STMT_LIST = 0;
 let u8 STMT_SINGLE = 1;
 let u8 STMT_BRANCH = 2;
 let u8 STMT_LABEL = 3;
+let u8 BIND_FUNCTION_NAME = 8;
 
 struct LoopCtx {
     u8            handler_depth = 0;
@@ -462,6 +464,9 @@ pub struct Compiler {
     SharedModule*? mod = null;
     ModuleScope*?  modules = null;
     u32            module_count = 0;
+    // A script with dynamic imports follows the bundled module factory.
+    // Directives, await and top-level bindings still follow the Script goal.
+    u32            script_start = 0xFFFFFFFFu;
     ModuleScope*?  export_names = null; // Collector for export declaration patterns
 
     ScopeSlot[64]  scopes;
@@ -587,11 +592,15 @@ pub struct Compiler {
         }
     }
 
+    fn in_module_code() -> bool {
+        return self.module_count != 0 && self.pos < self.script_start;
+    }
+
     fn is_ident_start(u8 c) -> bool {
         return (c >= 'a' as <u8> && c <= 'z' as <u8>)
             || (c >= 'A' as <u8> && c <= 'Z' as <u8>)
             || c == '_' as <u8> || c == '$' as <u8> || c >= 0x80u
-            || (c == '@' as <u8> && self.module_count != 0); // Internal bundle names only
+            || (c == '@' as <u8> && self.in_module_code()); // Internal bundle names only
     }
 
     fn is_ident_part(u8 c) -> bool {
@@ -705,7 +714,7 @@ pub struct Compiler {
         if self.sp >= 0 {
             if (strict || self.fs()->strict) && strstr(" implements interface let package private protected public static yield ", &word[0]) != null { return true; }
             if self.fs()->is_generator && strstr(" yield ", &word[0]) != null { return true; }
-            if (self.fs()->is_async || self.module_count != 0) && strstr(" await ", &word[0]) != null { return true; }
+            if (self.fs()->is_async || self.in_module_code()) && strstr(" await ", &word[0]) != null { return true; }
         }
         return false;
     }
@@ -747,6 +756,7 @@ pub struct Compiler {
                 self.pos = next;
             } else if c == '<' as <u8> && self.pos + 3 < self.src_len && self.src[self.pos + 1] == '!' as <u8>
                       && self.src[self.pos + 2] == '-' as <u8> && self.src[self.pos + 3] == '-' as <u8> {
+                if self.in_module_code() { self.fail("HTML comments are not permitted in modules"); return; }
                 self.pos += 4;
                 self.skip_comment(false);
             } else if c == '#' as <u8> && self.pos == 0 && self.pos + 1 < self.src_len && self.src[self.pos + 1] == '!' as <u8> {
@@ -962,7 +972,7 @@ pub struct Compiler {
             else if self.match_kw(start, len, "catch")      { kind = TK_CATCH; }
             else if self.match_kw(start, len, "finally")    { kind = TK_FINALLY; }
             else if self.match_kw(start, len, "throw")      { kind = TK_THROW; }
-            else if self.match_kw(start, len, "await") && (self.module_count != 0 ||
+            else if self.match_kw(start, len, "await") && (self.in_module_code() ||
                     (self.sp >= 0 && (self.fs()->is_async || self.fs()->class_initializer))) { kind = TK_AWAIT; }
             else if self.match_kw(start, len, "in")         { kind = TK_IN; }
             else if self.match_kw(start, len, "delete")     { kind = TK_DELETE; }
@@ -1431,9 +1441,9 @@ pub struct Compiler {
         return -1;
     }
 
-    fn check_strict_name(u32 atom) {
-        if self.fs()->strict && (atom == self.atom_arguments ||
-            (atom < self.mod->atoms_len && self.mod->atom_len(atom) == 4 && memcmp(self.mod->atom_ptr(atom), "eval", 4) == 0)) {
+    fn check_strict_name(u32 atom, bool directive = false) {
+        if atom < self.mod->atoms_len && (self.fs()->strict || directive) &&
+           (atom == self.atom_arguments || self.match_atom(atom, "eval") || self.escaped_keyword(atom, true)) {
             self.fail("invalid binding or assignment in strict mode");
         }
     }
@@ -1443,7 +1453,7 @@ pub struct Compiler {
         if directive { self.fs()->strict = true; }
         bool simple = true;
         for (u8 a = 0; a < count; a++) {
-            if (self.fs()->is_async || self.module_count != 0) && !params[a].is_pattern &&
+            if (self.fs()->is_async || self.in_module_code()) && !params[a].is_pattern &&
                self.match_atom(params[a].atom, "await") {
                 self.fail("invalid await binding"); return;
             }
@@ -1546,6 +1556,9 @@ pub struct Compiler {
             if idx >= 0 {
                 LocalVar* v = &f->locals[idx as <u32>];
                 if v->pending { f->code_buf[v->init_pc] = enc_abc(OP_LOAD_PRIM, v->reg, 5, 0); }
+                if atom == f->self_atom && v->depth == 0 && v->is_const {
+                    return BIND_CONST | BIND_FUNCTION_NAME;
+                }
                 if v->depth == 1 { if let slot = module_slot { *slot = f->module_slot; } }
                 return (v->is_const ? BIND_CONST : BIND_LET) | (v->pending ? BIND_PENDING : 0);
             }
@@ -1778,7 +1791,7 @@ pub struct Compiler {
                           && prev_kind != TK_RETURN && prev_kind != TK_QUEST && prev_kind != TK_OR
                           && prev_kind != TK_AND && prev_kind != TK_QUEST_QUEST && prev_kind != TK_NOT
                           && prev_kind != TK_PLUS && prev_kind != TK_MINUS && prev_kind != TK_VOID
-                          && prev_kind != TK_TYPEOF && prev_kind != TK_NEW && prev_kind != TK_LPAREN
+                          && prev_kind != TK_TYPEOF && prev_kind != TK_AWAIT && prev_kind != TK_NEW && prev_kind != TK_LPAREN
                           && prev_kind != TK_LBRACK && prev_kind != TK_ARROW);
             bool single = (prev_kind == TK_RPAREN && control_head) || prev_kind == TK_DO || prev_kind == TK_ELSE;
             bool at_body_top = bdepth == 1 && pdepth == 0 && kdepth == 0 && !single && can_decl;
@@ -1803,7 +1816,8 @@ pub struct Compiler {
                     if self.cur.kind == TK_STAR { self.next_token(); }
                     if self.cur.kind == TK_IDENT {
                         u32 fa = self.current_atom();
-                        self.predeclare_binding(fa, BIND_VAR);
+                        bool lexical = self.fs()->module_slot != 0 || (!body && self.fs()->strict);
+                        self.predeclare_binding(fa, lexical ? BIND_LET : BIND_VAR);
                         self.record_hoisted_nested_fn(fn_st, async_decl);
                     }
                     self.pos = fn_sp; self.line = fn_sl; self.cur.copy_from(fn_st); self.prev_can_end_expr = fn_sce;
@@ -2167,6 +2181,9 @@ pub struct Compiler {
                    | (is_gen ? FN_FLAG_GENERATOR : 0)
                    | (is_arrow ? FN_FLAG_ARROW : 0)) as <u16>;
         u32 pidx = self.mod->add_proto(name_atom, arity, pflags);
+        if self.module_count != 0 && name_atom == self.mod->intern_cstr("@value") {
+            self.mod->protos[pidx].name_atom = self.mod->intern_cstr("default");
+        }
         if !self.push_fn_scope(pidx, bind_self ? name_atom : 0xFFFFFFFFu, sup_atom, arity) {
             return (pidx, 0 as <u16>);
         }
@@ -2201,7 +2218,7 @@ pub struct Compiler {
             // The enclosing function read the first token before we knew
             // whether the arrow's concise body allowed an AwaitExpression.
             if self.cur.kind == TK_AWAIT || self.is_cur_kw("await") {
-                self.cur.kind = is_async || self.module_count != 0 ? TK_AWAIT : TK_IDENT;
+                self.cur.kind = is_async || self.in_module_code() ? TK_AWAIT : TK_IDENT;
                 self.update_can_end_expr(self.cur.kind);
             }
             u8 r = self.alloc_reg();
@@ -2699,6 +2716,9 @@ pub struct Compiler {
             let (done, caps) = self.finish_and_pop_fn_scope();
             self.emit_member_fn(ctor_reg, done, caps);
         }
+        if self.module_count != 0 && cname == self.mod->intern_cstr("@value") {
+            self.mod->protos[ctor_proto].name_atom = self.mod->intern_cstr("default");
+        }
         _ = self.emit(enc_abc(OP_NEW_CLASS, cls, ctor_reg, super_reg));
         // Distinct keys for every evaluation, including inside a loop. The
         // whole lexical environment is closed before its slots are reused.
@@ -2882,6 +2902,9 @@ pub struct Compiler {
             self.free_regs_to(mark);
         }
         if (flags & BIND_CONST) == BIND_CONST {
+            // Named function expressions have a non-strict immutable binding.
+            // A sloppy assignment evaluates the RHS and ignores the write.
+            if (flags & BIND_FUNCTION_NAME) != 0 && !self.fs()->strict { return; }
             _ = self.emit(enc_abc(OP_CHECK_BINDING, val_reg, 1, 0));
             return;
         }
@@ -3328,6 +3351,9 @@ pub struct Compiler {
         self.compile_assign_into(dst);
         FuncScope* f = self.fs();
         if !self.has_error && start < f->code_len && f->anonymous_start == start && f->anonymous_end == f->code_len {
+            if self.module_count != 0 && name == self.mod->intern_cstr("@value") {
+                name = self.mod->intern_cstr("default");
+            }
             self.mod->protos[f->anonymous_proto].name_atom = name;
         }
     }
@@ -3726,7 +3752,7 @@ pub struct Compiler {
         if self.fs()->module_slot != 0 {
             ModuleScope* info = &self.modules[self.fs()->module_slot - 1];
             if self.cur.start >= info->body_pos { info->top_await = true; }
-        } else if self.module_count != 0 && !self.fs()->is_async {
+        } else if self.in_module_code() && !self.fs()->is_async {
             self.fail("await outside an async function");
         }
     }
@@ -3783,6 +3809,14 @@ pub struct Compiler {
                     }
                 }
                 self.pos = pos; self.line = line; self.cur.copy_from(tok); self.prev_can_end_expr = ce;
+            }
+            // A nested unary expression produces a value, never a reference.
+            i32 k = self.cur.kind;
+            if k == TK_VOID || k == TK_TYPEOF || k == TK_DELETE || k == TK_BIT_NOT || k == TK_NOT ||
+               k == TK_PLUS || k == TK_MINUS || k == TK_PLUSPLUS || k == TK_MINUSMINUS || k == TK_AWAIT {
+                self.compile_unary_into(dst);
+                _ = self.emit(enc_abc(OP_LOAD_PRIM, dst, 3, 0));
+                return;
             }
             // Evaluate target object + final property/element cleanly
             u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
@@ -3871,6 +3905,7 @@ pub struct Compiler {
         if self.cur.kind == TK_NEW {
             self.next_token();
             // `new.target`
+            if self.cur.kind == TK_IMPORT { self.fail("import is not a constructor"); return; }
             if self.cur.kind == TK_DOT {
                 self.next_token();
                 if !self.is_cur_kw("target") { self.fail("expected 'target' after 'new.'"); return; }
@@ -4241,6 +4276,11 @@ pub struct Compiler {
             u32 atom = self.current_atom();
             u32 sp = self.pos; i32 sl = self.line; Token st; st.copy_from(self.cur); bool sce = self.prev_can_end_expr;
             self.next_token();
+            if self.in_module_code() && self.match_atom(atom, "@json") {
+                self.emit_native_call(NATIVE_JSON_PARSE, dst);
+                self.compile_postfix_tail(dst);
+                return;
+            }
 
             if self.cur.kind == TK_LPAREN {
                 if self.fs()->strict && self.mod->atom_len(atom) == 4 && memcmp(self.mod->atom_ptr(atom), "eval", 4) == 0 {
@@ -4982,6 +5022,73 @@ pub struct Compiler {
         _ = self.emit(enc_abx(OP_GET_GLOBAL, dst, gidx));
     }
 
+    // ImportCall accepts one specifier and one optional options value.
+    // Unlike an ordinary call, it cannot consume a spread argument.
+    fn compile_import_call(u8 dst) {
+        self.next_token();
+        u8 phase = 0;
+        if self.cur.kind == TK_DOT {
+            self.next_token();
+            if self.is_cur_kw("source") { phase = 1; }
+            else if self.is_cur_kw("defer") { phase = 2; }
+            else { self.fail("invalid import expression outside module"); return; }
+            self.next_token();
+        }
+        if self.cur.kind != TK_LPAREN { self.fail("expected '(' after import"); return; }
+        self.next_token();
+        if self.cur.kind == TK_RPAREN || self.cur.kind == TK_DOTDOTDOT {
+            self.fail("expected a module specifier expression"); return;
+        }
+        u8 mark = self.fs()->reg_top;
+        u8 base = self.alloc_reg();
+        u32 dynamic = self.mod->intern_cstr("@dynamic");
+        bool linked = self.module_count != 0 || (self.is_eval_mode && self.mod->find_global(dynamic) >= 0);
+        if linked {
+            self.emit_load_binding(dynamic, base);
+        } else {
+            // A script evaluated through the embedding API has no file base.
+            u32 atom = self.mod->intern_cstr("__dynamic_import");
+            _ = self.emit(enc_abx(OP_GET_GLOBAL_SAFE, base, self.mod->intern_global(atom)));
+        }
+        u8 arg = self.alloc_reg();
+        self.compile_assign_into(arg);
+        u8 argc = 1;
+        if self.cur.kind == TK_COMMA {
+            self.next_token();
+            if self.cur.kind != TK_RPAREN {
+                if self.cur.kind == TK_DOTDOTDOT { self.fail("invalid import options"); return; }
+                arg = self.alloc_reg();
+                self.compile_assign_into(arg);
+                argc = 2;
+                if self.cur.kind == TK_COMMA { self.next_token(); }
+            }
+        }
+        self.expect(TK_RPAREN, "expected ')' after import arguments");
+        if self.has_error { return; }
+        if linked || phase != 0 {
+            if argc == 1 {
+                arg = self.alloc_reg();
+                _ = self.emit(enc_abc(OP_LOAD_PRIM, arg, 0, 0));
+            }
+            arg = self.alloc_reg();
+            self.emit_load_int(arg, phase as <i64>);
+            argc = 3;
+            if linked {
+                u32 mid = 0;
+                for (i32 i = self.sp; i >= 0; i--) {
+                    u32 slot = self.scopes[i as <u32>].ptr->module_slot;
+                    if slot != 0 { mid = slot - 1; break; }
+                }
+                arg = self.alloc_reg();
+                self.emit_load_int(arg, mid as <i64>);
+                argc = 4;
+            }
+        }
+        _ = self.emit(enc_abc(OP_CALL, base, argc, 0));
+        if dst != base { _ = self.emit(enc_abc(OP_MOV, dst, base, 0)); }
+        self.free_regs_to(mark);
+    }
+
     fn compile_primary_into(u8 dst) {
         switch self.cur.kind {
             case TK_REGEX, TK_SLASH, TK_SLASH_EQ:
@@ -5043,26 +5150,7 @@ pub struct Compiler {
             case TK_CLASS:
                 self.compile_class_common(true, dst);
             case TK_IMPORT:
-                self.next_token();
-                if self.cur.kind == TK_DOT {
-                    self.next_token();
-                    if !self.is_cur_kw("meta") { self.fail("expected 'meta' after 'import.'"); return; }
-                    self.next_token();
-                    u32 ma = self.mod->intern_cstr("__import_meta");
-                    u16 gidx = self.mod->intern_global(ma);
-                    _ = self.emit(enc_abx(OP_GET_GLOBAL_SAFE, dst, gidx));
-                } else if self.cur.kind == TK_LPAREN {
-                    self.next_token();
-                    u8 mark = self.fs()->reg_top;
-                    u8 call_base = self.alloc_reg();
-                    u32 da = self.mod->intern_cstr("__dynamic_import");
-                    u16 gidx = self.mod->intern_global(da);
-                    _ = self.emit(enc_abx(OP_GET_GLOBAL_SAFE, call_base, gidx));
-                    self.compile_call_args_or_spread(call_base, 0xFF, false, false, dst);
-                    self.free_regs_to(mark);
-                } else {
-                    self.fail("unexpected 'import' in expression");
-                }
+                self.compile_import_call(dst);
             case TK_IDENT:
                 if self.is_cur_async() {
                     u32 sp2 = self.pos; i32 sl2 = self.line; Token st2; st2.copy_from(self.cur); bool sce2 = self.prev_can_end_expr;
@@ -5116,8 +5204,10 @@ pub struct Compiler {
                 self.compile_expr_into(dst);
                 self.expect(TK_RPAREN, "expected ')'");
             case TK_LBRACE:
+                u32 slot = self.fs()->module_slot;
+                bool ns = slot != 0 && self.modules[slot - 1].namespace_pos == self.cur.start;
                 self.next_token();
-                _ = self.emit(enc_abc(OP_NEW_OBJ, dst, 0, 0));
+                _ = self.emit(enc_abc(OP_NEW_OBJ, dst, ns ? 1 : 0, 0));
                 u8 mark = self.fs()->reg_top;
                 while self.cur.kind != TK_RBRACE && self.cur.kind != TK_EOF && !self.has_error {
                     if self.cur.kind == TK_DOTDOTDOT {
@@ -5301,7 +5391,7 @@ pub struct Compiler {
     fn binding_identifier(bool allow_let) -> bool {
         if self.cur.kind == TK_LET { return allow_let && !self.fs()->strict; }
         if self.cur.kind == TK_AWAIT {
-            return !self.fs()->is_async && !self.fs()->class_initializer && self.module_count == 0;
+            return !self.fs()->is_async && !self.fs()->class_initializer && !self.in_module_code();
         }
         return self.cur.kind == TK_IDENT;
     }
@@ -5994,21 +6084,25 @@ pub struct Compiler {
         ParamSpec[64] params; u8 total = 0; u8 arity = 0; bool has_rest = false;
         _ = self.parse_param_list(&params[0], &total, &arity, &has_rest);
         self.expect(TK_RPAREN, "expected ')' after params");
+        self.check_strict_name(fname, self.strict_directive(true));
+        // Declarations refer to the enclosing mutable binding. Only a
+        // named function expression has a separate immutable self name.
+        self.finish_binding(fname);
         i32 ex_fn = self.find_local_at_depth(fname, self.fs()->scope_depth);
         if ex_fn < 0 && self.fs()->scope_depth == 1 { ex_fn = self.find_local(fname); }
         if ex_fn >= 0 {
             u8 lreg = self.fs()->locals[ex_fn as <u32>].reg;
-            _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, lreg, 0xFFFFFFFFu, false, true);
+            _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, lreg, 0xFFFFFFFFu, false, false);
         } else if self.find_spill_in(self.sp, fname) || self.fs()->local_count >= 180 {
-            if !self.find_spill_in(self.sp, fname) { self.add_spill(fname, true); }
+            if !self.find_spill_in(self.sp, fname) { self.add_spill(fname, false); }
             u8 mark = self.fs()->reg_top;
             u8 tr = self.alloc_reg();
-            _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, tr, 0xFFFFFFFFu, false, true);
+            _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, tr, 0xFFFFFFFFu, false, false);
             self.emit_store_raw(fname, tr);
             self.free_regs_to(mark);
         } else {
-            u8 lreg = self.add_local(fname, true);
-            _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, lreg, 0xFFFFFFFFu, false, true);
+            u8 lreg = self.add_local(fname, false);
+            _ = self.compile_fn_body_ext(fname, 0xFFFFFFFFu, &params[0], total, arity, has_rest, false, is_async, is_gen, false, lreg, 0xFFFFFFFFu, false, false);
         }
     }
 
@@ -6027,6 +6121,11 @@ pub struct Compiler {
         }
         self.next_token();
         self.pending_label = self.intern_escaped_str(name.start, name.len);
+        for (u32 i = 0; i < self.fs()->loop_depth; i++) {
+            if self.fs()->loops[i].label_atom == self.pending_label {
+                self.fail("duplicate statement label"); return true;
+            }
+        }
         bool loop = self.cur.kind == TK_FOR || self.cur.kind == TK_WHILE
                  || self.cur.kind == TK_DO || self.cur.kind == TK_SWITCH;
         if !loop { self.push_loop_ext(0, true); }
@@ -6294,83 +6393,8 @@ pub struct Compiler {
                 } else {
                     self.compile_nested_fn_decl(false);
                 }
-            case TK_IMPORT:
-                if self.module_count != 0 { self.fail("unexpected import declaration"); return; }
-                // Static ES module import statement (skip bindings up to ';' or newline after string literal)
-                self.next_token();
-                if self.cur.kind == TK_LPAREN || self.cur.kind == TK_DOT {
-                    // Actually dynamic import(...) or import.meta expression statement!
-                    u8 mark = self.fs()->reg_top; u8 tr = self.alloc_reg();
-                    if self.cur.kind == TK_DOT {
-                        self.next_token();
-                        if self.is_cur_kw("meta") { self.next_token(); }
-                        u32 ma = self.mod->intern_cstr("__import_meta");
-                        _ = self.emit(enc_abx(OP_GET_GLOBAL_SAFE, tr, self.mod->intern_global(ma)));
-                    } else {
-                        self.next_token();
-                        u8 call_base = self.alloc_reg();
-                        u32 da = self.mod->intern_cstr("__dynamic_import");
-                        _ = self.emit(enc_abx(OP_GET_GLOBAL_SAFE, call_base, self.mod->intern_global(da)));
-                        self.compile_call_args_or_spread(call_base, 0xFF, false, false, tr);
-                    }
-                    self.compile_postfix_tail(tr);
-                    if self.cur.kind == TK_SEMI { self.next_token(); }
-                    self.free_regs_to(mark);
-                } else {
-                    while self.cur.kind != TK_EOF && self.cur.kind != TK_SEMI {
-                        if self.cur.kind == TK_STR {
-                            self.next_token();
-                            if self.is_cur_kw("with") || self.is_cur_kw("assert") {
-                                self.next_token();
-                                if self.cur.kind == TK_LBRACE {
-                                    i32 ad = 1; self.next_token();
-                                    while ad > 0 && self.cur.kind != TK_EOF {
-                                        if self.cur.kind == TK_LBRACE { ad += 1; }
-                                        else if self.cur.kind == TK_RBRACE { ad -= 1; }
-                                        self.next_token();
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        self.next_token();
-                    }
-                    if self.cur.kind == TK_SEMI { self.next_token(); }
-                }
             case TK_EXPORT:
-                if self.module_count != 0 { self.fail("unexpected export declaration"); return; }
-                self.next_token();
-                if self.cur.kind == TK_DEFAULT {
-                    self.next_token();
-                    if self.cur.kind == TK_FUNC {
-                        self.compile_nested_fn_decl(false);
-                    } else if self.cur.kind == TK_CLASS {
-                        self.compile_class_decl();
-                    } else {
-                        u8 mark = self.fs()->reg_top; u8 tr = self.alloc_reg();
-                        self.compile_expr_into(tr);
-                        if self.cur.kind == TK_SEMI { self.next_token(); }
-                        self.free_regs_to(mark);
-                    }
-                } else if self.cur.kind == TK_LET || self.cur.kind == TK_CONST || self.cur.kind == TK_VAR
-                          || self.cur.kind == TK_CLASS || self.cur.kind == TK_FUNC || self.is_cur_async() {
-                    self.compile_stmt();
-                } else {
-                    // export { ... } [from '...'] or export * [as x] from '...'
-                    i32 ed = 0;
-                    while self.cur.kind != TK_EOF && self.cur.kind != TK_SEMI {
-                        if self.cur.kind == TK_LBRACE { ed += 1; self.next_token(); continue; }
-                        if self.cur.kind == TK_RBRACE {
-                            if ed > 0 { ed -= 1; }
-                            self.next_token();
-                            if ed == 0 && !self.is_cur_kw("from") { break; }
-                            continue;
-                        }
-                        if ed == 0 && self.cur.kind == TK_STR { self.next_token(); break; }
-                        self.next_token();
-                    }
-                    if self.cur.kind == TK_SEMI { self.next_token(); }
-                }
+                self.fail("unexpected export declaration in script");
             default:
                 if self.try_label(context == STMT_BRANCH || context == STMT_SINGLE) { return; }
                 if self.is_cur_async() {
@@ -6627,6 +6651,11 @@ pub struct Compiler {
 
         self.pos = 0; self.line = 1; self.next_token();
         self.script_strict = self.inherited_strict || self.strict_directive(false);
+        if !self.script_strict && self.script_start < len {
+            self.pos = self.script_start; self.prev_can_end_expr = false; self.next_token();
+            self.script_strict = self.strict_directive(false);
+            self.pos = 0; self.line = 1; self.prev_can_end_expr = false; self.next_token();
+        }
         self.hoist_functions();
         if self.has_error { return false; }
 
@@ -6639,7 +6668,9 @@ pub struct Compiler {
             self.pos = hf->body_pos; self.line = hf->body_line;
             self.next_token();
             self.check_params(&hf->params[0], hf->total_params, false);
-            self.check_strict_name(hf->atom);
+            // A top-level declaration name uses the script's [Await]
+            // context even when its body is async.
+            if !self.match_atom(hf->atom, "await") { self.check_strict_name(hf->atom); }
             if self.declare_params(&hf->params[0], hf->total_params) && !self.has_error {
                 self.emit_param_defaults(&hf->params[0], hf->total_params);
             }

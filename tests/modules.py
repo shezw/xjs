@@ -20,6 +20,21 @@ from pathlib import Path
 
 
 FILES = {
+    "named.mjs": r"""
+        export let n=1;
+        export {n as "2", n as "10", n as "a\"b", n as "😀", n as "\ue000"};
+        export function step(){ n++; }
+    """,
+    "renamed.mjs": r"""export { "a\"b" as "x-y" } from "./named.mjs";""",
+    "broken.mjs": "export const bad=;",
+    "truncated.mjs": "export const bad={",
+    "broken-link.mjs": "import './effect.mjs';import {bad} from './counter.mjs';",
+    "cycle-root.mjs": "import './cycle-leaf.mjs'; await 1; throw new Error('cycle');",
+    "cycle-leaf.mjs": "import './cycle-root.mjs'; await 1; export const ok=1;",
+    "nested/entry.mjs": "export function load(){return import('../counter.mjs');}",
+    "data.json": r"""{"a":"\u4e2d","nested":[3,4],"__proto__":5}""",
+    "bad.json": """{"a":}""",
+    "data.txt": "hello\n'quote' \"backslash\" \\ 😀",
     "series.mjs": """
         export function* values(n) {
             try { yield* [n,n+1]; } finally { console.log('closed'); }
@@ -116,6 +131,87 @@ for level in range(28):
 
 SYNTAX, REJECT, PENDING = "<syntax>", "<rejected>", "<pending>"
 CASES = {
+    "namespace-descriptor": ("""
+        import * as ns from './counter.mjs';
+        const before=Object.getOwnPropertyDescriptor(ns,'value');
+        ns.inc();
+        console.log(before.value,before.writable,before.enumerable,before.configurable,
+                    Object.getOwnPropertyDescriptor(ns,'value').value);
+        console.log(Reflect.defineProperty(ns,'value',{value:2}),
+                    Reflect.defineProperty(ns,'value',{writable:false}),Object.isFrozen(ns));
+        console.log(Object.isExtensible(ns),ns[Symbol.toStringTag]);
+    """, "1 true true false 2\ntrue false false\nfalse Module"),
+    "namespace-names": (r"""
+        import * as ns from './named.mjs';
+        import { "x-y" as v } from './renamed.mjs';
+        ns.step();
+        console.log(Object.keys(ns).join(','),ns['a"b'],ns[10],v);
+    """, '10,2,a"b,n,step,😀,\ue000 2 2 2'),
+    "dynamic-bad-dependency": ("""
+        try { await import('./broken.mjs'); } catch(e) { console.log(e.name); }
+        try { await import('./truncated.mjs'); } catch(e) { console.log(e.name); }
+        try { await import('./broken-link.mjs'); } catch(e) { console.log(e.name); }
+        console.log((await import('./counter.mjs')).value);
+    """, "SyntaxError\nSyntaxError\nSyntaxError\n1"),
+    "dynamic-cycle-error": ("""
+        let err;
+        try { await import('./cycle-root.mjs'); } catch(e) { err=e; }
+        try { await import('./cycle-leaf.mjs'); } catch(e) { console.log(e===err,e.message); }
+    """, "true cycle"),
+    "dynamic-relative": ("""
+        import * as ns from './counter.mjs';
+        const outer=await import('./nested/entry.mjs');
+        const alias=await outer.load();
+        alias.inc();
+        console.log(ns===alias,ns.value);
+    """, "true 2"),
+    "dynamic-computed": ("""
+        const base='./coun';
+        try {
+            const a=await import(base+'ter.mjs'), b=await import('././'+base+'ter.mjs');
+            a.inc();console.log(a===b,b.value);
+        } catch(e) { console.log(e.name); }
+    """, "true 2"),
+    "dynamic-known": ("""
+        import * as ns from './counter.mjs';
+        const path='./counter.mjs';
+        console.log((await import(path))===ns);
+    """, "true"),
+    "dynamic-order": ("""
+        let log='';
+        const p=import({toString(){log+='s';return './counter.mjs';}},
+                       {get with(){log+='w';return {type:1};}});
+        console.log(log);
+        try {await p;} catch(e) {console.log(e.name);}
+    """, "sw\nTypeError"),
+    "script-import": ("""
+        var await=3;
+        function read(){return import('./counter.mjs');}
+        read().then(ns=>console.log(await,ns.value));
+        console.log('first');
+    """, "first\n3 1"),
+    "script-strict": ("""
+        'use strict';
+        import('./counter.mjs').then(ns=>console.log(ns.value));
+        try {missing=3;} catch(e) {console.log(e.name);}
+    """, "ReferenceError\n1"),
+    "resource-json": ("""
+        import a from './data.json' with {type:'json'};
+        const b=await import('./data.json',{with:{type:'json'}});
+        console.log(a===b.default,a.a,a.nested[1],a.__proto__);
+    """, "true 中 4 5"),
+    "resource-text": (r"""
+        import a from './data.txt' with { type: "text" };
+        const b=await import('./data.txt',{with:{type:'text'}});
+        console.log(a===b.default,JSON.stringify(a));
+    """, r'''true "hello\n'quote' \"backslash\" \\ 😀\n"'''),
+    "resource-invalid": ("import './effect.mjs';import './bad.json' with {type:'json'};", SYNTAX),
+    "resource-duplicate": ("import './data.json' with {type:'json', 'type':'json'};", SYNTAX),
+    "dynamic-spread": ("import(...['./counter.mjs']);", SYNTAX),
+    "dynamic-extra": ("import('./counter.mjs',{},0);", SYNTAX),
+    "control-import": ("if (true) import './counter.mjs';", SYNTAX),
+    "control-export": ("if (true) export var x=1;", SYNTAX),
+    "strict-name": ("var public;", SYNTAX),
     "generator-export": ("""
         import {values} from './series.mjs';
         for (const n of values(7)) { console.log(n); break; }
@@ -318,14 +414,16 @@ def run(cmd, mode):
 def check(name, source, expected, opt, root):
     d = opt.build
     src = root / "src"
-    entry = src / "entry.mjs"
+    entry = src / ("entry.js" if name.startswith("script-") else "entry.mjs")
     entry.write_text(source + "\n", encoding="utf-8")
     cmds = {
         "cli": [d/"xjs", "run", entry],
         "interp": [d/"xjs", "--no-jit", "run", entry],
     }
     if opt.reference:
-        cmds["node"] = ["node", entry]
+        # Node 26 does not load text modules.
+        if name != "resource-text":
+            cmds["node"] = ["node", entry]
         if name not in NODE_ONLY:
             cmds["quickjs"] = ["bench/quickjs/qjs", entry]
     for mode, cmd in cmds.items():
@@ -373,9 +471,17 @@ def main():
             source, expected = CASES[name]
             for mode, actual in check(name, source, expected, opt, root):
                 total += 1
-                if actual != expected:
+                want = expected
+                if name == "namespace-names" and mode in ("node", "quickjs"):
+                    # Both references use index order here. ModuleNamespaceCreate
+                    # requires lexicographic UTF-16 order even for index strings.
+                    want = expected.replace("10,2,", "2,10,")
+                if name == "dynamic-computed" and mode in ("run-bc", "rt"):
+                    # A computed path outside the bundle cannot read the original files.
+                    want = "TypeError"
+                if actual != want:
                     failed += 1
-                    print(f"{name} {mode}: expected {expected!r}, got {actual!r}")
+                    print(f"{name} {mode}: expected {want!r}, got {actual!r}")
     print(f"Passed {total-failed}/{total} checks")
     return bool(failed)
 

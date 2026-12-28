@@ -161,6 +161,18 @@ pub struct Utf16Cursor {
     }
 }
 
+pub fn utf16_compare(const u8* a, u32 alen, const u8* b, u32 blen) -> i32 {
+    Utf16Cursor ac; Utf16Cursor bc;
+    ac.init(a, alen); bc.init(b, blen);
+    while true {
+        u32 x = ac.next(); u32 y = bc.next();
+        if x == UTF_END { return y == UTF_END ? 0 : -1; }
+        if y == UTF_END { return 1; }
+        if x != y { return x < y ? -1 : 1; }
+    }
+    return 0;
+}
+
 pub fn utf16_at(const u8* p, u32 n, u32 index, bool point) -> u32 {
     if index >= n { return UTF_END; }
     if index == 0 && p[0] < 128 { return p[0] as <u32>; }

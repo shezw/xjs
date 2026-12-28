@@ -21,7 +21,7 @@
 
 /* Test-only statuses in addition to XjsStatus. */
 enum { RESOLUTION = 6, HARNESS = 7, PENDING = 13 };
-extern int32_t test262_module(XjsVm *vm, const char *path, bool check_only);
+extern int32_t test262_entry(XjsVm *vm, const char *path, bool check_only, const char *script, uint32_t len);
 
 static int interpret(void *unused) {
     (void)unused;
@@ -55,7 +55,7 @@ static bool binding(XjsVm *vm, const char *name, XjsVal value) {
             XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE, value, xjs_undefined(), xjs_undefined());
 }
 
-static int script(XjsVm *vm, const char *path, bool strict, bool check_only) {
+static int script(XjsVm *vm, const char *path, bool strict, bool check_only, bool entry) {
     static const char prefix[] = "\"use strict\";\n";
     const size_t start = strict ? sizeof(prefix) - 1 : 0;
     FILE *fp = fopen(path, "rb");
@@ -76,6 +76,7 @@ static int script(XjsVm *vm, const char *path, bool strict, bool check_only) {
         text[len] = '\0';
         XjsVal result;
         status = check_only ? xjs_compile_script(vm, text, len, &result)
+                 : entry    ? test262_entry(vm, path, false, text, (uint32_t)len)
                             : xjs_eval(vm, text, len, &result);
     }
     free(text);
@@ -126,15 +127,15 @@ static int run(XjsVm *vm, int argc, char **argv, bool module, bool strict, bool 
         return HARNESS;
 
     for (int i = 1; i < argc; ++i) {
-        int status = script(vm, argv[i], false, false);
+        int status = script(vm, argv[i], false, false, false);
         if (status != XJS_OK) {
             fprintf(stderr, "Harness %s (status %d): %s\n", argv[i], status, xjs_last_error_msg(vm));
             if (status == XJS_ERR_EXCEPTION) error_details(vm);
             return HARNESS;
         }
     }
-    int status = module ? test262_module(vm, argv[0], check_only)
-                        : script(vm, argv[0], strict, check_only);
+    int status = module ? test262_entry(vm, argv[0], check_only, NULL, 0)
+                        : script(vm, argv[0], strict, check_only, true);
     if (status == XJS_OK && !check_only) status = xjs_drain_microtasks(vm);
     XjsStats stats;
     xjs_stats(vm, &stats);

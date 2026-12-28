@@ -1,6 +1,6 @@
-// Static ES module graph loader. Only declarations and module expressions
-// are lowered here. The compiler resolves imported identifiers in lexical
-// scope and emits ordinary bytecode for the complete graph.
+// Source-file hosts load new modules on demand. Offline compilation links
+// literal paths up front. Both use the same lexical import bindings and
+// ordinary bytecode for module evaluation.
 
 extern "C" include "stdio.h";
 extern "C" include "stdlib.h";
@@ -8,8 +8,18 @@ extern "C" include "string.h";
 
 import bytecode;
 import compiler;
+import value;
+import utf16;
+import json;
+import mem;
+import heap;
+import vm;
 
 let u32 MOD_NONE = 0xFFFFFFFFu;
+let u8 MOD_JS = 0;
+let u8 MOD_JSON = 1;
+let u8 MOD_TEXT = 2;
+let u8 MOD_UNKNOWN = 3;
 let u64 MOD_MISSING = 0xFFFFFFFFFFFFFFFFu;
 let u64 MOD_AMBIGUOUS = 0xFFFFFFFFFFFFFFFEu;
 
@@ -44,6 +54,24 @@ struct StrBuf {
     fn push(str s) { self.push_bytes(s.ptr as <const u8*>, s.len as <u32>); }
     fn atom(SharedModule* m, u32 id) { self.push_bytes(m->atom_ptr(id), m->atom_len(id)); }
 
+    // Public export names are strings, not necessarily identifiers.
+    fn quoted(SharedModule* m, u32 id) {
+        self.string_literal(m->atom_ptr(id), m->atom_len(id));
+    }
+
+    fn string_literal(const u8* p, u32 len) {
+        self.push("\"");
+        for (u32 i = 0; i < len; i++) {
+            u8 c = p[i];
+            if c < 32 || c == 34 || c == 92 {
+                char[5] buf;
+                _ = snprintf(&buf[0], 5, "\\x%02X", c as <u32>);
+                self.push_bytes((&buf[0]) as <const u8*>, 4);
+            } else { self.push_bytes(&p[i], 1); }
+        }
+        self.push("\"");
+    }
+
     fn number(u32 v) {
         char[16] buf;
         i32 n = snprintf(&buf[0], 16, "%u", v);
@@ -68,11 +96,15 @@ struct StrBuf {
 
 struct ModNode {
     char*? path = null;
+    u8     kind = MOD_JS;
     StrBuf body;
     u8[64] deps;
     u32    count = 0;
     u64    stars = 0;
     bool   meta = false;
+    bool   required = false;
+    bool   invalid = false;
+    u32    body_end = 0;
 
     fn add_dependency(u32 dep) {
         for (u32 i = 0; i < self.count; i++) { if self.deps[i] == dep { return; } }
@@ -89,6 +121,12 @@ pub struct ModuleLoader {
     u32 default_atom = 0;
     u32 search_id = 0;
     bool dynamic = false;
+    bool script_entry = false;
+    u32 script_start = MOD_NONE;
+    StrBuf routes;
+    bool runtime_lookup = false;
+    VmIsolate*? owner = null;
+    u32 resolver = MOD_NONE;
     bool has_error = false;
     bool resolution_error = false;
     void*? regexp_driver = null;
@@ -106,21 +144,29 @@ pub struct ModuleLoader {
         }
     }
 
-    fn destroy() {
-        for (u32 i = 0; i < self.mod_count; i++) {
+    pub fn destroy() {
+        self.routes.destroy();
+        self.discard_from(0);
+    }
+
+    fn discard_from(u32 first) {
+        for (u32 i = first; i < self.mod_count; i++) {
             if let p = self.mods[i].path { free(p as <void*>); }
             if let p = self.scopes[i].bindings { free(p as <void*>); }
             self.mods[i].body.destroy();
         }
-        self.mod_count = 0;
+        self.mod_count = first;
     }
 
     // Canonicalize before interning. An already registered module may still
     // be loading, including a back-edge in a cyclic graph.
-    fn register_module(u32 from, const u8* spec, u32 n, bool lazy) -> u32 {
+    fn register_module(u32 from, const u8* spec, u32 n, bool lazy, u8 kind = MOD_JS) -> u32 {
         StrBuf path;
         defer path.destroy();
-        if n == 0 || memchr(spec, 0, n as <usize>) != null { self.fail("invalid module path"); return MOD_NONE; }
+        if n == 0 || memchr(spec, 0, n as <usize>) != null {
+            if !lazy { self.fail("invalid module path"); }
+            return MOD_NONE;
+        }
         if from != MOD_NONE && spec[0] != '/' as <u8> {
             const char* base = self.mods[from].path as <const char*>;
             u32 end = strlen(base) as <u32>;
@@ -138,6 +184,7 @@ pub struct ModuleLoader {
             return MOD_NONE;
         }
         for (u32 i = 0; i < self.mod_count; i++) {
+            if (self.script_entry && i == 0) || kind != self.mods[i].kind { continue; }
             if strcmp(self.mods[i].path as <const char*>, canonical as <const char*>) == 0 {
                 free(canonical as <void*>);
                 return i;
@@ -153,6 +200,7 @@ pub struct ModuleLoader {
         ModNode node;
         ModuleScope info;
         node.path = canonical;
+        node.kind = kind;
         self.mods[id] = node;
         self.scopes[id] = info;
         return id;
@@ -174,25 +222,119 @@ pub struct ModuleLoader {
         return buf;
     }
 
-    fn specifier(u32 mid, Compiler* lx, bool lazy) -> u32 {
+    fn attribute_kind(Compiler* lx, u32 atom) -> u8 {
+        if lx->match_atom(atom, "json") { return MOD_JSON; }
+        if lx->match_atom(atom, "text") { return MOD_TEXT; }
+        return MOD_UNKNOWN;
+    }
+
+    fn attributes(Compiler* lx) -> u8 {
+        lx->next_token();
+        if lx->cur.kind != TK_LBRACE { self.fail("expected import attribute list"); return MOD_UNKNOWN; }
+        lx->next_token();
+        u32[64] keys;
+        u32 count = 0;
+        u8 kind = MOD_JS;
+        while !self.has_error && lx->cur.kind != TK_RBRACE {
+            u32 key = self.take_name(lx, false);
+            if self.has_error { return MOD_UNKNOWN; }
+            if count == 64 { self.fail("too many import attributes"); return MOD_UNKNOWN; }
+            for (u32 i = 0; i < count; i++) {
+                if keys[i] == key { self.fail("duplicate import attribute"); return MOD_UNKNOWN; }
+            }
+            keys[count] = key; count += 1;
+            if lx->cur.kind != TK_COLON { self.fail("missing import attribute value"); return MOD_UNKNOWN; }
+            lx->next_token();
+            if lx->cur.kind != TK_STR { self.fail("expected string import attribute"); return MOD_UNKNOWN; }
+            u32 val = lx->intern_escaped_str(lx->cur.start, lx->cur.len);
+            kind = count == 1 && lx->match_atom(key, "type") ? self.attribute_kind(lx, val) : MOD_UNKNOWN;
+            lx->next_token();
+            if lx->cur.kind != TK_COMMA { break; }
+            lx->next_token();
+        }
+        if lx->cur.kind != TK_RBRACE { self.fail("expected '}' after import attributes"); }
+        return kind;
+    }
+
+    // Offline code can only include statically identifiable resources.
+    // Never evaluate the options expression while scanning the graph.
+    fn literal_options(Compiler* lx) -> u8 {
+        if lx->cur.kind != TK_COMMA { return MOD_JS; }
+        lx->next_token();
+        if lx->cur.kind != TK_LBRACE { return MOD_JS; }
+        lx->next_token();
+        if lx->cur.kind != TK_WITH && !(lx->cur.kind == TK_STR && lx->match_kw(lx->cur.start, lx->cur.len, "with")) { return MOD_JS; }
+        lx->next_token();
+        if lx->cur.kind != TK_COLON { return MOD_JS; }
+        lx->next_token();
+        if lx->cur.kind != TK_LBRACE { return MOD_JS; }
+        lx->next_token();
+        if (lx->cur.kind != TK_STR && lx->cur.kind != TK_IDENT) ||
+            !lx->match_kw(lx->cur.start, lx->cur.len, "type") { return MOD_JS; }
+        lx->next_token();
+        if lx->cur.kind != TK_COLON { return MOD_JS; }
+        lx->next_token();
+        if lx->cur.kind != TK_STR { return MOD_JS; }
+        return self.attribute_kind(lx, lx->intern_escaped_str(lx->cur.start, lx->cur.len));
+    }
+
+    fn specifier(u32 mid, Compiler* lx, bool lazy, u8 kind = MOD_JS) -> u32 {
+        if self.has_error { return MOD_NONE; }
         if lx->cur.kind != TK_STR || lx->pos != lx->cur.start + lx->cur.len + 1 {
             self.fail("expected a string literal module specifier");
             return MOD_NONE;
         }
-        u32 start = lx->cur.start;
-        u32 len = lx->cur.len;
-        u32 dep = MOD_NONE;
-        if memchr(&lx->src[start], 92, len as <usize>) == null {
-            dep = self.register_module(mid, &lx->src[start], len, lazy);
-        } else {
-            u32 atom = lx->intern_escaped_str(start, len);
-            dep = self.register_module(mid, self.m->atom_ptr(atom), self.m->atom_len(atom), lazy);
+        u32 atom = lx->intern_escaped_str(lx->cur.start, lx->cur.len);
+        if !lazy {
+            u32 end = lx->pos; i32 line = lx->line;
+            Token last; last.copy_from(lx->cur);
+            lx->next_token();
+            if lx->cur.kind == TK_WITH {
+                kind = self.attributes(lx);
+                if self.has_error { return MOD_NONE; }
+                end = lx->pos; line = lx->line;
+                last.copy_from(lx->cur); lx->next_token();
+            }
+            if lx->cur.kind != TK_SEMI && lx->cur.kind != TK_EOF && lx->cur.line == line {
+                self.fail("missing module statement separator"); return MOD_NONE;
+            }
+            lx->pos = end; lx->line = line; lx->cur.copy_from(last);
+            lx->prev_can_end_expr = true;
         }
-        if !lazy && dep != MOD_NONE { self.mods[mid].add_dependency(dep); }
+        if kind == MOD_UNKNOWN {
+            if !lazy { self.resolution_error = true; self.fail("unsupported import attributes"); }
+            return MOD_NONE;
+        }
+        u32 dep = self.register_module(mid, self.m->atom_ptr(atom), self.m->atom_len(atom), lazy, kind);
+        if dep == MOD_NONE { return MOD_NONE; }
+        if !lazy { self.mods[mid].add_dependency(dep); }
+        if !self.runtime_lookup {
+            self.routes.push("if(from===");
+            self.routes.number(mid);
+            self.routes.push("&&key===");
+            self.routes.quoted(self.m as <SharedModule*>, atom);
+            self.routes.push("&&kind===");
+            self.routes.number(kind as <u32>);
+            self.routes.push(")return ");
+            self.routes.number(dep);
+            self.routes.push(";\n");
+        }
         return dep;
     }
 
     fn take_name(Compiler* lx, bool local) -> u32 {
+        if !local && lx->cur.kind == TK_STR {
+            u32 label = lx->intern_escaped_str(lx->cur.start, lx->cur.len);
+            u32 i = 0;
+            while i < self.m->atom_len(label) {
+                u32 cp = utf8_next(self.m->atom_ptr(label), self.m->atom_len(label), &i);
+                if cp >= 0xD800u && cp <= 0xDFFFu {
+                    self.fail("unpaired surrogate in export name"); return MOD_NONE;
+                }
+            }
+            lx->next_token();
+            return label;
+        }
         if (local && lx->cur.kind != TK_IDENT) || !lx->is_prop_name_tok(lx->cur.kind) {
             self.fail("expected an identifier in module declaration"); return MOD_NONE;
         }
@@ -241,9 +383,11 @@ pub struct ModuleLoader {
             } else if !imported { star = true; }
             else { self.fail("expected 'as' after import *"); }
         } else if list && lx->cur.kind == TK_LBRACE {
+            bool needs_from = false;
             lx->next_token();
             while lx->cur.kind != TK_RBRACE && !self.has_error {
                 bool identifier = lx->cur.kind == TK_IDENT;
+                if !identifier { needs_from = true; }
                 u32 source = self.take_name(lx, false);
                 u32 name = source;
                 if lx->is_cur_kw("as") {
@@ -258,6 +402,7 @@ pub struct ModuleLoader {
             u32 end = lx->pos;
             lx->next_token();
             if !imported && !lx->is_cur_kw("from") {
+                if needs_from { self.fail("expected a local binding in export"); return end; }
                 if lx->cur.kind != TK_SEMI && lx->cur.kind != TK_EOF && lx->cur.line == lx->cur.before {
                     self.fail("missing export statement separator"); return end;
                 }
@@ -340,10 +485,28 @@ pub struct ModuleLoader {
         self.fail("unterminated module template");
     }
 
+    // Record only literal dependencies. Keep the entire call in source
+    // so the parser sees the original argument list and evaluation order.
+    fn dynamic_site(u32 mid, Compiler* lx) {
+        self.dynamic = true;
+        if lx->cur.kind != TK_LPAREN { self.fail("expected '(' in dynamic import"); return; }
+        if self.runtime_lookup { return; }
+        lx->next_token();
+        if lx->cur.kind != TK_STR || lx->pos != lx->cur.start + lx->cur.len + 1 { return; }
+        Token spec; spec.copy_from(lx->cur);
+        u32 end = lx->pos;
+        lx->next_token();
+        if lx->cur.kind != TK_COMMA && lx->cur.kind != TK_RPAREN { return; }
+        u8 kind = self.literal_options(lx);
+        lx->cur.copy_from(spec); lx->pos = end;
+        _ = self.specifier(mid, lx, true, kind);
+    }
+
     fn scan_body(u32 mid, Compiler* lx, u32* copied, u32 nesting) {
         ModNode* node = &self.mods[mid];
         u32 depth = 0;
         i32 prev = TK_SEMI;
+        bool control_head = false;
         while !self.has_error && !lx->has_error {
             lx->next_token();
             i32 k = lx->cur.kind;
@@ -352,6 +515,9 @@ pub struct ModuleLoader {
                 self.scan_template(mid, lx, copied, nesting);
                 prev = TK_STR;
                 continue;
+            }
+            if depth == 0 && k == TK_LPAREN {
+                control_head = prev == TK_IF || prev == TK_WHILE || prev == TK_FOR || prev == TK_WITH;
             }
             if k == TK_LBRACE || k == TK_LBRACK || k == TK_LPAREN { depth += 1; }
             if k == TK_RBRACE || k == TK_RBRACK || k == TK_RPAREN {
@@ -377,27 +543,35 @@ pub struct ModuleLoader {
             node->body.push_bytes(&lx->src[*copied], start - *copied);
             if expr && lx->cur.kind == TK_DOT {
                 lx->next_token();
-                if !lx->is_cur_kw("meta") { self.fail("expected import.meta"); return; }
-                node->meta = true;
-                node->body.push("@meta");
-                end = lx->pos;
-            } else if expr {
-                lx->next_token();
-                if !top && lx->cur.kind == TK_RPAREN && (prev == TK_LBRACE || prev == TK_COMMA) {
-                    // Object or class method named import().
-                    node->body.push("import()");
-                } else {
-                    u32 dep = self.specifier(mid, lx, true);
-                    if self.has_error { return; }
-                    lx->next_token();
-                    if lx->cur.kind == TK_COMMA { lx->next_token(); }
-                    if lx->cur.kind != TK_RPAREN { self.fail("expected ')' after dynamic import"); return; }
-                    self.dynamic = true;
-                    if dep == MOD_NONE { node->body.push("@missing()"); }
-                    else { node->body.push("@dynamic("); node->body.number(dep); node->body.push(")"); }
+                if lx->is_cur_kw("meta") {
+                    if self.script_entry && mid == 0 { self.fail("import.meta outside module"); return; }
+                    node->meta = true;
+                    node->body.push("@meta");
+                    *copied = lx->pos;
+                    lx->prev_can_end_expr = true;
+                    prev = TK_IDENT;
+                    continue;
                 }
-                end = lx->pos;
-            } else if k == TK_IMPORT || lx->cur.kind == TK_LBRACE || lx->cur.kind == TK_STAR {
+                if !lx->is_cur_kw("source") && !lx->is_cur_kw("defer") {
+                    self.fail("invalid import expression"); return;
+                }
+                lx->next_token();
+            }
+            if expr {
+                self.dynamic_site(mid, lx);
+                *copied = start;
+                lx->pos = end; lx->line = line;
+                lx->prev_can_end_expr = false;
+                prev = k;
+                continue;
+            }
+            if prev == TK_ELSE || prev == TK_DO || prev == TK_COLON || (prev == TK_RPAREN && control_head) {
+                self.fail("module declaration outside top level"); return;
+            }
+            if self.script_entry && mid == 0 {
+                self.fail("unexpected module declaration in script"); return;
+            }
+            if k == TK_IMPORT || lx->cur.kind == TK_LBRACE || lx->cur.kind == TK_STAR {
                 end = self.parse_list(mid, lx, k == TK_IMPORT);
                 node->body.push(";\n");
             } else {
@@ -418,19 +592,50 @@ pub struct ModuleLoader {
         if depth != 0 || nesting != 0 { self.fail("unclosed delimiter in module"); }
     }
 
+    fn scan_source(u32 mid, const u8* src, u32 n) {
+        ModNode* node = &self.mods[mid];
+        Compiler lx;
+        lx.src = src;
+        lx.src_len = n;
+        lx.mod = self.m;
+        u32 copied = 0;
+        self.scan_body(mid, &lx, &copied, 0);
+        if !self.has_error { node->body.push_bytes(&src[copied], n - copied); }
+        if node->body.failed { self.fail("cannot allocate module body"); }
+    }
+
+    fn scan_resource(u32 mid, const u8* src, u32 n) {
+        ModNode* node = &self.mods[mid];
+        if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+            src = &src[3]; n -= 3;
+        }
+        if node->kind == MOD_JSON {
+            // Reject bad JSON at link time before executing any dependency.
+            // The eventual value belongs to the target VM, never this heap.
+            XjsMem mem;
+            mem.setup(null, null, null, null, 8 * 1024 * 1024);
+            IsolateHeap check;
+            check.init_with_mem(mem);
+            defer check.destroy();
+            JsVal result = xjs_json_parse(&check, self.m as <const SharedModule*>, null, src, n);
+            if check.mem.oom || result == JS_EXCEPTION_V {
+                self.fail(check.mem.oom ? "JSON module too large" : "invalid JSON module"); return;
+            }
+        }
+        self.bind(mid, false, self.default_atom, self.m->intern_cstr("@value"));
+        node->body.push(node->kind == MOD_JSON ? "const @value=@json(" : "const @value=(");
+        node->body.string_literal(src, n);
+        node->body.push(");\n");
+        if node->body.failed { self.fail("cannot allocate module resource"); }
+    }
+
     fn scan_module(u32 mid) {
         ModNode* node = &self.mods[mid];
         u32 n = 0;
         if let src = self.read_file(node->path as <const char*>, &n) {
             defer free(src as <void*>);
-            Compiler lx;
-            lx.src = src;
-            lx.src_len = n;
-            lx.mod = self.m;
-            u32 copied = 0;
-            self.scan_body(mid, &lx, &copied, 0);
-            if !self.has_error { node->body.push_bytes(&src[copied], n - copied); }
-            if node->body.failed { self.fail("cannot allocate module body"); }
+            if node->kind == MOD_JS { self.scan_source(mid, src, n); }
+            else { self.scan_resource(mid, src, n); }
         } else {
             self.has_error = true;
             _ = snprintf(&self.err_msg[0], 256, "cannot read module: %s", node->path as <const char*>);
@@ -469,6 +674,7 @@ pub struct ModuleLoader {
     // Resolve to (module, local name), not to an intermediate export alias.
     // Two paths through a diamond can legally name the very same binding.
     fn origin(u32 mid, u32 name, u32 depth) -> u64 {
+        if self.mods[mid].invalid { return MOD_MISSING; }
         if name == MOD_NONE { return ((mid as <u64>) << 32) | (MOD_NONE as <u64>); }
         ModuleScope* info = &self.scopes[mid];
         i32 idx = info->find(name, false);
@@ -504,9 +710,44 @@ pub struct ModuleLoader {
         return result;
     }
 
-    fn link() {
+    // Static dependencies participate in entry linking. A module
+    // reachable only through import() rejects that call instead.
+    fn mark_required() {
+        self.mods[0].required = true;
+        bool changed = true;
+        while changed {
+            changed = false;
+            for (u32 i = 0; i < self.mod_count; i++) {
+                ModNode* node = &self.mods[i];
+                if !node->required { continue; }
+                for (u32 j = 0; j < node->count; j++) {
+                    ModNode* dep = &self.mods[node->deps[j]];
+                    if !dep->required { dep->required = true; changed = true; }
+                }
+            }
+        }
+    }
+
+    fn propagate_link_errors() {
+        bool changed = true;
+        while changed {
+            changed = false;
+            for (u32 i = 0; i < self.mod_count; i++) {
+                ModNode* node = &self.mods[i];
+                if node->invalid { continue; }
+                for (u32 j = 0; j < node->count; j++) {
+                    if self.mods[node->deps[j]].invalid {
+                        node->invalid = true; changed = true; break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn link(u32 first = 0) {
         self.collect_star_names();
-        for (u32 mid = 0; mid < self.mod_count && !self.has_error; mid++) {
+        for (u32 mid = first; mid < self.mod_count && !self.has_error; mid++) {
+            if self.mods[mid].invalid { continue; }
             ModuleScope* info = &self.scopes[mid];
             for (u32 i = 0; i < info->count; i++) {
                 ModuleBinding* e = &info->bindings[i];
@@ -514,6 +755,7 @@ pub struct ModuleLoader {
                 u64 target = e->via_star ? self.origin(mid, e->name, 0) : self.origin(e->dep, e->source, 0);
                 if target == MOD_AMBIGUOUS && e->via_star { e->ambiguous = true; continue; }
                 if target == MOD_AMBIGUOUS || target == MOD_MISSING {
+                    if !self.mods[mid].required { self.mods[mid].invalid = true; break; }
                     self.has_error = true;
                     self.resolution_error = true;
                     _ = snprintf(&self.err_msg[0], 256, "%s export '%.*s' imported by %s",
@@ -540,9 +782,8 @@ pub struct ModuleLoader {
     }
 
     fn before(u32 a, u32 b) -> bool {
-        u32 na = self.m->atom_len(a); u32 nb = self.m->atom_len(b);
-        i32 cmp = memcmp(self.m->atom_ptr(a), self.m->atom_ptr(b), (na < nb ? na : nb) as <usize>);
-        return cmp == 0 ? na < nb : cmp < 0;
+        return utf16_compare(self.m->atom_ptr(a), self.m->atom_len(a),
+                             self.m->atom_ptr(b), self.m->atom_len(b)) < 0;
     }
 
     fn emit_namespace(u32 mid, StrBuf* out) {
@@ -558,16 +799,20 @@ pub struct ModuleLoader {
                 j -= 1;
             }
         }
-        out->push("@ns["); out->number(mid); out->push("]=@freeze({");
+        out->push("@ns["); out->number(mid); out->push("]=@freeze(");
+        info->namespace_pos = out->len;
+        out->push("{");
         for (u32 i = 0; i < info->count; i++) {
             ModuleBinding* e = &info->bindings[i];
             if e->imported || e->ambiguous { continue; }
-            out->push("get "); out->atom(self.m as <SharedModule*>, e->name); out->push("(){return ");
+            out->push("get "); out->quoted(self.m as <SharedModule*>, e->name); out->push("(){return ");
             if e->dep == MOD_NONE {
                 out->atom(self.m as <SharedModule*>, e->source);
             } else {
                 out->push("@ns["); out->number(e->dep); out->push("]");
-                if e->source != MOD_NONE { out->push("."); out->atom(self.m as <SharedModule*>, e->source); }
+                if e->source != MOD_NONE {
+                    out->push("["); out->quoted(self.m as <SharedModule*>, e->source); out->push("]");
+                }
             }
             out->push(";},");
         }
@@ -578,6 +823,13 @@ pub struct ModuleLoader {
         ModuleScope* info = &self.scopes[mid];
         ModNode* node = &self.mods[mid];
         out->push("@fn["); out->number(mid); out->push("]=function()");
+        info->proto = MOD_NONE;
+        info->top_await = false;
+        if node->invalid {
+            info->brace_pos = MOD_NONE;
+            out->push("{throw new SyntaxError('Invalid module dependency');};\n");
+            return;
+        }
         info->brace_pos = out->len;
         out->push("{\n");
         if node->meta {
@@ -594,25 +846,59 @@ pub struct ModuleLoader {
         // Publish the namespace before traversing edges. A cyclic reader can
         // call hoisted functions now, while uninitialized lexicals still throw.
         if node->count == 1 {
-            out->push("const @job=@start("); out->number(node->deps[0] as <u32>); out->push(");if(@job) await @job;\n");
+            out->push("const @job=@start("); out->number(node->deps[0] as <u32>); out->push(","); out->number(mid); out->push(");if(@job) await @job;\n");
         } else if node->count > 1 {
             out->push("const @wait=[];let @job;\n");
             for (u32 i = 0; i < node->count; i++) {
-                out->push("@job=@start("); out->number(node->deps[i] as <u32>); out->push(");if(@job)@wait.push(@job);\n");
+                out->push("@job=@start("); out->number(node->deps[i] as <u32>); out->push(","); out->number(mid); out->push(");if(@job)@wait.push(@job);\n");
             }
             out->push("if(@wait.length===1) await @wait[0]; else if(@wait.length) await @all(@wait);\n");
         }
         info->body_pos = out->len;
         out->push_bytes(node->body.data as <const u8*>, node->body.len);
         out->push("\n};\n");
+        node->body_end = out->len;
+    }
+
+    // Members of a strongly connected component share the evaluation
+    // result seen by external importers. Inside the component a back edge
+    // must still see the in-progress member to avoid awaiting its own job.
+    fn emit_cycles(StrBuf* out, u32 first) {
+        u64[64] reachable;
+        for (u32 i = first; i < self.mod_count; i++) {
+            reachable[i] = 0;
+            ModNode* node = &self.mods[i];
+            for (u32 j = 0; j < node->count; j++) {
+                reachable[i] |= (1 as <u64>) << node->deps[j];
+            }
+        }
+        for (u32 k = first; k < self.mod_count; k++) {
+            for (u32 i = first; i < self.mod_count; i++) {
+                if (reachable[i] & ((1 as <u64>) << k)) != 0 { reachable[i] |= reachable[k]; }
+            }
+        }
+        for (u32 i = first; i < self.mod_count; i++) {
+            for (u32 j = first; j <= i; j++) {
+                if (reachable[i] & ((1 as <u64>) << j)) == 0 ||
+                   (reachable[j] & ((1 as <u64>) << i)) == 0 { continue; }
+                out->push("@group["); out->number(i); out->push("]=");
+                out->number(j); out->push(";\n");
+                break;
+            }
+        }
     }
 
     fn emit_bundle(StrBuf* out) {
-        out->push("\"use strict\";\n(function(){\n");
+        if self.script_entry { out->push("const @dynamic=(function(){\"use strict\";\n"); }
+        else { out->push("\"use strict\";\n(function(){\n"); }
         out->push("const @ns=[],@fn=[],@jobs=[],@seen=[];\n");
-        out->push("const @freeze=o=>Object.freeze(Object.setPrototypeOf(o,null)),@all=a=>Promise.all(a);\n");
+        out->push("const @freeze=o=>{Object.defineProperty(o,Symbol.toStringTag,{value:'Module'});return Object.freeze(Object.setPrototypeOf(o,null));};\n");
+        out->push("const @all=a=>Promise.all(a);\n");
         if self.dynamic { out->push("const @failed=[],@errors=[];\n"); }
-        out->push("function @start(i){\n");
+        out->push("const @group=[],@root=[];\n");
+        self.emit_cycles(out, 0);
+        out->push("function @start(i,parent){\n");
+        out->push("const g=@group[i];if(g!==undefined){if(@root[g]===undefined)@root[g]=i;else if(@group[parent]!==g)i=@root[g];}\n");
         if self.dynamic { out->push("if(@failed[i])throw @errors[i];\n"); }
         out->push("if(@seen[i])return @jobs[i];@seen[i]=true;const f=@fn[i];\n");
         if self.dynamic { out->push("try{"); }
@@ -620,14 +906,51 @@ pub struct ModuleLoader {
         if self.dynamic { out->push("}catch(err){@errors[i]=err;@failed[i]=true;throw err;}"); }
         out->push("}\n");
         if self.dynamic {
-            out->push("const @dynamic=i=>Promise.resolve().then(()=>@start(i)).then(()=>@ns[i]);\n");
-            out->push("const @missing=()=>Promise.reject(new TypeError('Module not found'));\n");
+            if !self.runtime_lookup {
+                out->push("function @resolve(from,key,kind){\n");
+                out->push_bytes(self.routes.data as <const u8*>, self.routes.len);
+                out->push("return -1;}\n");
+            }
+            out->push("const @keys=Object.keys;\n");
+            out->push("async function @dynamic(spec,opts,phase,from){\n");
+            out->push("const key=`${spec}`;let kind=0;\n");
+            out->push("if(opts!==undefined){\n");
+            out->push("if(opts===null||typeof opts!=='object'&&typeof opts!=='function')throw new TypeError('Invalid import options');\n");
+            out->push("const attrs=opts.with;\n");
+            out->push("if(attrs!==undefined){\n");
+            out->push("if(attrs===null||typeof attrs!=='object'&&typeof attrs!=='function')throw new TypeError('Invalid import attributes');\n");
+            out->push("const names=@keys(attrs);let invalid=false;\n");
+            out->push("for(let i=0;i<names.length;i++){let k=names[i],v=attrs[k];\n");
+            out->push("if(k==='type'&&v==='json')kind=1;else if(k==='type'&&v==='text')kind=2;else invalid=true;}\n");
+            out->push("if(invalid)throw new TypeError('Unsupported import attributes');\n");
+            out->push("}}\n");
+            if self.runtime_lookup {
+                out->push("await 0;const ref=@lookup(from,key,kind);\n");
+                out->push("const id=typeof ref==='function'?ref()(@ns,@fn,@start,@dynamic,@freeze,@all,@group):ref;\n");
+                out->push("if(id===-2)throw new SyntaxError('Invalid module dependency');\n");
+            } else { out->push("const id=@resolve(from,key,kind);await 0;\n"); }
+            out->push("if(id<0)throw new TypeError('Module not found');\n");
+            out->push("if(phase===1)throw new SyntaxError('No source object for a JavaScript module');\n");
+            out->push("if(phase===2)throw new TypeError('Deferred import is unavailable');\n");
+            out->push("await @start(id);return @ns[id];}\n");
         }
-        for (u32 i = 0; i < self.mod_count; i++) { self.emit_module(i, out); }
-        out->push("return @start(0);\n})()\n");
+        for (u32 i = self.script_entry ? 1 : 0; i < self.mod_count; i++) { self.emit_module(i, out); }
+        if self.script_entry {
+            out->push("return @dynamic;\n})();\n");
+            self.script_start = out->len;
+            out->push_bytes(self.mods[0].body.data as <const u8*>, self.mods[0].body.len);
+        } else { out->push("return @start(0);\n})()\n"); }
     }
 
-    fn mark_async_modules() {
+    fn emit_extension(StrBuf* out, u32 first) {
+        out->push("(function(@ns,@fn,@start,@dynamic,@freeze,@all,@group){\"use strict\";\n");
+        self.emit_cycles(out, first);
+        for (u32 i = 0; i < first; i++) { self.scopes[i].brace_pos = MOD_NONE; }
+        for (u32 i = first; i < self.mod_count; i++) { self.emit_module(i, out); }
+        out->push("return "); out->number(first); out->push(";})\n");
+    }
+
+    fn mark_async_modules(u32 first) {
         // The compiler records actual top-level awaits, excluding nested
         // functions and the conditional awaits in generated dependency code.
         bool changed = true;
@@ -645,65 +968,208 @@ pub struct ModuleLoader {
             }
         }
         for (u32 i = 0; i < self.mod_count; i++) {
+            if i < first || (self.script_entry && i == 0) || self.mods[i].invalid { continue; }
             if self.scopes[i].proto >= self.m->protos_len { self.fail("missing module body"); return; }
             if self.scopes[i].top_await { self.m->protos[self.scopes[i].proto].flags |= FN_FLAG_ASYNC; }
         }
-        self.m->protos[self.m->entry_proto].flags |= FN_FLAG_MODULE;
+        if first == 0 && !self.script_entry { self.m->protos[self.m->entry_proto].flags |= FN_FLAG_MODULE; }
     }
 
-    pub fn is_es_module(const char* path, const u8* src, u32 len) -> bool {
+    // Scripts keep their own top-level scope, including any strict
+    // directive. Only the linked module graph runs inside the factory.
+    pub fn needs_loader(const char* path, const u8* src, u32 len, bool script_only = false) -> bool {
+        self.script_entry = false;
         usize n = strlen(path);
-        if n >= 4 && strcmp(&path[n - 4], ".mjs") == 0 { return true; }
+        if !script_only && n >= 4 && strcmp(&path[n - 4], ".mjs") == 0 { return true; }
+        // Most scripts contain neither keyword. Avoid a redundant lexer
+        // pass, including for scripts evaluated through a file host.
+        bool keyword = false;
+        for (u32 i = 0; i + 6 <= len; i++) {
+            if (src[i] == 105 && memcmp(&src[i], "import", 6) == 0) ||
+               (!script_only && src[i] == 101 && memcmp(&src[i], "export", 6) == 0) {
+                keyword = true; break;
+            }
+        }
+        if !keyword { return false; }
         Compiler lx;
         lx.src = src;
         lx.src_len = len;
         i32 prev = TK_SEMI;
         u32 depth = 0;
+        bool dynamic = false;
         while !lx.has_error {
             lx.next_token();
             i32 k = lx.cur.kind;
             if k == TK_EOF { break; }
-            if k == TK_BACKTICK { lx.skip_template_literal(); }
+            if k == TK_BACKTICK {
+                u32 start = lx.pos;
+                lx.skip_template_literal();
+                for (u32 i = start; i + 6 <= lx.pos; i++) {
+                    if memcmp(&src[i], "import", 6) == 0 { dynamic = true; break; }
+                }
+            }
             if k == TK_LBRACE || k == TK_LBRACK || k == TK_LPAREN { depth += 1; }
-            if depth == 0 && prev != TK_DOT && prev != TK_QUEST_DOT && (k == TK_EXPORT || k == TK_IMPORT) { return true; }
+            if prev != TK_DOT && prev != TK_QUEST_DOT {
+                if script_only && lx.is_cur_kw("eval") { dynamic = true; }
+                if !script_only && depth == 0 && k == TK_EXPORT { return true; }
+                if k == TK_IMPORT {
+                    u32 saved = lx.pos; i32 line = lx.line;
+                    lx.next_token();
+                    if lx.cur.kind == TK_LPAREN || lx.cur.kind == TK_DOT {
+                        if lx.cur.kind == TK_DOT {
+                            lx.next_token();
+                            if lx.is_cur_kw("meta") && !script_only { return true; }
+                        }
+                        dynamic = true;
+                    } else if !script_only && depth == 0 { return true; }
+                    lx.pos = saved; lx.line = line; lx.prev_can_end_expr = false;
+                }
+            }
             if depth > 0 && (k == TK_RBRACE || k == TK_RBRACK || k == TK_RPAREN) { depth -= 1; }
             prev = k;
         }
-        return false;
+        self.script_entry = dynamic;
+        return dynamic;
     }
 
-    pub fn compile_entry(SharedModule* m, const char* entry_path) -> bool {
-        defer self.destroy();
-        self.m = m;
-        self.has_error = false;
-        self.resolution_error = false;
-        self.dynamic = false;
-        self.default_atom = m->intern_cstr("default");
-        _ = self.register_module(MOD_NONE, entry_path as <const u8*>, strlen(entry_path) as <u32>, false);
-        for (u32 i = 0; i < self.mod_count && !self.has_error; i++) {
-            self.scan_module(i);
-            if i > 0 && self.has_error { self.resolution_error = true; }
-        }
-        if self.has_error { return false; }
-        self.link();
-        if self.has_error { return false; }
+    // On a syntax error in a lazy dependency discard the partial code
+    // and emit a rejecting stub. Atom IDs remain interned and stable.
+    fn compile_graph(SharedModule* m, bool script_eval, u32 first = 0) -> bool {
+        self.propagate_link_errors();
         StrBuf bundled;
         defer bundled.destroy();
-        self.emit_bundle(&bundled);
-        if bundled.failed { self.fail("cannot allocate module bundle"); return false; }
+        if first != 0 { self.emit_extension(&bundled, first); }
+        else { self.emit_bundle(&bundled); }
+        if bundled.failed || self.routes.failed { self.fail("cannot allocate module bundle"); return false; }
         Compiler compiler;
         compiler.regexp_driver = self.regexp_driver;
         compiler.modules = &self.scopes[0];
         compiler.module_count = self.mod_count;
-        if !compiler.compile(m, bundled.data as <const u8*>, bundled.len) {
-            // The entry is emitted first. A syntax error in a dependency
-            // occurs while resolving the entry, before its evaluation.
-            if self.mod_count > 1 && compiler.error_pos >= self.scopes[1].brace_pos {
-                self.resolution_error = true;
-            }
-            self.fail(&compiler.err_msg[0]); return false;
+        compiler.script_start = first != 0 ? MOD_NONE : self.script_start;
+        compiler.is_eval_mode = script_eval;
+        u32 code = m->code_len;
+        u32 consts = m->consts_len;
+        u32 globals = m->globals_len;
+        u32 protos = m->protos_len;
+        u32 upvals = m->upvals_len;
+        u32 ics = m->ic_total;
+        u32 entry = m->entry_proto;
+        if compiler.compile(m, bundled.data as <const u8*>, bundled.len) {
+            self.mark_async_modules(first);
+            return true;
         }
-        self.mark_async_modules();
+        m->code_len = code;
+        m->consts_len = consts;
+        m->globals_len = globals;
+        m->protos_len = protos;
+        m->upvals_len = upvals;
+        m->ic_total = ics;
+        m->entry_proto = entry;
+        for (u32 i = first == 0 ? 1 : first; i < self.mod_count; i++) {
+            ModNode* node = &self.mods[i];
+            if node->invalid || compiler.error_pos < self.scopes[i].brace_pos ||
+               compiler.error_pos >= node->body_end { continue; }
+            if node->required { self.resolution_error = true; break; }
+            node->invalid = true;
+            return false;
+        }
+        self.fail(&compiler.err_msg[0]);
+        return false;
+    }
+
+    // Only a source-file host installs this resolver. Offline bytecode
+    // contains its own routes and never needs access to the filesystem.
+    pub fn attach(VmIsolate* iso) {
+        if !self.runtime_lookup || !self.dynamic || self.m == null { return; }
+        i32 slot = self.m->find_global(self.m->intern_cstr("@lookup"));
+        if slot < 0 || (slot as <u32>) >= iso->globals_len { return; }
+        self.owner = iso;
+        self.resolver = iso->heap.register_host_native(resolve_import, self as <void*>);
+        if self.resolver == MOD_NONE { return; }
+        iso->globals[slot as <u32>] = val_native_func(self.resolver);
+    }
+
+    pub fn detach() {
+        if let iso = self.owner {
+            if self.resolver != MOD_NONE {
+                iso->heap.host_natives[self.resolver - HOST_NATIVE_BASE].user_data = null;
+            }
+        }
+        self.owner = null;
+    }
+
+    // Return an existing module id or a compiled function that extends
+    // the same namespace/job tables. Publication happens in the calling
+    // JS frame, before any dependency starts evaluating.
+    fn load_relative(u32 from, JsVal spec, u8 kind) -> JsVal {
+        if self.owner == null || self.m == null || from >= self.mod_count { return val_i32(-1); }
+        VmIsolate* iso = self.owner as <VmIsolate*>;
+        SharedModule* m = self.m as <SharedModule*>;
+        const u8*? src = null; u32 len = 0;
+        iso->get_str_slice(spec, &src, &len);
+        if src == null || len == 0 { return val_i32(-1); }
+        u32 first = self.mod_count;
+        self.has_error = false;
+        self.resolution_error = false;
+        u32 id = self.register_module(from, src as <const u8*>, len, true, kind);
+        if id == MOD_NONE { return val_i32(-1); }
+        if id < first { return val_u32(id); }
+        for (u32 i = first; i < self.mod_count && !self.has_error; i++) {
+            self.scan_module(i);
+        }
+        if !self.has_error { self.link(first); }
+        u32 entry = m->entry_proto;
+        while !self.has_error {
+            if self.compile_graph(m, false, first) { break; }
+        }
+        u32 proto = m->entry_proto;
+        m->entry_proto = entry;
+        if self.has_error {
+            self.discard_from(first);
+            return val_i32(-2);
+        }
+        iso->sync_module(m);
+        return val_func(proto);
+    }
+
+    pub fn compile_entry(SharedModule* m, const char* entry_path, const u8*? script = null, u32 len = 0) -> bool {
+        self.m = m;
+        self.has_error = false;
+        self.resolution_error = false;
+        self.dynamic = self.script_entry;
+        self.script_start = MOD_NONE;
+        self.default_atom = m->intern_cstr("default");
+        _ = self.register_module(MOD_NONE, entry_path as <const u8*>, strlen(entry_path) as <u32>, false);
+        for (u32 i = 0; i < self.mod_count && !self.has_error; i++) {
+            if i == 0 && script != null { self.scan_source(0, script as <const u8*>, len); }
+            else { self.scan_module(i); }
+            if i > 0 && self.has_error {
+                // A scan may discover a static edge into an earlier lazy
+                // import. Wait for the complete graph before classifying it.
+                self.mods[i].invalid = true;
+                self.has_error = false;
+                self.resolution_error = false;
+            }
+        }
+        if self.has_error { return false; }
+        self.mark_required();
+        for (u32 i = 1; i < self.mod_count; i++) {
+            if self.mods[i].invalid && self.mods[i].required {
+                self.has_error = true; self.resolution_error = true;
+                return false;
+            }
+        }
+        self.link();
+        while !self.has_error {
+            if self.compile_graph(m, script != null) { break; }
+        }
         return !self.has_error;
     }
+}
+priv fn resolve_import(void*? vm, void*? data, JsVal receiver, i32 argc, const JsVal*? argv) -> JsVal {
+    if data == null || argc != 3 || argv == null || !val_is_num(argv[0]) || !val_is_str(argv[1]) || !val_is_num(argv[2]) {
+        return val_i32(-1);
+    }
+    ModuleLoader* loader = data as <ModuleLoader*>;
+    return loader->load_relative(val_to_i32(argv[0]) as <u32>, argv[1], val_to_i32(argv[2]) as <u8>);
 }

@@ -50,8 +50,10 @@ fn main(i32 argc, char** argv) -> i32 {
             SharedModule m;
             m.init();
             ModuleLoader ml;
+            defer ml.destroy();
+            ml.runtime_lookup = !compile_file;
             bool ok = false;
-            if ml.is_es_module(path, buf, len) {
+            if ml.needs_loader(path, buf, len) {
                 free(buf as <void*>);
                 ok = ml.compile_entry(&m, path);
                 if !ok {
@@ -86,6 +88,8 @@ fn main(i32 argc, char** argv) -> i32 {
             if use_jit {
                 iso.attach_jit(jit_arm32_create(), jit_arm32_dispatch, jit_arm32_destroy);
             }
+            ml.attach(&iso);
+            defer ml.detach();
             u64 t0 = now_ns();
             _ = iso.run();
             i32 status = iso.finish_script();
