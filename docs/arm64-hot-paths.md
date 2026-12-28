@@ -1,6 +1,6 @@
 # XJS on macOS ARM64 · 2026-12-27 to 2026-12-28
 
-The first pass improved parameter-bound loops, nested calls and reads across two common object layouts. The [second pass](#object-allocation-and-deep-reads) measured temporary objects, deep property reads and closure captures against `a3a822f`. The [third pass](#large-graphs-under-an-8-mib-budget) brought the full VDOM and JSON fixtures under the 8 MiB host allocator limit. The [current tests](#reusing-one-vm) run both fixtures in either order on one VM and [measure the cost of the semantic changes](#semantic-regressions-and-performance).
+The first pass improved parameter-bound loops, nested calls and reads across two common object layouts. The [second pass](#object-allocation-and-deep-reads) measured temporary objects, deep property reads and closure captures against `a3a822f`. The [third pass](#large-graphs-under-an-8-mib-budget) brought the full VDOM and JSON fixtures under the 8 MiB host allocator limit. The [current tests](#reusing-one-vm) run both fixtures in either order on one VM. See the [latest comparison](#cost-of-the-test262-changes) for the cost of the Test262 changes and [engine binary comparison](#engine-binary-comparison) for the release files.
 
 ## Method
 
@@ -89,7 +89,7 @@ At VM safe points the collection interval now starts at 1,536 allocations, with 
 
 ### Whole scripts and the 8 MiB target
 
-Across all 15 scripts, the sum of the medians for nine alternating CLI runs was effectively flat at 169.36 → 169.70 ms. Separate instrumented runs sampled `iso.heap.mem.peak_bytes` and `iso.heap.gc_runs` after draining microtasks. In the CLI the VM itself lives on the stack. The figures below cover its allocator with no budget limit.
+Across all 15 scripts, the sum of the medians for nine alternating CLI runs was effectively flat at 169.36 → 169.70 ms. Separate instrumented runs sampled `iso.heap.mem.peak_bytes` and `iso.heap.gc_runs` after draining microtasks. In those CLI builds the VM itself lived on the stack. The figures below cover its allocator with no budget limit.
 
 | Script | Median ms before → after | Peak bytes before → after | Collections before → after |
 |---|---:|---:|---:|
@@ -124,11 +124,11 @@ The custom allocator and `xjs_stats` agreed on each peak. Destruction left zero 
 
 The sum of the 15 per-script medians over 11 alternating CLI runs fell from 174.61 to 164.87 ms. In a separate 31-run check the VDOM median rose from 15.00 to 15.71 ms (+4.7%). JSON fell from 21.72 to 16.53 ms (−23.9%). The class tree was flat at 8.82 → 8.84 ms. The size-optimized runtime's ARM64 `__text` grew by 584 bytes to 68,612 bytes.
 
-The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. At `f997238` the writer kept XJB3 for modules without that opcode. The [current writer](../README.md#building-and-verifying) selects XJB3 through XJB9 according to the instructions used.
+The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN`. The compiler now distinguishes JavaScript addition from numeric increments and subtraction. Both use the same guarded integer path in native code. XJB4 marks modules using `OP_JS_ADDI` so older readers reject them. At `f997238` the writer kept XJB3 for modules without that opcode. The [current writer](../README.md#building-and-verifying) selects XJB3 through XJBB according to the instructions used.
 
 ## Reusing one VM
 
-The [C11 host test](../tests/c_host_test.c) now alternates four evaluations on
+At `5391aa4` the [C11 host test](../tests/c_host_test.c) alternates four evaluations on
 one VM with an 8 MiB limit and the standard library installed. It calls
 `xjs_gc_collect(vm)` between scripts. The first evaluation in each row gives
 the fresh-VM peak. The two runs with an interrupt handler force interpreter
@@ -136,8 +136,8 @@ dispatch and produce the same peaks as the default ARM64 runs.
 
 | Evaluation order | First peak | Peak over four evaluations | Remaining budget |
 |---|---:|---:|---:|
-| JSON → VDOM → JSON → VDOM | 7,307,235 B | 7,310,582 B | 1,078,026 B |
-| VDOM → JSON → VDOM → JSON | 6,732,398 B | 7,311,374 B | 1,077,234 B |
+| JSON → VDOM → JSON → VDOM | 7,332,971 B | 7,333,718 B | 1,054,890 B |
+| VDOM → JSON → VDOM → JSON | 6,635,392 B | 7,334,246 B | 1,054,362 B |
 
 Every VDOM evaluation returned 40,000 and every JSON evaluation returned
 3,302,120 through the log callback. The host and VM agreed on peak bytes.
@@ -162,13 +162,14 @@ orders with and without JIT dispatch, giving 256 verified results.
 
 | First fixture | Eval peak at 4 | Eval peak at 32 | Pinned peak at 4 | Pinned peak at 32 |
 |---|---:|---:|---:|---:|
-| VDOM | 7,311,374 B | 7,328,846 B | 7,310,078 B | 7,310,078 B |
-| JSON | 7,310,582 B | 7,328,054 B | 7,310,078 B | 7,310,078 B |
+| VDOM | 7,334,246 B | 7,343,990 B | 7,333,502 B | 7,333,502 B |
+| JSON | 7,333,718 B | 7,343,462 B | 7,333,502 B | 7,333,502 B |
 
 Each new evaluation appends compiled code to the shared module and grows
 the [VM's inline cache](../src/vm.cx). Across 14 additional pairs of scripts
-the tracked peak rose by 17,472 bytes. The two scripts add 45 cache entries
-per pair, accounting for `14 × 45 × 24 = 15,120` bytes of that increase.
+the tracked peak rose by 9,744 bytes in either order. With pinned functions
+the peak stayed at 7,333,502 bytes. The repeated evaluations triggered 367
+collections in 32 runs, compared with 368 for the pinned functions.
 A long-lived host can reuse compiled functions for recurring work. The
 test checks that the peak stays flat after warmup and that destruction
 releases all tracked blocks.
@@ -382,14 +383,97 @@ The compact runtime measured 151,240 bytes, including 121,904 bytes of
 to 433.0 KiB. The extra Test262 host and module bridge are test-only builds.
 The [8 MiB measurements](#reusing-one-vm) use the production C archive.
 
+## Cost of the Test262 changes
+
+This comparison uses the [first full run](test262.md#measured-baseline)
+at `31009dd`, the [language fixes](https://github.com/shezw/xjs/commit/af5c9aa002df429acbc7203342306ca7bc634676)
+through `af5c9aa` and the [current compiler](https://github.com/shezw/xjs/commit/5391aa452fc81cc92a9785264b4a2832deb5c3ad)
+at `5391aa4`. All three builds used the RegExp-enabled CLI, Apple Clang 21
+at `-O3` and the same M4. The rows report median `bench-file` times in
+milliseconds over 21 rounds. Each round shuffled the script and mode pairs
+and rotated the order of the three builds. All 1,890 outputs matched the
+recorded Node and QuickJS results. The [README](../README.md#performance)
+uses the best of three runs for cross-engine comparisons.
+
+| Script | `31009dd` JIT | `af5c9aa` JIT | `5391aa4` JIT | `31009dd` interpreter | `af5c9aa` interpreter | `5391aa4` interpreter |
+|---|---:|---:|---:|---:|---:|---:|
+| 01_tight_loop | 15.589 | 17.564 | 15.784 | 58.875 | 72.014 | 65.013 |
+| 02_fib32 | 15.926 | 15.792 | 15.724 | 127.159 | 139.116 | 138.106 |
+| 03_obj_ic_prop | 9.345 | 9.512 | 9.421 | 45.131 | 44.716 | 45.596 |
+| 04_sieve200k | 3.316 | 3.625 | 3.506 | 8.068 | 9.783 | 9.129 |
+| 05_physics_f64 | 57.738 | 58.259 | 56.984 | 187.574 | 198.105 | 207.607 |
+| 06_aster_vdom | 16.258 | 17.470 | 17.326 | 16.866 | 17.959 | 18.429 |
+| 07_aster_json | 15.035 | 16.153 | 15.995 | 15.065 | 16.236 | 16.390 |
+| 08_aster_numeric | 4.274 | 4.376 | 4.314 | 13.619 | 14.394 | 14.286 |
+| 09_closures_hof | 7.456 | 8.145 | 7.970 | 11.097 | 11.891 | 11.857 |
+| 10_class_dom_tree | 9.525 | 9.331 | 9.187 | 9.618 | 10.313 | 10.182 |
+| 11_try_catch_error | 3.136 | 3.626 | 3.564 | 3.210 | 3.631 | 3.620 |
+| 12_typed_array_dsp | 1.392 | 1.459 | 1.459 | 5.458 | 5.971 | 5.842 |
+| 13_array_str_hof | 1.226 | 1.371 | 1.364 | 1.217 | 1.340 | 1.377 |
+| 14_async_promise | 0.618 | 0.657 | 0.633 | 0.606 | 0.635 | 0.634 |
+| 15_modern_es_collections | 0.843 | 0.859 | 0.880 | 0.836 | 0.868 | 0.921 |
+| **Sum of medians** | **161.677** | **168.199** | **164.111** | **504.399** | **546.972** | **548.989** |
+
+Compared with `31009dd`, the sum of the 15 medians increased **1.51% with the JIT** and **8.84% with the interpreter**. VDOM and JSON added 1.068 ms
+and 0.960 ms to the JIT sum. In the interpreter, floating-point physics
+added 20.033 ms and recursive Fibonacci added 10.947 ms. These aggregate
+figures depend on the workload mix.
+
+Relative to `af5c9aa`, the compiler change reduced the integer loop from
+17.564 to 15.784 ms with the JIT and from 72.014 to 65.013 ms with the
+interpreter. The JIT sum fell 2.43%. The interpreter sum rose 0.37%,
+with a 9.502 ms increase on floating-point physics. Summing the timings
+in each round separately, the final build ran faster in 18 of 21 JIT
+rounds and 12 of 21 interpreter rounds.
+
+A compound assignment must read its left operand before evaluating the
+right one. If `x` starts at 1, `x += (x = 3)` produces 4. The compiler
+initially saves the old value in a temporary. Once it has compiled the
+whole function, it can remove that copy for a local in a leaf function
+without an `arguments` object if the right side only writes temporaries
+in a straight line. Calls, control flow and writes to the binding keep
+the saved value. The integer loop went from 17 instructions to 16.
+The [regressions](../tests/semantics.py) include both a direct write
+and a conversion hook that captures and overwrites the local.
+
+The compact runtime grew from 151,240 to 201,096 bytes across the full
+comparison. The timed CLI grew from 728,048 to 904,624 bytes. The CLI,
+runtime and workers now allocate each isolate through `XjsMem` so the
+JIT and module loader can refer to a stable address until their hooks
+detach. The CLI counts the isolate, registers and caches once in its
+allocator statistics. The C API already stores the isolate inside the
+host VM. See the [8 MiB tests](#reusing-one-vm) and the
+[linked binary sizes](../README.md#binary-size) for deployment costs.
+
 ## Verification
 
-- The [Test262 baseline](test262.md#measured-baseline) compares all 103,970 selected variants by file and execution mode. JIT and interpreter statuses agreed for every variant. The separate [smoke set](../tests/test262-smoke.txt) passed 77/77 in both modes with the C standard library. The CLI and runtime results are listed separately.
-- [172 scripts](../tests/semantics.py) passed 688 XJS checks across the CLI, interpreter, C host with the standard library and compile/runtime path. [22 RegExp cases](../tests/regexp.py) passed another 88 checks with libregexp enabled. Node and QuickJS matched all 194 expectations.
-- [58 module graphs](../tests/modules.py) passed 224 XJS checks, including rejection, pending evaluation and running bytecode after hiding the source tree. Node matched all 58 expectations. QuickJS matched the 55 enabled cases. The runner lists the three exceptions.
-- The compact build passed the script and module suites. Both builds read XJB3 through XJB7 fixtures with the CLI and standalone runtime. All four readers matched all 15 benchmark results for bundles from five compiler versions. Older readers rejected unsupported headers. Upgrade readers first and recompile to pick up compiler fixes.
-- The CLI self-tests, C11 and standard library tests, all 1,000 XJS checks and 15 benchmark scripts passed with AddressSanitizer and UndefinedBehaviorSanitizer. The sanitizers cover generated C and host code. They cannot instrument native instructions emitted by the JIT.
-- The ARM32 CLI and library entry points passed CX translation and host C compilation. With JIT disabled, the CLI produced byte-for-byte identical bundles to the compact ARM64 CLI for 120 scripts and modules, rejected six invalid scripts and read all 75 benchmark bundles. This checks the entry point on the M4. ARM32 execution and device memory use remain unmeasured.
+At `5391aa4` both modes of the [Test262 host](test262.md#current-results)
+passed the 116 smoke variants. The full run compared all 103,970 variants
+by path and mode against the [original baseline](test262.md#measured-baseline)
+and retained every previous pass.
+
+- [254 script cases](../tests/semantics.py), [30 RegExp cases](../tests/regexp.py)
+  and [77 module graphs](../tests/modules.py) passed 1,016, 120 and 293 XJS
+  checks respectively. The compact build passed the 1,309 script and module
+  checks. The [CLI, C host and runtime](../README.md#cross-engine-and-c-host-tests)
+  have different built-ins and module access.
+- The combined runs with Node and QuickJS passed 2,146 checks. The runners
+  document the differences in JSON reviver source for duplicate keys,
+  namespace ordering for index strings and supported module scenarios.
+- The CLI self-tests, standard library, C11 tests, 1,429 XJS checks and
+  15 scripts passed with AddressSanitizer and UndefinedBehaviorSanitizer.
+  The sanitizers cover generated C and host code. JIT-emitted instructions
+  run outside their instrumentation. The QuickJS C adapter passed the
+  buffer tests in a separate build. The worker test verified the sum of
+  two million transferred records with one, four and eight workers.
+- Both CLI builds and both standalone readers accepted XJB3 through XJBB
+  fixtures and ran 75 benchmark bundles from five compiler versions. The two
+  new XJBB fixtures ran on all four readers. Seven earlier runtime builds
+  rejected each one. Upgrade readers before deploying new bytecode.
+- The ARM32 CLI and library entry points translated to C and compiled on
+  the M4. With JIT disabled, the CLI produced 120 bundles identical to
+  the compact ARM64 build, rejected six invalid scripts and ran all 75
+  benchmark bundles. ARM32 execution and memory use still need device tests.
 
 ### Checking the ARM32 CLI on the host
 

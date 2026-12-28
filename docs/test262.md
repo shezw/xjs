@@ -45,9 +45,10 @@ async completion cannot pass. They also check that an equal number of fixes
 and regressions produces a failing comparison.
 
 With no paths or feature filters, the [runner](../tests/run_test262.py) selects
-[44 files](../tests/test262-smoke.txt) with 77 variants. The smoke set exercises
+[64 files](../tests/test262-smoke.txt) with 116 variants. The smoke set exercises
 the harness, UTF-16, BigInt, JSON, DataView, RegExp, bindings, private fields,
-generators, promises, module dependencies and top-level await. It also includes
+generators, promises, module dependencies, top-level await, computed keys,
+resource cleanup, buffer detachment and nonblocking Atomics. It also includes
 negative tests for each error phase. Treat this curated set as a regression
 check. It has no statistical interpretation.
 
@@ -64,8 +65,8 @@ python3 -B tests/run_test262.py harness
 python3 -B tests/run_test262.py built-ins/DataView/prototype/getFloat32/negative-byteoffset-throws.js --mode strict --verbose
 python3 -B tests/run_test262.py language/module-code --mode module --report build/modules.json
 python3 -B tests/run_test262.py --feature BigInt --shard 1/4 --list
-python3 -B tests/run_test262.py --all --jobs 4 --timeout 5 --report build/all.json
-python3 -B tests/run_test262.py --all --jobs 4 --timeout 5 --no-jit --report build/interpreter.json
+python3 -B tests/run_test262.py --all --jobs 4 --timeout 7 --report build/all.json
+python3 -B tests/run_test262.py --all --jobs 4 --timeout 7 --no-jit --report build/interpreter.json
 ```
 
 The two full runs currently exit with status 1. Each JSON file records the
@@ -79,7 +80,7 @@ selection. For example, after producing `build/all.json` as above, run
 
 ```bash
 bash tests/build_test262.sh
-python3 -B tests/run_test262.py --all --baseline build/all.json --report build/after.json
+python3 -B tests/run_test262.py --all --jobs 4 --timeout 7 --baseline build/all.json --report build/after.json
 ```
 
 The baseline must match the Test262 revision, engine, JIT setting and exact set
@@ -109,9 +110,16 @@ up to four workers. `--no-jit` disables JIT dispatch via the interrupt hook.
   bytes and load no harness files. A raw module still uses the module loader.
 - Each helper runs as a separate global script on the same VM, in order from
   `assert.js` to `sta.js`, then `doneprintHandle.js` for async tests and the
-  listed includes. The host supplies `print`, `$262.global`, `$262.gc` and
-  `$262.evalScript`. It drains the microtask queue. An async test must print
-  exactly one completion marker with no failure marker.
+  listed includes. The host supplies `print`, `$262.global`, `$262.gc`,
+  `$262.detachArrayBuffer` and `$262.evalScript`. The last one runs a new
+  global script in the same VM. Its `var` declarations follow script rules
+  even when the caller uses strict mode. After the host drains microtasks,
+  the runner checks for exactly one async completion marker and no failure marker
+  on tests flagged `async`.
+- The host runs `CanBlockIsFalse` tests. `Atomics.waitAsync` supports
+  notifications and deadlines within a single VM. The host drains ready
+  jobs and provides no background agents or blocking waits. Embedders
+  can use `xjs_next_wait_ms` to schedule another drain for a finite timeout.
 - Modules run from their original paths through a [test-only bridge](../tests/test262_module.cx)
   to the [CLI loader](../src/module_loader.cx). Files with `_FIXTURE` in their
   names are dependencies. They are excluded from the standalone test count.
@@ -129,16 +137,13 @@ up to four workers. `--no-jit` disables JIT dispatch via the interrupt hook.
 ### Supplemental CLI and bytecode runs
 
 Use the [RegExp-enabled executables](../README.md#enabling-regexp) to reproduce
-the supplemental measurements below.
+the supplemental measurements below. A full smoke run uses the default
+selection with each executable.
 
 ```bash
-for engine in cli rt; do
-    python3 -B tests/run_test262.py --engine "$engine" --build build/with-regexp \
-        built-ins/JSON/parse/text-negative-zero.js built-ins/BigInt/asIntN/arithmetic.js \
-        language/module-code/instn-named-bndng-const.js \
-        language/module-code/ambiguous-export-bindings/error-import-named.js \
-        language/module-code/instn-resolve-err-syntax-1.js
-done
+python3 -B tests/run_test262.py --engine cli --build build/with-regexp
+python3 -B tests/run_test262.py --engine cli --build build/with-regexp --no-jit
+python3 -B tests/run_test262.py --engine rt --build build/with-regexp
 ```
 
 `--engine cli` runs `xjs`. `--engine rt` compiles with `xjs` and executes with
@@ -147,6 +152,68 @@ alone. The standalone tools combine helper and test sources, auto-detect
 modules and expose fewer built-ins. They stage sibling fixtures in a temporary
 directory. They cannot inspect exception constructors, so runtime negatives
 are skipped. Use the default host for the primary measurement.
+
+## Current results
+
+On 2026-12-28, [XJS `5391aa4`](https://github.com/shezw/xjs/commit/5391aa452fc81cc92a9785264b4a2832deb5c3ad)
+ran the pinned suite on an Apple M4 with macOS 27.2.1, Apple Clang 21
+at `-O3`, QuickJS support sources dated 2026-06-04, Python 3.9.6 and
+PyYAML 6.0.3. Each run used four workers, a seven-second timeout per
+process and an 8 MiB VM allocator limit.
+
+The C host passed **84,700 of 96,234 executed variants (88.01%)**.
+The denominator includes 14 allocation failures and excludes 7,736 skips.
+All selected variants passed for 43,991 of 54,111 files. The ARM64 JIT
+and interpreter runs agreed on the status, phase and diagnostic of every
+`(path, mode)` pair. The table counts each pair once.
+
+| Area | Variants | Passed | Failed | OOM | Skipped |
+|---|---:|---:|---:|---:|---:|
+| `language` | 45,015 | 43,659 | 1,323 | 0 | 33 |
+| `built-ins` | 47,703 | 37,606 | 9,518 | 0 | 579 |
+| `annexB` | 1,353 | 921 | 348 | 0 | 84 |
+| `staging` | 2,791 | 2,282 | 331 | 14 | 164 |
+| `harness` | 236 | 232 | 0 | 0 | 4 |
+| `intl402` | 6,872 | 0 | 0 | 0 | 6,872 |
+| **Total** | **103,970** | **84,700** | **11,520** | **14** | **7,736** |
+
+Compared with [`31009dd`](#measured-baseline), all 47,126 prior passes
+remain. The 37,574 additional passes include 36,825 former failures, 79
+allocation failures, 30 compiler limits and 640 previously skipped cases.
+The host now runs 636 more buffer detachment variants and four
+`CanBlockIsFalse` variants. Both runs finished without crashes, timeouts,
+compiler limits, harness failures or runner errors.
+
+### Remaining failures and skips
+
+- The 11,520 failures include 10,935 at runtime, 489 during parsing, 86 in
+  async completion and 10 during module resolution. The largest group is
+  `built-ins/Temporal` with 9,256 failures. Other gaps include class
+  declarations and expressions, `super`, direct `eval`, Annex B block
+  functions, `ShadowRealm` and deferred imports.
+- Negative tests passed in 8,807 of 8,965 parse cases, 33 of 34 resolution
+  cases and 51 of 66 runtime cases. These are subsets of the totals above.
+- All 14 allocation failures come from seven `staging/sm` files in two
+  modes. They exercise large JSON arrays, Unicode strings and patterns,
+  string replacement, deep weak maps and other large allocations.
+- The runner skipped 6,872 ECMA-402 variants, 529 requiring `createRealm`,
+  224 requiring agents, 84 requiring `IsHTMLDDA`, 14 requiring blocking
+  waits and 13 requiring `AbstractModuleSource`.
+
+### Smoke results by execution environment
+
+| 64 files, 116 variants | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| C host with standard library, ARM64 JIT | 116 | 0 | 0 |
+| C host with standard library, interpreter | 116 | 0 | 0 |
+| CLI with RegExp, ARM64 JIT | 62 | 41 | 13 |
+| CLI with RegExp, interpreter | 62 | 41 | 13 |
+| Standalone runtime with RegExp | 62 | 41 | 13 |
+
+The standalone runs skip six buffer detachment cases, two nonblocking
+agent cases, two `$262.evalScript` cases and three runtime negatives.
+These runs and the local regression suites are separate from the full
+C host totals.
 
 ## Measured baseline
 
@@ -188,7 +255,7 @@ AbstractModuleSource. The 30 compiler limits involved large lists of private
 class members. The 93 OOM results include large arrays, Promise combinators
 and staging tests. The full run retains both kinds of resource failures.
 
-| Same 44-file smoke set | Passed | Failed | Skipped |
+| Original 44-file smoke set at `31009dd` | Passed | Failed | Skipped |
 |---|---:|---:|---:|
 | C host with standard library, JIT enabled | 77 | 0 | 0 |
 | C host with standard library, interpreter | 77 | 0 | 0 |
