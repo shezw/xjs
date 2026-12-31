@@ -1,6 +1,6 @@
 <!--
     XJS Engine
-    docs/test262.md    2026-12-28
+    docs/test262.md    2026-12-29
      ______     __  __     ______     ______     __     __
     /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
     \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
@@ -22,23 +22,20 @@ conformance percentage.
 
 ## Run the smoke suite
 
-From the XJS root, use the [CX toolchain and QuickJS sources](../README.md#building-and-verifying),
-Python 3.9 or newer, and PyYAML. The C host needs the sources in
-`bench/quickjs` for RegExp, Unicode and number conversion. The QuickJS CLI
-and Node are only needed by the separate cross-engine tests.
+Use the [C11 build](../README.md#building-and-verifying), Python 3.9 or
+later, PyYAML and QuickJS support sources for the standard library.
+The smoke suite needs no separate QuickJS or Node executable.
 
-```bash
+```sh
 git submodule update --init --depth 1 -- tests/test262
 python3 -m pip install PyYAML
-bash tests/build_test262.sh
-python3 -B tests/test262_runner_test.py
-python3 -B tests/run_test262.py --report build/smoke.json
-python3 -B tests/run_test262.py --no-jit
+make test262
 ```
 
-The [build script](../tests/build_test262.sh) accepts an output directory
-(default `build`), `CXC` (default `../../cxc/build/cxc2`) and `CC` (default
-`clang`). Use the same directory with `--build DIR` on both Python commands.
+[build_test262.sh](../tests/build_test262.sh) also accepts an output
+directory and forwards it to `make test262-host`. Pass `CC`, `QJS_DIR`
+or `CFLAGS` in the environment. Select the same directory with
+`--build DIR` on the suite runner or `XJS_BUILD_DIR=DIR` for its tests.
 The [runner checks](../tests/test262_runner_test.py) include synthetic failures
 to verify that a wrong error type, a wrong phase, a failing helper or duplicate
 async completion cannot pass. They also check that an equal number of fixes
@@ -66,11 +63,10 @@ python3 -B tests/run_test262.py built-ins/DataView/prototype/getFloat32/negative
 python3 -B tests/run_test262.py language/module-code --mode module --report build/modules.json
 python3 -B tests/run_test262.py --feature BigInt --shard 1/4 --list
 python3 -B tests/run_test262.py --all --jobs 4 --timeout 7 --report build/all.json
-python3 -B tests/run_test262.py --all --jobs 4 --timeout 7 --no-jit --report build/interpreter.json
 ```
 
-The two full runs currently exit with status 1. Each JSON file records the
-suite revision, requested engine and JIT setting, command, counts, skip reasons
+The full run currently exits with status 1. The JSON file records the
+suite revision, engine, effective JIT setting, command, counts, skip reasons
 and one result per `(path, mode)`. Re-run the reported path with its `--mode`
 and the same engine. Use `--verbose` for all outcomes. Otherwise the console
 shows up to twelve failures plus progress and totals.
@@ -102,7 +98,8 @@ The default [C11 host](../tests/test262_host.c) creates a fresh process and
 VM per variant, installs `xjs_install_stdlib` and uses an 8 MiB XJS allocator
 limit. The process, compiler scratch space and JIT code pages have separate
 costs. The timeout applies per subprocess. The default is five seconds with
-up to four workers. `--no-jit` disables JIT dispatch via the interrupt hook.
+up to four workers. `--no-jit` calls `xjs_set_jit_enabled(vm, false)`.
+Installing an interrupt handler keeps native dispatch available.
 
 - The runner reads [Test262 frontmatter](https://github.com/tc39/test262/blob/3bdf15a6e251c469fea90cc613486b84272785a7/INTERPRETING.md).
   Normal scripts run in both modes. `noStrict` and `onlyStrict` select one.
@@ -120,8 +117,8 @@ up to four workers. `--no-jit` disables JIT dispatch via the interrupt hook.
   notifications and deadlines within a single VM. The host drains ready
   jobs and provides no background agents or blocking waits. Embedders
   can use `xjs_next_wait_ms` to schedule another drain for a finite timeout.
-- Modules run from their original paths through a [test-only bridge](../tests/test262_module.cx)
-  to the [CLI loader](../src/module_loader.cx). Files with `_FIXTURE` in their
+- Modules run from their original paths through a [test-only bridge](../tests/test262_module.c)
+  to the [CLI loader](../src/core/module_loader.c). Files with `_FIXTURE` in their
   names are dependencies. They are excluded from the standalone test count.
   The C API's `xjs_eval` remains a script entry point.
 - Parse and resolution negatives compile without running the test body.
@@ -155,30 +152,41 @@ are skipped. Use the default host for the primary measurement.
 
 ## Current results
 
-On 2026-12-28, [XJS `5391aa4`](https://github.com/shezw/xjs/commit/5391aa452fc81cc92a9785264b4a2832deb5c3ad)
-ran the pinned suite on an Apple M4 with macOS 27.2.1, Apple Clang 21
-at `-O3`, QuickJS support sources dated 2026-06-04, Python 3.9.6 and
-PyYAML 6.0.3. Each run used four workers, a seven-second timeout per
-process and an 8 MiB VM allocator limit.
+On 2026-12-30 the default C11 interpreter ran the pinned suite on Apple
+M4, macOS 27.2.1 with Apple Clang 21 at `-O3`, QuickJS support sources dated
+2026-06-04 and an 8 MiB VM allocator limit. The comparison used five workers
+and a ten-second timeout per process. The C host passed **84,822 of 96,234
+executed variants (88.14%)**. This includes 14 allocation failures in the
+denominator and excludes 7,736 skips.
 
-The C host passed **84,700 of 96,234 executed variants (88.01%)**.
-The denominator includes 14 allocation failures and excludes 7,736 skips.
-All selected variants passed for 43,991 of 54,111 files. The ARM64 JIT
-and interpreter runs agreed on the status, phase and diagnostic of every
-`(path, mode)` pair. The table counts each pair once.
+The initial C11 port matched all 103,970 pre-migration statuses. Follow-up
+work on `super()`, lexical `this` and constructor returns fixed **90 variants
+in 45 files**. Every former pass still passed. All selected variants
+passed in 44,052 of 54,111 files. The
+default host and CLI report `jit=none` via `--build-info`. The runner
+records this as `"jit": false` even without an explicit `--no-jit`.
 
 | Area | Variants | Passed | Failed | OOM | Skipped |
 |---|---:|---:|---:|---:|---:|
-| `language` | 45,015 | 43,659 | 1,323 | 0 | 33 |
-| `built-ins` | 47,703 | 37,606 | 9,518 | 0 | 579 |
+| `language` | 45,015 | 43,753 | 1,229 | 0 | 33 |
+| `built-ins` | 47,703 | 37,608 | 9,516 | 0 | 579 |
 | `annexB` | 1,353 | 921 | 348 | 0 | 84 |
-| `staging` | 2,791 | 2,282 | 331 | 14 | 164 |
+| `staging` | 2,791 | 2,308 | 305 | 14 | 164 |
 | `harness` | 236 | 232 | 0 | 0 | 4 |
 | `intl402` | 6,872 | 0 | 0 | 0 | 6,872 |
-| **Total** | **103,970** | **84,700** | **11,520** | **14** | **7,736** |
+| **Total** | **103,970** | **84,822** | **11,398** | **14** | **7,736** |
+
+Compared with [XJS `5391aa4`](https://github.com/shezw/xjs/commit/5391aa452fc81cc92a9785264b4a2832deb5c3ad),
+the pre-migration interpreter had gained 16 files in both strict and sloppy mode.
+Closing captures at the
+end of their lexical scopes accounts for 14 of those files (28 variants),
+including blocks, `for` heads, `switch` arms and `catch` parameters. The
+prototype cache accounts for the other two. In `staging/sm/extensions/regress-480579.js` and `regress-481516.js`,
+a property added to the intermediate prototype shadows a cached value.
+No previous passes were lost.
 
 Compared with [`31009dd`](#measured-baseline), all 47,126 prior passes
-remain. The 37,574 additional passes include 36,825 former failures, 79
+remain. The 37,696 additional passes include 36,947 former failures, 79
 allocation failures, 30 compiler limits and 640 previously skipped cases.
 The host now runs 636 more buffer detachment variants and four
 `CanBlockIsFalse` variants. Both runs finished without crashes, timeouts,
@@ -186,7 +194,7 @@ compiler limits, harness failures or runner errors.
 
 ### Remaining failures and skips
 
-- The 11,520 failures include 10,935 at runtime, 489 during parsing, 86 in
+- The 11,398 failures include 10,813 at runtime, 489 during parsing, 86 in
   async completion and 10 during module resolution. The largest group is
   `built-ins/Temporal` with 9,256 failures. Other gaps include class
   declarations and expressions, `super`, direct `eval`, Annex B block
@@ -202,10 +210,16 @@ compiler limits, harness failures or runner errors.
 
 ### Smoke results by execution environment
 
+The C11 interpreter passed the host suite on M4 and RK3506J. The board
+ran a native ARMv7 build with `pointer_bits=32 jit=none`. The JIT rows
+below are historical results from before the C11 migration.
+
 | 64 files, 116 variants | Passed | Failed | Skipped |
 |---|---:|---:|---:|
 | C host with standard library, ARM64 JIT | 116 | 0 | 0 |
-| C host with standard library, interpreter | 116 | 0 | 0 |
+| C host with standard library, M4 interpreter | 116 | 0 | 0 |
+| C host with standard library, RK3506J ARM32 JIT | 116 | 0 | 0 |
+| C host with standard library, RK3506J interpreter | 116 | 0 | 0 |
 | CLI with RegExp, ARM64 JIT | 62 | 41 | 13 |
 | CLI with RegExp, interpreter | 62 | 41 | 13 |
 | Standalone runtime with RegExp | 62 | 41 | 13 |

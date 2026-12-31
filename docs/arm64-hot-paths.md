@@ -1,10 +1,14 @@
-# XJS on macOS ARM64 · 2026-12-27 to 2026-12-28
+# XJS on macOS ARM64 · 2026-12-27 to 2026-12-29
 
-The first pass improved parameter-bound loops, nested calls and reads across two common object layouts. The [second pass](#object-allocation-and-deep-reads) measured temporary objects, deep property reads and closure captures against `a3a822f`. The [third pass](#large-graphs-under-an-8-mib-budget) brought the full VDOM and JSON fixtures under the 8 MiB host allocator limit. The [current tests](#reusing-one-vm) run both fixtures in either order on one VM. See the [latest comparison](#cost-of-the-test262-changes) for the cost of the Test262 changes and [engine binary comparison](#engine-binary-comparison) for the release files.
+> The timing tables in this document predate the C11 migration. See the
+> [interpreter comparison](../README.md#performance) for the current build.
+> The commands for native and cross builds below use the current sources.
+
+The first pass improved parameter-bound loops, nested calls and reads across two common object layouts. The [second pass](#object-allocation-and-deep-reads) measured temporary objects, deep property reads and closure captures against `a3a822f`. The [third pass](#large-graphs-under-an-8-mib-budget) brought the full VDOM and JSON fixtures under the 8 MiB host allocator limit. The [current tests](#reusing-one-vm) run both fixtures in either order on one VM. See [counted loops and nested calls](#counted-loops-and-nested-calls) for the latest measurements, [the earlier Test262 comparison](#cost-of-the-test262-changes) for the cost of the language changes and [engine binary comparison](#engine-binary-comparison) for the release files.
 
 ## Method
 
-The starting point was XJS `3f79d1d` with the storage changes needed to compile under the current CX compiler. Both XJS builds used the same `cxc2` and Apple Clang 21 with `-O3 -DNDEBUG -fwrapv`. The previous CLI executable predated the current source and returned different results on some scripts, so the tables use a rebuilt baseline. QuickJS came from the local 2026-06-04 checkout. These measurements compare engine implementations on this machine. They cannot isolate the effect of CX versus C.
+The starting point was XJS `3f79d1d` with the storage changes needed to compile under the compiler in use at the time. Both XJS builds used the same `cxc2` and Apple Clang 21 with `-O3 -DNDEBUG -fwrapv`. The previous CLI executable predated the current source and returned different results on some scripts, so the tables use a rebuilt baseline. QuickJS came from the local 2026-06-04 checkout. These measurements compare engine implementations on this machine. They cannot isolate the effect of CX versus C.
 
 ## Warm calls from a C host through `a3a822f`
 
@@ -128,16 +132,18 @@ The string-key tests exposed a numeric shortcut that made `'1' + 40` return `NaN
 
 ## Reusing one VM
 
-At `5391aa4` the [C11 host test](../tests/c_host_test.c) alternates four evaluations on
+The [C11 host test](../tests/c_host_test.c) alternates four evaluations on
 one VM with an 8 MiB limit and the standard library installed. It calls
 `xjs_gc_collect(vm)` between scripts. The first evaluation in each row gives
-the fresh-VM peak. The two runs with an interrupt handler force interpreter
-dispatch and produce the same peaks as the default ARM64 runs.
+the fresh-VM peak. The interpreter runs use `xjs_set_jit_enabled(vm, false)`
+and reach the same peaks as the default ARM64 runs. A watchdog alone
+leaves both JITs enabled. See the [RK3506J tests](rk3506-aster.md)
+for the ARM32 figures.
 
 | Evaluation order | First peak | Peak over four evaluations | Remaining budget |
 |---|---:|---:|---:|
-| JSON → VDOM → JSON → VDOM | 7,332,971 B | 7,333,718 B | 1,054,890 B |
-| VDOM → JSON → VDOM → JSON | 6,635,392 B | 7,334,246 B | 1,054,362 B |
+| JSON → VDOM → JSON → VDOM | 7,320,283 B | 7,321,030 B | 1,067,578 B |
+| VDOM → JSON → VDOM → JSON | 6,622,754 B | 7,321,558 B | 1,067,050 B |
 
 Every VDOM evaluation returned 40,000 and every JSON evaluation returned
 3,302,120 through the log callback. The host and VM agreed on peak bytes.
@@ -162,13 +168,13 @@ orders with and without JIT dispatch, giving 256 verified results.
 
 | First fixture | Eval peak at 4 | Eval peak at 32 | Pinned peak at 4 | Pinned peak at 32 |
 |---|---:|---:|---:|---:|
-| VDOM | 7,334,246 B | 7,343,990 B | 7,333,502 B | 7,333,502 B |
-| JSON | 7,333,718 B | 7,343,462 B | 7,333,502 B | 7,333,502 B |
+| VDOM | 7,321,558 B | 7,331,302 B | 7,320,814 B | 7,320,814 B |
+| JSON | 7,321,030 B | 7,330,774 B | 7,320,814 B | 7,320,814 B |
 
 Each new evaluation appends compiled code to the shared module and grows
-the [VM's inline cache](../src/vm.cx). Across 14 additional pairs of scripts
+the [VM's inline cache](../src/core/vm.c). Across 14 additional pairs of scripts
 the tracked peak rose by 9,744 bytes in either order. With pinned functions
-the peak stayed at 7,333,502 bytes. The repeated evaluations triggered 367
+the peak stayed at 7,320,814 bytes. The repeated evaluations triggered 367
 collections in 32 runs, compared with 368 for the pinned functions.
 A long-lived host can reuse compiled functions for recurring work. The
 test checks that the peak stays flat after warmup and that destruction
@@ -192,7 +198,7 @@ The same pass/fail pattern held with JIT dispatch disabled. Omitting the
 intermediate collection raised the completed VDOM → JSON peak to 15,459,030 B.
 VM destruction released all blocks tracked by the host allocator.
 
-After VDOM, explicit GC left **6,275,065 B** allocated. The [heap](../src/heap.cx)
+After VDOM, explicit GC left **6,275,065 B** allocated. The [heap](../src/core/heap.c)
 can reuse dead slots, but retains the capacity of its object pool. The VDOM pool
 held 52,488 slots and the JSON-only pool held 23,328. On this build the difference
 is `29,160 × 104 = 3,032,640` bytes, accounting for 99.9% of the extra 3,035,582 B
@@ -204,7 +210,7 @@ After VDOM, tracked usage fell to 383,161 B. VDOM → JSON → VDOM → JSON the
 completed at a peak of 7,314,578 B. This experiment leaves a pool large when a
 live object occupies a high slot. It is not part of `f997238`.
 
-**Allocator behavior also matters.** [`XjsMem`](../src/mem.cx) charges the net
+**Allocator behavior also matters.** [`XjsMem`](../src/core/mem.c) charges the net
 growth of a resize. The VDOM object pool grew from 3,639,168 B to 5,458,752 B.
 A host allocator that always allocates the new block before freeing the old
 one would briefly need 10,028,414 B including other live allocations. Enforcing
@@ -279,7 +285,7 @@ In `13_array_str_hof`, indexing and search respect UTF-16 offsets. Boolean
 searches at the default offset can compare canonical UTF-8 bytes when the
 search term cannot split a surrogate pair.
 
-The [VM](../src/vm.cx) stores `arguments` and `new.target` on the call frame
+The [VM](../src/core/vm.c) stores `arguments` and `new.target` on the call frame
 that owns them. Collection traces each live frame. Returning from an
 optimized loop or unwinding a throw exposes the same caller context as an
 ordinary return. The frame flags now share the padding before the first
@@ -288,7 +294,7 @@ Suspended async functions retain their captured cells across `await`.
 A thenable's getter runs synchronously, while the call to its `then`
 method runs as a queued job.
 
-The [module loader](../src/module_loader.cx) resolves imported names against
+The [module loader](../src/core/module_loader.c) resolves imported names against
 local declarations and re-exports. Each lookup visits a given module and
 export name at most once. Namespace getters read the current values and
 allow hoisted functions to be called while a cycle is being evaluated.
@@ -383,11 +389,106 @@ The compact runtime measured 151,240 bytes, including 121,904 bytes of
 to 433.0 KiB. The extra Test262 host and module bridge are test-only builds.
 The [8 MiB measurements](#reusing-one-vm) use the production C archive.
 
+## Counted loops and nested calls
+
+The 2026-12-29 build of XJS 0.1.0 and [`d70c3d2`](https://github.com/shezw/xjs/commit/d70c3d281874d0f93a5d8779d9ee212e4a0a65d3)
+used the same Apple M4, macOS 27.2.1, Apple Clang 21.0.0, `-O3` and RegExp
+backend. The previous engine sources are identical to `5391aa4`. To identify
+the new sources, `git ls-files include src | xargs cat | shasum -a 256`
+prints a digest starting with `f03dc1e55354`.
+
+These six workloads trailed V8 in the previous README. The table reports
+median milliseconds over 25 rounds of all 15 [scripts](../bench/cases/).
+Each round shuffled the scripts with the same Python `random.Random(8177)`
+generator and rotated the engine order one position. The initial order was
+previous JIT, new JIT, Node.js 26.3.0 with JIT, previous interpreter and
+new interpreter. Each sample used a fresh process and the timers from
+[`compare.sh`](../bench/compare.sh). XJS timings include JIT compilation.
+All 1,875 outputs matched. The [README](../README.md#performance) gives
+a separate best-of-three run that also checks QuickJS and `node --jitless`.
+
+| Workload | Previous JIT | New JIT | V8 JIT | Previous/new | V8/XJS (JIT) | Faster than V8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Integer loop | 15.683 | 4.626 | 8.625 | 3.39× | 1.86× | 25/25 |
+| Object property updates | 9.144 | 1.164 | 6.897 | 7.86× | 5.93× | 25/25 |
+| Floating-point physics | 56.370 | 11.647 | 19.238 | 4.84× | 1.65× | 25/25 |
+| VDOM build and diff | 17.126 | 8.354 | 9.613 | 2.05× | 1.15× | 25/25 |
+| Closures and callbacks | 7.789 | 2.296 | 6.096 | 3.39× | 2.66× | 25/25 |
+| Class-based DOM tree | 9.184 | 2.507 | 5.219 | 3.66× | 2.08× | 25/25 |
+
+The six medians sum to 115.296 ms on the previous build and 30.594 ms
+on the new build, a 73.5% reduction. The same loop optimization cut 2D
+transforms from 4.272 to 0.397 ms. JSON round trips took 15.650 ms in
+XJS and 15.217 ms in V8.
+
+Across all 15 scripts, the sum of JIT medians fell from 162.248 to
+72.532 ms. The exception workload went in the other direction, from
+3.547 to 3.605 ms. A separate 120-pair check also found a small increase
+for exceptions with the JIT enabled (3.51 to 3.58 ms) and disabled
+(3.44 to 3.50 ms). The typed array DSP interpreter median in that check
+went from 5.54 to 5.50 ms.
+
+A separate [C host](../tests/c_host_test.c) comparison alternated both
+builds for 15 runs per script using `c_host_test --eval-file`. These wall
+times include process startup, standard library installation and parsing.
+All six medians improved. Physics went from 247.31 to 15.38 ms and VDOM
+went from 31.57 to 16.57 ms.
+
+The [warm call tests](../bench/hot_paths.c) showed smaller trade-offs.
+Over 13 paired runs, the median for an eight-call chain fell from 2.134
+to 1.960 ms. Local recursion rose from 1.291 to 1.325 ms. Alternating
+layouts and eight nested field reads each took about 3% longer.
+
+### What changed
+
+- The [ARM64 emitter](../src/core/jit_arm64.c) keeps the induction variable,
+  numeric temporaries and ordinary object fields in registers across a
+  straight-line counted loop. Entry checks cover types, shape, aliasing
+  and the identity of the square-root function. A failed check uses the
+  normal loop body. On integer overflow the VM resumes at the affected
+  instruction with earlier writes preserved. Floating-point operations
+  keep their original order. The VM now applies JavaScript number
+  conversion to nonnumeric `Math.sqrt` arguments.
+- The [VM](../src/core/vm.c) and JIT share property cache checks. A second
+  shape can enter the cache after native execution starts. An inherited
+  read also guards the intermediate prototype. VDOM and class code use
+  these paths for repeated reads and method calls. Typed array reads and
+  writes check the receiver once before choosing an element operation.
+- Closures and methods can resume after a partial native call without
+  repeating an update or losing the receiver. Only the first native
+  child may write observable state. Deeper calls must be safe to replay.
+  The VM initializes a fresh call window only once and preserves a
+  resumed one. Accessors, host callbacks and pool growth return to the VM.
+
+### Cost and verification
+
+The timed CLI grew from 904,624 to 940,576 bytes (+4.0%). The compact
+`xjs-rt` went from 201,096 to 201,080 bytes. The RegExp runtime stayed
+at 286,168 bytes. Both native code sections grew slightly. The
+[size table](../README.md#binary-size) includes the linked hosts.
+With the [8 MiB allocator](#reusing-one-vm),
+32 alternating VDOM and JSON evaluations peaked at 7,343,990 bytes.
+Pinned calls peaked at 7,333,502 bytes. Both orders passed in both modes.
+
+The [Test262 host](test262.md#current-results) kept every prior pass and
+added four. The compact build passed 1,341 checks. The RegExp build
+passed 2,194 checks including the reference engines. AddressSanitizer
+and UndefinedBehaviorSanitizer covered the generated C and host code in
+1,461 XJS checks. They do not instrument the emitted ARM64 instructions.
+The [loop](../tests/hot_paths.js), [call](../tests/semantics.py) and
+[C host](../tests/c_host_test.c) regressions exercise guards and recovery.
+
+All 17 recompiled scripts produced byte-identical bundles, and the old
+runtime executed each of them. Both CLI builds, both standalone runtimes
+and the ARM32 entry point running on the M4 with JIT disabled agreed on
+119 earlier XJB3 through XJBB fixtures. The [RK3506J run](rk3506-aster.md)
+adds hardware coverage for the ARM32 JIT and standalone runtime.
+
 ## Cost of the Test262 changes
 
 This comparison uses the [first full run](test262.md#measured-baseline)
 at `31009dd`, the [language fixes](https://github.com/shezw/xjs/commit/af5c9aa002df429acbc7203342306ca7bc634676)
-through `af5c9aa` and the [current compiler](https://github.com/shezw/xjs/commit/5391aa452fc81cc92a9785264b4a2832deb5c3ad)
+through `af5c9aa` and the [compound assignment optimization](https://github.com/shezw/xjs/commit/5391aa452fc81cc92a9785264b4a2832deb5c3ad)
 at `5391aa4`. All three builds used the RegExp-enabled CLI, Apple Clang 21
 at `-O3` and the same M4. The rows report median `bench-file` times in
 milliseconds over 21 rounds. Each round shuffled the script and mode pairs
@@ -473,34 +574,34 @@ and retained every previous pass.
 - The ARM32 CLI and library entry points translated to C and compiled on
   the M4. With JIT disabled, the CLI produced 120 bundles identical to
   the compact ARM64 build, rejected six invalid scripts and ran all 75
-  benchmark bundles. ARM32 execution and memory use still need device tests.
+  benchmark bundles. See the [on-device results](rk3506-aster.md) for
+  execution and memory measurements.
 
-### Checking the ARM32 CLI on the host
+### Cross-compiling the ARMv7 interpreter
 
-Run the [compact build](../README.md#building-and-verifying) first. Use
-`--no-jit` on the host so that the entry point never runs ARM32 instructions.
+Start in the XJS root with the GNU hard-float toolchain on `PATH`. Run the
+target on a Cortex-A7 board or with an appropriate Linux sysroot under QEMU.
 
-```bash
-d=build/arm32-check
-mkdir -p "$d"
-../../cxc/build/cxc2 emit-c src/main_arm32.cx --root src -o "$d/arm32.c"
-clang -O1 -fwrapv -DNDEBUG -Wno-parentheses-equality -Iinclude -Isrc -I../../cxc0/runtime \
-    "$d/arm32.c" -o "$d/arm32-host" -lm -lpthread
-"$d/arm32-host" --no-jit compile tests/esm/app.mjs "$d/entry.xjb"
-cmp "$d/entry.xjb" build/app.xjb
-"$d/arm32-host" --no-jit run-bc build/app.xjb
-build/xjs-rt "$d/entry.xjb"
+```sh
+make test
+triple=arm-unknown-linux-gnueabihf
+make -j4 BUILD_DIR=build/armv7 CC=$triple-gcc AR=$triple-ar \
+  CFLAGS="-O3 -mcpu=cortex-a7 -mfloat-abi=hard -mfpu=neon-vfpv4 -mthumb"
+qemu-arm -cpu cortex-a7 -L "$SYSROOT" build/armv7/xjs --build-info
+qemu-arm -cpu cortex-a7 -L "$SYSROOT" build/armv7/xjs compile tests/esm/app.mjs build/armv7/entry.xjb
+cmp build/armv7/entry.xjb build/app.xjb
+qemu-arm -cpu cortex-a7 -L "$SYSROOT" build/armv7/xjs-rt build/app.xjb
+build/xjs-rt build/armv7/entry.xjb
 ```
 
 ## Linked C host size
 
-To reproduce the [binary size table](../README.md#binary-size), generate
-`build/libxjs.c` with the [README commands](../README.md#building-and-verifying).
 Run this Bash block from the XJS directory on macOS ARM64. Both variants
 compile the same engine at `-Oz`. The second installs the optional library
 and links its QuickJS support files. Neither includes the Aster bridge.
 
 ```bash
+mkdir -p build
 cat > build/host.c <<'EOF'
 #include "xjs.h"
 #include "xjs_stdlib.h"
@@ -521,10 +622,10 @@ int main(int argc, char **argv) {
     return status;
 }
 EOF
-flags=(-Oz -DNDEBUG -fwrapv -Wno-parentheses-equality -Iinclude -Isrc
-       -I../../cxc0/runtime -Wl,-dead_strip -Wl,-x)
-clang "${flags[@]}" build/host.c build/libxjs.c -lm -lpthread -o build/host
-clang "${flags[@]}" -DWITH_STDLIB -Ibench/quickjs build/host.c build/libxjs.c \
+flags=(-std=c11 -Oz -DNDEBUG -DXJS_NO_JIT=1 -D_GNU_SOURCE -D_DARWIN_C_SOURCE
+       -fwrapv -Iinclude -Isrc -Wl,-dead_strip -Wl,-x)
+clang "${flags[@]}" build/host.c src/xjs.c -lm -lpthread -o build/host
+clang "${flags[@]}" -DWITH_STDLIB -Ibench/quickjs build/host.c src/xjs.c \
     src/xjs_stdlib{,_extra}.c bench/quickjs/{libregexp,libunicode,cutils,dtoa}.c \
     -lm -lpthread -o build/host-std
 build/host '1 + 2'
@@ -537,7 +638,8 @@ size -m build/host build/host-std | grep __text
 
 The [README](../README.md#engine-comparison) compares release files for ARM64
 on macOS. The V8 and JSC files are used only for size measurements.
-The performance tests use the local QuickJS executable and Node.js.
+The current interpreter measurements use the local QuickJS executable.
+The historical V8 timing column was collected with Node.js.
 For XJS, build the RegExp CLI in [Enabling RegExp](../README.md#enabling-regexp).
 Use the same `bench/quickjs/qjs` that runs the benchmarks. The measured
 QuickJS build includes the experimental Intl and Temporal code. Its
@@ -604,7 +706,8 @@ int main(int argc, char **argv) {
     return rc < 0;
 }
 EOF
-clang "${flags[@]}" -Ibench/quickjs -D_GNU_SOURCE \
+# QuickJS uses GNU asm for ARM yield.
+clang "${flags[@]}" -std=gnu11 -Ibench/quickjs -D_GNU_SOURCE \
     -DCONFIG_VERSION=\"$(cat bench/quickjs/VERSION)\" "$s/qjs-host.c" \
     bench/quickjs/{quickjs,libregexp,libunicode,cutils,dtoa}.c -lm -lpthread -o "$s/qjs-host"
 "$s/qjs-host" 'if (Math.sqrt(9) !== 3) throw 0'
