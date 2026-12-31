@@ -1,0 +1,5 @@
+# XJS ESP32-S3 Benchmark Partition Table (keeps app <= 0x200000 so Dew V84 map partitions @ 0x210000+ stay untouched)
+# Name,   Type, SubType, Offset,  Size,     Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 0x1f0000,

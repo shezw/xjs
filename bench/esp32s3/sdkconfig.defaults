@@ -1,0 +1,43 @@
+# XJS Engine
+# bench/esp32s3/sdkconfig.defaults    2026-12-30
+# Target: ESP32-S3 (VaporKit Dew V84 N16R8 & generic 4MB..16MB ESP32-S3 boards)
+# @link    : https://github.com/shezw/xjs
+# @author  : shezw
+# @email   : hello@shezw.com
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# 240 MHz Xtensa LX7 clock, 32 KiB ICache + 64 KiB / 64B DCache & performance optimization
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# Flash settings aligned with VaporKit Dew V84 (DIO 80 MHz, 16 MB; app partition < 2 MiB)
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# UART0 115200 console (CH343K hands-free UART bridge)
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+
+# 64 KiB main FreeRTOS stack (accommodates QuickJS recursive JS_CallInternal 592B/frame on fib(32))
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
+
+# Disable watchdogs during multi-second interpreter benchmark loops on Core 0
+CONFIG_ESP_TASK_WDT_EN=n
+CONFIG_ESP_INT_WDT=n
+
+# Adaptive 80 MHz Octal PSRAM: keeps allocations <= 128 KiB (including XJS's 131,072 B register file)
+# in internal 240 MHz SRAM first for symmetric memory placement across both standalone engines.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_MEMTEST=n
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=65536
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768

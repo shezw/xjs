@@ -68,7 +68,10 @@ static void require(int ok, const Case *c, const char *engine) {
 static uint64_t run_xjs(const Case *c, XjsStats *stats) {
     XjsVm *vm = xjs_vm_create(NULL);
     XjsVal fn, arg = xjs_i32(c->iterations);
-    require(vm && xjs_eval(vm, c->source, strlen(c->source), &fn) == XJS_OK &&
+    require(vm != NULL, c, "XJS init");
+    xjs_set_jit_enabled(vm, false);
+    require(!xjs_jit_enabled(vm), c, "XJS interpreter");
+    require(xjs_eval(vm, c->source, strlen(c->source), &fn) == XJS_OK &&
             xjs_is_function(fn), c, "XJS eval");
     xjs_pin(vm, fn);
     uint64_t times[5];

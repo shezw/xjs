@@ -7,7 +7,7 @@ BUILD_DIR="${XJS_BUILD_DIR:-$ROOT/build}"
 XJS="$BUILD_DIR/xjs"
 XJS_SZ="$BUILD_DIR/xjs_sz"
 XJS_RT="$BUILD_DIR/xjs-rt"
-QJS="$ROOT/bench/quickjs/qjs"
+QJS="${QJS:-$ROOT/bench/quickjs/qjs}"
 CASES_DIR="$ROOT/bench/cases"
 
 if [[ ! -x "$XJS" ]]; then
@@ -20,10 +20,21 @@ if [[ ! -x "$QJS" ]]; then
 fi
 
 python3 - "$XJS" "$XJS_SZ" "$XJS_RT" "$QJS" "$CASES_DIR" <<'PY'
-import glob, json, os, re, subprocess, sys, tempfile
+import glob, json, math, os, re, statistics, subprocess, sys, tempfile
 from pathlib import Path
 
 xjs, xjs_sz, xjs_rt, qjs, cases_dir = sys.argv[1:6]
+info = subprocess.check_output([xjs, "--build-info"], text=True).strip()
+if not re.search(r"\bjit=(none|arm32|arm64)\b", info):
+    sys.exit("Cannot identify XJS build. Rebuild with make.")
+native = "jit=none" not in info and os.getenv("XJS_DISABLE_JIT") != "1"
+node = os.getenv("XJS_BENCH_NODE", "1" if native else "0") == "1"
+baseline = os.getenv("XJS_BENCH_BASELINE")
+runs = int(os.getenv("XJS_BENCH_RUNS", "7"))
+method = os.getenv("XJS_BENCH_STAT", "median")
+if runs < 1 or method not in ("median", "best"):
+    sys.exit("Use XJS_BENCH_RUNS >= 1 and XJS_BENCH_STAT=median or best")
+aggregate = statistics.median if method == "median" else min
 cases = sorted(glob.glob(os.path.join(cases_dir, "*.js")))
 if not cases:
     sys.exit("No benchmark scripts found")
@@ -38,25 +49,7 @@ def mach_text_bytes(path):
     except Exception:
         return 0
 
-def run_xjs_internal(path, *, jit=True, runs=3):
-    cmd = [xjs] if jit else [xjs, "--no-jit"]
-    best_ms = 1e18
-    val = None
-    for _ in range(runs):
-        p = subprocess.run([*cmd, "bench-file", path], check=True, capture_output=True, text=True)
-        lines = [ln.strip() for ln in p.stdout.strip().splitlines() if ln.strip()]
-        ms_line = [ln for ln in lines if ln.startswith("XJS_EXEC_MS=")]
-        val_lines = [ln for ln in lines if not ln.startswith("XJS_EXEC_MS=")]
-        ms = float(ms_line[0].split("=")[1])
-        if ms < best_ms:
-            best_ms = ms
-        current = "\n".join(val_lines)
-        if val is not None and current != val:
-            sys.exit(f"Output changed between runs of {p.args}")
-        val = current
-    return best_ms, val
-
-def run_engine_wrapped(engine_cmd, js_path, engine_kind, runs=3):
+def wrapped_command(js_path, engine_kind):
     src = Path(js_path).read_text(encoding="utf-8")
     is_async = "const __done =" in src
     if engine_kind == "qjs":
@@ -71,7 +64,7 @@ console.log("ENGINE_MS=" + (__t1 - __t0));
 """
         tmp = wrappers / "qjs.mjs"
         tmp.write_text(wrapper, encoding="utf-8")
-        cmd = [qjs, "--module", tmp]
+        return [qjs, "--module", tmp]
     else:
         if is_async:
             wrapper = f"""
@@ -93,23 +86,18 @@ console.log("ENGINE_MS=" + (__t1 - __t0).toFixed(3));
 """
         tmp = wrappers / "node.cjs"
         tmp.write_text(wrapper, encoding="utf-8")
-        cmd = engine_cmd + [tmp]
+        return ["node", tmp]
 
-    best_ms = 1e18
-    val = None
-    for _ in range(runs):
-        p = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        lines = [ln.strip() for ln in p.stdout.strip().splitlines() if ln.strip()]
-        ms_line = [ln for ln in lines if ln.startswith("ENGINE_MS=")]
-        val_lines = [ln for ln in lines if not ln.startswith("ENGINE_MS=")]
-        ms = float(ms_line[0].split("=")[1])
-        if ms < best_ms:
-            best_ms = ms
-        current = "\n".join(val_lines)
-        if val is not None and current != val:
-            sys.exit(f"Output changed between runs of {p.args}")
-        val = current
-    return best_ms, val
+def measure(command, prefix):
+    run = subprocess.run(command, check=True, capture_output=True, text=True)
+    lines = run.stdout.splitlines()
+    readings = [float(line[len(prefix):]) for line in lines if line.startswith(prefix)]
+    if len(readings) != 1 or not math.isfinite(readings[0]) or readings[0] <= 0:
+        sys.exit(f"Invalid timer reading for {command}: {readings}")
+    output = "\n".join(line for line in lines if not line.startswith(prefix))
+    if not output:
+        sys.exit(f"Missing result for {command}")
+    return readings[0], output
 
 print("=" * 104)
 print(" [1] Binary Footprint Comparison (file and Mach-O __text sizes)")
@@ -118,7 +106,7 @@ qjs_lib = os.path.join(os.path.dirname(qjs), "libquickjs.a")
 qjs_core_o = os.path.join(os.path.dirname(qjs), ".obj", "quickjs.o")
 for label, path in [
     ("xjs-rt (bytecode interpreter)", xjs_rt),
-    ("xjs_sz (compiler, VM and JIT)", xjs_sz),
+    ("xjs_sz (size-optimized CLI)", xjs_sz),
     ("xjs    (timed CLI)", xjs),
     ("qjs    (QuickJS CLI)", qjs),
 ]:
@@ -134,40 +122,61 @@ if os.path.exists(qjs_lib):
     print(f"  {'libquickjs.a (static archive)':<36} | file = {lsz:>9,} B ({lsz/1024:>6.1f} KiB)")
 
 print("\n" + "=" * 104)
-print(" [2] Same-Machine Execution & Exact Output Verification (best of 3 runs, internal VM timer)")
+print(f" [2] {info} / {method} of {runs} runs per case, milliseconds")
 print("=" * 104)
-hdr = (f"  {'Benchmark':<25} | {'XJS interp':>10} | {'XJS JIT':>9} | {'QJS':>9} | {'V8-Ign':>9} | "
-       f"{'V8 JIT':>9} | {'V8-Ign/XJS':>10} | {'QJS/XJS JIT':>11} | {'V8/XJS (JIT)':>12} | Check")
-print(hdr)
-print("  " + "-" * (len(hdr) - 2))
+engines = {"xjs_interp": "XJS interp", "qjs": "QuickJS"}
+ratios = {"QJS/XJS": ("qjs", "xjs_interp")}
+if baseline:
+    engines["baseline"] = "Previous XJS"
+    ratios["Previous/XJS"] = ("baseline", "xjs_interp")
+if node:
+    engines.update(v8_jitless="V8-Ign", v8_jit="V8 JIT")
+    ratios["V8-Ign/XJS"] = ("v8_jitless", "xjs_interp")
+if native:
+    engines["xjs_jit"] = "XJS JIT"
+    ratios["QJS/XJS (JIT)"] = ("qjs", "xjs_jit")
+    if node:
+        ratios["V8/XJS (JIT)"] = ("v8_jit", "xjs_jit")
+columns = [*engines.values(), *ratios]
+header = "  " + " | ".join(["Benchmark".ljust(25), *(v.rjust(13) for v in columns), "Check"])
+print(header)
+print("  " + "-" * (len(header) - 2))
 
-all_ok = True
 results = {}
-for c in cases:
-    name = os.path.basename(c).replace(".js", "")
-    x_ms, x_val = run_xjs_internal(c)
-    interp_ms, interp_val = run_xjs_internal(c, jit=False)
-    q_ms, q_val = run_engine_wrapped([qjs], c, "qjs")
-    i_ms, i_val = run_engine_wrapped(["node", "--jitless"], c, "node")
-    v_ms, v_val = run_engine_wrapped(["node"], c, "node")
+for case in cases:
+    name = Path(case).stem
+    commands = {"xjs_interp": [xjs, "--no-jit", "bench-file", case],
+                "qjs": wrapped_command(case, "qjs")}
+    if baseline:
+        commands["baseline"] = [baseline, "--no-jit", "bench-file", case]
+    if node:
+        v8 = wrapped_command(case, "node")
+        commands.update(v8_jitless=["node", "--jitless", v8[-1]], v8_jit=v8)
+    if native:
+        commands["xjs_jit"] = [xjs, "bench-file", case]
+    samples = {key: [] for key in commands}
+    output = None
+    for i in range(runs):
+        # Rotate engines across positions, then reverse the next block.
+        order = list(commands)
+        block, offset = divmod(i, len(order))
+        if block % 2:
+            order.reverse()
+        for key in order[offset:] + order[:offset]:
+            marker = "ENGINE_MS=" if key == "qjs" or key.startswith("v8_") else "XJS_EXEC_MS="
+            ms, current = measure(commands[key], marker)
+            if output is not None and output != current:
+                sys.exit(f"{name}: {key} output mismatch {current!r}, expected {output!r}")
+            output = current
+            samples[key].append(ms)
+    times = {k: aggregate(v) for k, v in samples.items()}
+    results[name] = dict(times, output=output, samples=samples, statistic=method)
+    fields = [f"{times[k]:13.2f}" for k in engines]
+    fields += [f"{times[a]/times[b]:12.2f}x" for a, b in ratios.values()]
+    print("  " + " | ".join([name.ljust(25), *fields, f"OK ({output})"]), flush=True)
 
-    ok = (x_val == interp_val == q_val == i_val == v_val)
-    if not ok:
-        all_ok = False
-    # Form ratios from timer readings before formatting the millisecond columns.
-    if x_ms <= 0 or v_ms <= 0:
-        sys.exit(f"{name}: JIT time below timer resolution")
-    results[name] = dict(xjs_interp=interp_ms, xjs_jit=x_ms, qjs=q_ms,
-                         v8_jitless=i_ms, v8_jit=v_ms, output=x_val)
-    status = (f"OK ({x_val})" if ok else
-              f"MISMATCH jit={x_val} interp={interp_val} qjs={q_val} jitless={i_val} v8={v_val}")
-    print(f"  {name:<25} | {interp_ms:>10.2f} | {x_ms:>9.2f} | {q_ms:>9.2f} | {i_ms:>9.2f} | "
-          f"{v_ms:>9.2f} | {i_ms/x_ms:>9.2f}x | {q_ms/x_ms:>10.2f}x | {v_ms/x_ms:>11.2f}x | {status}")
-
-if not all_ok:
-    sys.exit(1)
 report = os.getenv("XJS_BENCH_JSON")
 if report:
     Path(report).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-print("\n[Verification] All benchmark outputs match across XJS, QuickJS, and Node/V8!")
+print(f"\n[Verification] All {len(results)} outputs match across {', '.join(engines.values())}.")
 PY

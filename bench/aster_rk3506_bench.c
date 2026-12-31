@@ -1167,7 +1167,11 @@ static void engine_open(EngineCtx *e, BenchMode mode) {
         xcfg.quiet_print = true;
         e->xjs = xjs_vm_create(&xcfg);
         if (!e->xjs) { fprintf(stderr, "FATAL: xjs_vm_create failed\n"); exit(1); }
-        if (mode == MODE_XJS_JIT) xjs_arm32_enable_jit(e->xjs);
+        xjs_set_jit_enabled(e->xjs, mode == MODE_XJS_JIT);
+        if (mode == MODE_XJS_JIT && !xjs_jit_enabled(e->xjs)) {
+            fprintf(stderr, "FATAL: this build has no native JIT backend\n");
+            exit(1);
+        }
         aster_xjs_slot_init(&e->xslot, e->aster, e->doc, e->xjs);
     }
 }
@@ -1372,7 +1376,7 @@ static BenchReport run_suite(BenchMode mode) {
 int main(void) {
     printf("==========================================================================================================\n");
     printf(" REAL ASTER ENGINE ON RK3506J (Cortex-A7): Aster+XJS (ARM32 JIT / Interp) vs Aster+QuickJS\n");
-    printf(" Linked live /home/rk/aster-app/libaster.so + libqjs.so + libxjs_arm32.o\n");
+    printf(" Linked live libaster.so + libqjs.so + libxjs_arm32.o\n");
     printf("==========================================================================================================\n\n");
 
     BenchReport qjs  = run_suite(MODE_QJS);
