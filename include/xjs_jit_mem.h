@@ -1,6 +1,5 @@
 /*
- * XJS Engine: Platform Executable Memory Shim for ARM64 Baseline JIT
- * Active on macOS Apple Silicon (aarch64); cleanly no-ops on embedded / other targets.
+ * XJS Engine: platform executable memory for the ARM baseline JITs.
  */
 #ifndef XJS_JIT_MEM_H
 #define XJS_JIT_MEM_H
@@ -10,7 +9,7 @@
 
 /* Never dispatch machine code for a different instruction set. */
 static inline int xjs_jit_can_arm64(void) {
-#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#if !defined(XJS_NO_JIT) && defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
     return 1;
 #else
     return 0;
@@ -18,14 +17,16 @@ static inline int xjs_jit_can_arm64(void) {
 }
 
 static inline int xjs_jit_can_arm32(void) {
-#if defined(__linux__) && defined(__arm__)
+#if !defined(XJS_NO_JIT) && defined(__linux__) && defined(__arm__) && __ARM_ARCH >= 7 && \
+    defined(__ARM_FEATURE_IDIV) && defined(__ARM_FP) && (__ARM_FP & 8)
+    /* The ARM-state emitter uses SDIV and double-precision VFP. */
     return 1;
 #else
     return 0;
 #endif
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
+#if !defined(XJS_NO_JIT) && defined(__APPLE__) && defined(__aarch64__)
 #include <sys/mman.h>
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>
@@ -50,7 +51,7 @@ static inline void xjs_jit_end_write(void *ptr, size_t bytes) {
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(ptr, bytes);
 }
-#elif defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__riscv))
+#elif !defined(XJS_NO_JIT) && defined(__linux__) && (defined(__arm__) || defined(__aarch64__) || defined(__riscv))
 #include <sys/mman.h>
 
 static inline void *xjs_jit_alloc(size_t bytes) {

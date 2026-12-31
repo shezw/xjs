@@ -326,6 +326,14 @@ def arguments():
         for exe in tools[opt.engine]:
             if not os.access(opt.build / exe, os.X_OK):
                 parser.error(f"missing {opt.build / exe}. See docs/test262.md")
+        # Record the engine actually built, including default interpreter builds.
+        if opt.engine != "rt" and not opt.no_jit:
+            executable = opt.build / tools[opt.engine][0]
+            info = subprocess.run([executable, "--build-info"], text=True,
+                                  capture_output=True, timeout=opt.timeout)
+            if info.returncode or not re.search(r"\bjit=(none|arm32|arm64)\b", info.stdout):
+                parser.error(f"cannot identify backend of {executable}. Rebuild before testing")
+            opt.no_jit = "jit=none" in info.stdout.split()
     if opt.report and (opt.list or opt.suite in opt.report.resolve().parents):
         parser.error("choose a report outside the suite and omit --list")
     if opt.baseline and (opt.list or (opt.report and opt.baseline.resolve() == opt.report.resolve())):

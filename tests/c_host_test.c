@@ -13,6 +13,7 @@
 #include "xjs.h"
 #include "xjs_stdlib.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -212,6 +213,65 @@ static void test_dom_cycle_gc_and_callbacks(void) {
     xjs_vm_destroy(vm);
     assert(ta.live_bytes == 0 && ta.live_blocks == 0);
     printf("  -> host allocator verified: live_bytes=0, live_blocks=0 (peak=%zu KB)\n", ta.peak_bytes / 1024);
+}
+
+/* Like a DOM wrapper, each edge is both pinned and reported to the tracer. */
+typedef struct {
+    XjsVm *vm;
+    XjsVal edge;
+    int finalized;
+} PinnedNode;
+
+static void pinned_node_trace(void *opaque, void *ptr, XjsMarkFn mark, void *ctx) {
+    (void)opaque;
+    PinnedNode *node = ptr;
+    assert(node && !node->finalized);
+    mark(ctx, node->edge);
+}
+
+static void pinned_node_finalize(void *opaque, void *ptr) {
+    (void)opaque;
+    PinnedNode *node = ptr;
+    assert(node && !node->finalized);
+    node->finalized++;
+    xjs_unpin(node->vm, node->edge);
+}
+
+static void test_pinned_host_cycles(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    uint16_t cls = xjs_register_host_class(vm, NULL, pinned_node_trace, pinned_node_finalize);
+    assert(cls);
+    PinnedNode nodes[6] = {0};
+    XjsVal refs[6];
+    for (int i = 0; i < 6; i++) {
+        nodes[i].vm = vm;
+        refs[i] = xjs_new_host_object(vm, cls, &nodes[i]);
+        assert(xjs_is_object(refs[i]));
+    }
+    for (int i = 0; i < 6; i++) {
+        nodes[i].edge = refs[i ^ 1];
+        xjs_pin(vm, nodes[i].edge);
+    }
+    /* One JS root, one external root and one detached cycle. */
+    assert(xjs_set_global(vm, "root", refs[0]));
+    xjs_pin(vm, refs[2]);
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 6; i++) assert(nodes[i].finalized == (i >= 4));
+    /* Move the surviving cycles between the two kinds of roots. */
+    xjs_pin(vm, refs[1]);
+    assert(xjs_set_global(vm, "root", refs[3]));
+    xjs_unpin(vm, refs[2]);
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 4; i++) assert(!nodes[i].finalized);
+    assert(xjs_set_global(vm, "root", xjs_null()));
+    xjs_unpin(vm, refs[1]);
+    xjs_gc_collect(vm);
+    for (int i = 0; i < 6; i++) assert(nodes[i].finalized == 1);
+    xjs_vm_destroy(vm);
+    assert(!ta.live_bytes && !ta.live_blocks);
 }
 
 static void test_zero_copy_typed_array_and_exceptions(void) {
@@ -592,7 +652,19 @@ static void test_weak_collections(void) {
     XjsVal key = xjs_new_symbol(vm, xjs_undefined(), false);
     assert(xjs_obj_set_val(vm, obj, key, xjs_i32(1)));
     xjs_map_set(vm, wm, key, xjs_i32(8));
+    /* The symbol is the only strong edge to the weak key. Grow a run of
+       consecutive atoms beyond the 15-bit length and read both halves. */
+    char field[24];
+    for (int i = 0; i < 32772; ++i) {
+        snprintf(field, sizeof field, "field%d", i);
+        assert(xjs_obj_set(vm, obj, field, xjs_i32(i + 1)));
+    }
     xjs_gc_collect(vm);
+    assert(xjs_obj_get(vm, obj, "field0") == xjs_i32(1));
+    assert(xjs_obj_get(vm, obj, "field32767") == xjs_i32(32768));
+    assert(xjs_obj_get(vm, obj, "field32768") == xjs_i32(32769));
+    assert(xjs_obj_get(vm, obj, "field32771") == xjs_i32(32772));
+    assert(xjs_is_undefined(xjs_obj_get(vm, obj, "field32772")));
     assert(xjs_as_i32(xjs_map_get(vm, wm, key)) == 8);
     xjs_pin(vm, key);
     assert(xjs_obj_delete(vm, obj, key));
@@ -820,7 +892,11 @@ static void test_graph_budget(bool json_first, bool interpreter, int count, bool
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm);
     unsigned interrupts = 0;
-    if (interpreter) xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    if (interpreter) {
+        xjs_set_jit_enabled(vm, false);
+        assert(!xjs_jit_enabled(vm));
+        xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    }
     xjs_install_stdlib(vm);
     int expected = 0;
     XjsVal functions[2];
@@ -863,6 +939,62 @@ static void test_graph_budget(bool json_first, bool interpreter, int count, bool
     }
     if (interpreter) assert(interrupts > 0);
     assert(ta.peak_bytes == stats.peak_bytes && ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+}
+
+static void test_short_text_lifetime(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    /* Keep a string on both sides of each pool boundary. A borrowed view
+     * must also survive relocation of the string table while it is pinned. */
+    XjsVal live[96];
+    char data[33] = "abcdefghijklmnopqrstuvwxyz012345";
+    data[1] = 0;
+    const char *ptrs[96];
+    for (int i = 0; i < 96; i++) {
+        data[3] = (char)('A' + i % 26);
+        size_t n = (size_t)i % 33;
+        live[i] = xjs_string(vm, data, n);
+        xjs_pin(vm, live[i]);
+        size_t size;
+        ptrs[i] = xjs_as_cstr(vm, live[i], &size);
+        assert(size == n && !memcmp(ptrs[i], data, n) && !ptrs[i][size]);
+    }
+    for (int i = 0; i < 96; i += 5) xjs_unpin(vm, live[i]);
+    for (int pass = 0; pass < 3; pass++) {
+        xjs_gc_collect(vm);
+        for (int i = 0; i < 5000; i++) {
+            XjsVal v = xjs_string(vm, data, (size_t)i % 33);
+            assert(xjs_is_string(v));
+        }
+        xjs_gc_collect(vm);
+        for (int i = 0; i < 96; i++) if (i % 5) {
+            data[3] = (char)('A' + i % 26);
+            size_t n;
+            const char *p = xjs_as_cstr(vm, live[i], &n);
+            assert(p == ptrs[i] && n == (size_t)i % 33 && !memcmp(p, data, n) && !p[n]);
+        }
+    }
+    for (int i = 0; i < 96; i++) if (i % 5) xjs_unpin(vm, live[i]);
+    /* A surrogate pair shrinks 8/16 input bytes to 6/14. The release
+     * path must still return both slots to their original pages. */
+    const char pair[] = "\xed\xa0\xbd\xed\xb8\x80" "0123456789";
+    for (int i = 0; i < 64; i++) {
+        size_t n = (i & 1) ? 8 : 16;
+        XjsVal v = xjs_string(vm, pair, n);
+        size_t len;
+        const char *p = xjs_as_cstr(vm, v, &len);
+        assert(len == n - 2 && !memcmp(p, "\xf0\x9f\x98\x80" "0123456789", len) && !p[len]);
+    }
+    xjs_gc_collect(vm);
+    size_t allocs = ta.total_allocs;
+    for (int i = 0; i < 320; i++) assert(xjs_is_string(xjs_string(vm, "12.50%", 6)));
+    assert(ta.total_allocs - allocs <= 16);
+    printf("[c_host_test] Stable short string views, 320 strings in %zu allocations.\n",
+           ta.total_allocs - allocs);
     xjs_vm_destroy(vm);
     assert(ta.live_bytes == 0 && ta.live_blocks == 0);
 }
@@ -959,6 +1091,19 @@ static XjsVal collect_during_ctor(XjsVm *vm, void *user_data, XjsVal receiver,
     return xjs_undefined();
 }
 
+static XjsVal native_ctor_reentry(XjsVm *vm, void *data, XjsVal receiver,
+                                   int argc, const XjsVal *argv) {
+    (void)data;
+    XjsVal target = xjs_get_new_target(vm);
+    assert(target == xjs_get_global(vm, "HostBox"));
+    assert(argc == 1 && xjs_is_function(argv[0]));
+    XjsVal nested;
+    assert(xjs_call(vm, argv[0], xjs_undefined(), 0, NULL, &nested) == XJS_OK);
+    assert(xjs_get_new_target(vm) == target);
+    assert(xjs_obj_set(vm, receiver, "nested", xjs_bool(xjs_is_undefined(nested))));
+    return receiver;
+}
+
 static void test_argument_window(void) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
@@ -994,6 +1139,13 @@ static void test_argument_window(void) {
     assert(xjs_construct(vm, ctor, 1, args, &result) == XJS_OK);
     assert(xjs_as_i32(xjs_obj_get(vm, result, "sum")) == 39);
     assert(xjs_as_bool(xjs_obj_get(vm, result, "valid")));
+
+    ctor = xjs_new_native_ctor(vm, native_ctor_reentry, NULL, "HostBox");
+    assert(xjs_set_global(vm, "HostBox", ctor));
+    XjsVal callback = xjs_get_global(vm, "collectNow");
+    assert(xjs_construct(vm, ctor, 1, &callback, &result) == XJS_OK);
+    assert(xjs_as_bool(xjs_obj_get(vm, result, "nested")));
+    assert(xjs_is_undefined(xjs_get_new_target(vm)));
 
     /* Wide frames hit the register budget before the frame count limit.
        The catch handler must be able to make another call immediately. */
@@ -1394,6 +1546,612 @@ static int compile_during_loop(void *opaque) {
     return 0;
 }
 
+static XjsVal eval_ok(XjsVm *vm, const char *script) {
+    XjsVal out;
+    assert(xjs_eval(vm, script, strlen(script), &out) == XJS_OK);
+    return out;
+}
+
+static void test_operand_lifetimes(void) {
+    /* Reuse the same field shapes, cross inline storage, then interrupt
+     * the run with a duplicate and a side-effecting computed key. */
+    static const char script[] =
+        "(function () {"
+        "    let seen = 0;"
+        "    const proto = {set b(x) { seen++; }};"
+        "    function row(n) {"
+        "        return {__proto__:proto,a:n,b:null,c:false,d:true,e:0,f:-1,g:n,h:2,"
+        "                i:null,j:3,k:n,l:4,m:n,n:null,o:5,p:6,q:true,r:n,b:7,"
+        "                [++seen === 3 ? \"q\" : \"s\"]:8,t:n};"
+        "    }"
+        "    let result;"
+        "    for (let i = 0; i < 6; ++i) {"
+        "        result = row(i);"
+        "        if (result.b !== 7 || result.r !== i || result.t !== i ||"
+        "            result.q !== (i === 2 ? 8 : true) || result.k !== i ||"
+        "            result.j !== 3 || result.c !== false || result.d !== true) return -1;"
+        "    }"
+        "    if (seen !== 6 || Object.keys(result).join(\"\") !== \"abcdefghijklmnopqrst\") return -2;"
+        "    let x = 4;"
+        "    const target = {get n(){ x = 8; return 5; }};"
+        "    if (x + target.n !== 9 || x !== 8) return -3;"
+        "    let obj = {x:6, get fn() { obj = {x:0}; return function(v){ return this.x + v; }; }};"
+        "    if (obj.fn((obj.x = 2, 4)) !== 10 || obj.x !== 2) return -4;"
+        "    function add(a, b){return a + b;}"
+        "    if (add(x, (x = 1)) !== 9 || x !== 1) return -5;"
+        "    let key = {toString(){ seen++; return \"t\"; }};"
+        "    result[key] += 1;"
+        "    if (seen !== 7 || result.t !== 6 || typeof key !== \"object\") return -6;"
+        "    function pick(cond, a, b) { let v = cond ? a : b; return (cond ? (v = v+1) : (v = v-2), v); }"
+        "    if (pick(true, 8, 3) !== 9 || pick(false, 8, 3) !== 1) return -7;"
+        "    let early;"
+        "    try { early = later; let later = 42; } catch(e) { early = e.name; }"
+        "    return early === \"ReferenceError\" ? 42 : -8;"
+        "})();";
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    assert(xjs_compile_bytecode(script, sizeof script - 1, &bytes, &size) == XJS_OK);
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    assert(xjs_as_i32(eval_ok(vm, script)) == 42);
+    xjs_gc_collect(vm);
+    XjsVal result;
+    assert(xjs_load_bytecode_ex(vm, bytes, size, XJS_BYTECODE_ROM_DATA, &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 42);
+    xjs_vm_destroy(vm);
+    xjs_free_bytecode(bytes);
+    assert(!ta.live_bytes && !ta.live_blocks);
+}
+
+static void test_bytecode_images(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    xjs_install_stdlib(vm);
+    XjsVal key = xjs_intern_key(vm, "a\0b", 3);
+    assert(xjs_is_string(key) && key != xjs_intern_key(vm, "a", 1));
+    assert(xjs_intern_key(vm, "\xed\xa0\xbd\xed\xb8\x80", 6) ==
+           xjs_intern_key(vm, "\xf0\x9f\x98\x80", 4));
+    xjs_gc_collect(vm);
+    size_t key_len = 0;
+    const char *key_bytes = xjs_as_cstr(vm, key, &key_len);
+    assert(key_bytes && key_len == 3 && !memcmp(key_bytes, "a\0b", 3));
+    assert(key == xjs_intern_key(vm, "a\0b", 3));
+    eval_ok(vm, "var seed = 14; function fromSource(x){return x + seed;}");
+    const char *first =
+        "let delta=3; var counter=0;"
+        "function make(x){return function(y){return fromSource(x+y)+delta;};}"
+        "var plus = make(5); function getTag(){return (x=>x)`alpha`;}"
+        "var original=getTag(); ++counter;";
+    const char *second =
+        "function otherTag(){return (x=>x)`alpha`;}"
+        "var data = {text:'compiled',value:plus(20)};"
+        "original===getTag() && original!==otherTag() && data.text==='compiled' ? data.value : 0;";
+    uint8_t *rom = NULL, *bytes = NULL;
+    size_t len = 0, n = 0;
+    assert(xjs_compile_bytecode("let =", 5, &bytes, &n) == XJS_ERR_SYNTAX && !bytes && !n);
+    assert(xjs_compile_bytecode_for(vm, first, strlen(first), "init.js", &rom, &len) == XJS_OK);
+    assert(len > 40 && !memcmp(rom, "XJB", 3) && !((uintptr_t)rom & 7));
+    XjsVal entry, result;
+    assert(xjs_link_bytecode(vm, rom, len, 2, &entry) == XJS_ERR_INVALID);
+    assert(xjs_link_bytecode(vm, rom, len - 1, 0, &entry) == XJS_ERR_INVALID);
+    assert(xjs_link_bytecode(vm, rom, 39, 0, &entry) == XJS_ERR_INVALID);
+    uint8_t *broken = malloc(len);
+    assert(broken);
+    memcpy(broken, rom, len);
+    memset(broken + 4, 0xff, 4); /* No such entry. */
+    assert(xjs_load_bytecode(vm, broken, len, &result) == XJS_ERR_INVALID);
+    memcpy(broken, rom, len);
+    broken[40] = 255; /* Invalid opcode. */
+    assert(xjs_load_bytecode(vm, broken, len, &result) == XJS_ERR_INVALID);
+    free(broken);
+
+    assert(xjs_link_bytecode(vm, rom, len, XJS_BYTECODE_ROM_DATA, &entry) == XJS_OK);
+    const char *filename = NULL;
+    assert(xjs_bytecode_view(vm, entry, &n, &filename) == rom && n == len);
+    assert(!strcmp(filename, "init.js"));
+    assert(xjs_is_undefined(xjs_get_global(vm, "counter")));
+    xjs_gc_collect(vm);
+    assert(xjs_eval_compiled(vm, entry, &result) == XJS_OK && xjs_as_i32(result) == 1);
+    assert(xjs_compile_bytecode(second, strlen(second), &bytes, &n) == XJS_OK);
+    assert(xjs_load_bytecode(vm, bytes, n, &result) == XJS_OK && xjs_as_i32(result) == 42);
+    xjs_free_bytecode(bytes);
+    xjs_gc_collect(vm);
+    assert(xjs_as_i32(eval_ok(vm, "seed=15; data.value+plus(19)+counter;")) == 85);
+
+    const char *misaligned = "counter++; function read(){return plus(19);} read();";
+    assert(xjs_compile_bytecode(misaligned, strlen(misaligned), &bytes, &n) == XJS_OK);
+    uint8_t *raw = malloc(n + 1);
+    assert(raw);
+    memcpy(raw + 1, bytes, n);
+    xjs_free_bytecode(bytes);
+    assert(xjs_link_bytecode(vm, raw + 1, n, XJS_BYTECODE_ROM_DATA, &entry) == XJS_OK);
+    assert(xjs_bytecode_view(vm, entry, NULL, NULL) != raw + 1);
+    free(raw);
+    assert(xjs_eval_compiled(vm, entry, &result) == XJS_OK && xjs_as_i32(result) == 42);
+    xjs_gc_collect(vm);
+    assert(xjs_as_i32(eval_ok(vm, "read()+counter;")) == 44);
+    assert(xjs_compile_bytecode("throw 9;", 8, &bytes, &n) == XJS_OK);
+    assert(xjs_load_bytecode(vm, bytes, n, &result) == XJS_ERR_EXCEPTION);
+    xjs_free_bytecode(bytes);
+    assert(xjs_as_i32(xjs_get_exception(vm)) == 9);
+    xjs_clear_exception(vm);
+    assert(xjs_as_i32(eval_ok(vm, "plus(19);")) == 42);
+    xjs_vm_destroy(vm);
+    xjs_free_bytecode(rom);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    puts("[c_host_test] Independent XJB images, ROM, GC and eval passed.");
+}
+
+static void test_vm_frame_limits(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    assert(!xjs_vm_create_with_frames(&cfg, 0));
+    assert(!xjs_vm_create_with_frames(&cfg, XJS_MAX_FRAMES + 1));
+    assert(!ta.live_blocks && !ta.live_bytes);
+
+    const uint32_t sizes[] = {16, XJS_DEFAULT_FRAMES, XJS_MAX_FRAMES};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        XjsVm *vm = sizes[i] == XJS_DEFAULT_FRAMES ? xjs_vm_create(&cfg)
+            : xjs_vm_create_with_frames(&cfg, sizes[i]);
+        assert(vm);
+        xjs_set_jit_enabled(vm, false);
+        eval_ok(vm, "function rec(n){return n <= 0 ? 1 : rec(n-1)+1;}");
+        XjsVal ok = eval_ok(vm, sizes[i] == XJS_MAX_FRAMES ? "rec(4000)" : "rec(7)");
+        assert(xjs_is_i32(ok) && xjs_as_i32(ok) == (sizes[i] == XJS_MAX_FRAMES ? 4001 : 8));
+        XjsVal err = eval_ok(vm, "let caught = 0;"
+            "try { rec(5000); } catch (e) { if(e instanceof RangeError) caught=1; } caught;");
+        assert(xjs_is_i32(err) && xjs_as_i32(err) == 1);
+        xjs_gc_collect(vm);
+        assert(xjs_as_i32(eval_ok(vm, "rec(2)")) == 3);
+        xjs_vm_destroy(vm);
+        assert(!ta.live_blocks && !ta.live_bytes && ta.peak_bytes <= cfg.memory_limit);
+    }
+    cfg.memory_limit = 256 * 1024;
+    assert(!xjs_vm_create_with_frames(&cfg, XJS_MAX_FRAMES));
+    assert(!ta.live_blocks && !ta.live_bytes);
+    puts("[c_host_test] Frame limits, stack overflow recovery and allocator accounting passed.");
+}
+
+static void test_guarded_jit(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    const bool native = xjs_jit_enabled(vm);
+#ifdef XJS_NO_JIT
+    assert(!native);
+    xjs_set_jit_enabled(vm, true);
+    xjs_arm32_enable_jit(vm);
+    assert(!xjs_jit_enabled(vm));
+#endif
+    CompileInterrupt guard = {vm, 0};
+    xjs_set_interrupt_handler(vm, compile_during_loop, &guard);
+    const char *recursive =
+        "function fib(n){return n<=1?n:fib(n-1)+fib(n-2);}"
+        "fib(22);";
+    assert(xjs_as_i32(eval_ok(vm, recursive)) == 17711);
+    assert(guard.calls > 0);
+    XjsJitStats global, closure, loops;
+    xjs_jit_stats(vm, &global);
+    assert(!native || (global.entries && global.poll_exits));
+    const char *local =
+        "(function(){function f(n){return n<=1?n:f(n-1)+f(n-2);} return f(22);})();";
+    uint8_t *bytes;
+    size_t n;
+    XjsVal out;
+    assert(xjs_compile_bytecode(local, strlen(local), &bytes, &n) == XJS_OK);
+    assert(xjs_load_bytecode(vm, bytes, n, &out) == XJS_OK);
+    xjs_free_bytecode(bytes);
+    assert(xjs_as_i32(out) == 17711);
+    xjs_jit_stats(vm, &closure);
+    assert(!native || (closure.entries > global.entries && closure.poll_exits > global.poll_exits));
+
+    unsigned ticks = 0;
+    xjs_set_interrupt_handler(vm, keep_running, &ticks);
+    const char *lcg =
+        "(function(){let v=123;for(let i=0;i<50000;i++)"
+        "v=(v*1103515245+12345)&0x7fffffff;return v;})();";
+    assert(xjs_as_i32(eval_ok(vm, lcg)) == 1541376);
+    xjs_jit_stats(vm, &loops);
+    assert(ticks >= 12);
+    assert(!native || loops.loops > closure.loops);
+#if defined(__arm__) && defined(__linux__)
+    assert(!native || (loops.poll_exits > closure.poll_exits && loops.bailouts == closure.bailouts));
+#endif
+
+    // Force early numeric guards to fail without replaying valueOf. A
+    // numeric argument must be able to enter the same function again.
+    ticks = 0;
+    const char *objects =
+        "var touches=0, box={valueOf(){touches++;return 7;}};"
+        "function times3(x){return x*3;}"
+        "function batch(x){let total=0; for(var k=0;k<512;k++){"
+        "try{total+=times3(x);}catch(e){return -1;}}return total;}"
+        "batch(box)+touches;";
+    assert(xjs_as_i32(eval_ok(vm, objects)) == 512 * 22);
+    XjsJitStats cold, hot;
+    xjs_jit_stats(vm, &cold);
+    assert(xjs_as_i32(eval_ok(vm, "batch(13);")) == 512 * 39);
+    xjs_jit_stats(vm, &hot);
+#if defined(__arm__) && defined(__linux__)
+    if (native) {
+        assert(cold.bailouts > loops.bailouts && cold.bailouts - loops.bailouts < 64);
+        assert(hot.entries - cold.entries >= 512 && hot.bailouts == cold.bailouts);
+    }
+#endif
+    assert(xjs_as_i32(eval_ok(vm, "batch(box)+touches;")) == 512 * 23);
+    assert(xjs_as_i32(eval_ok(vm, "batch(23);")) == 512 * 69);
+    assert(ticks > 0);
+
+    const char *reenter = "(function(){let s=0;for(let i=0;i<16000;i++)s+=i&7;return s;})();";
+    guard.calls = 0;
+    xjs_set_interrupt_handler(vm, compile_during_loop, &guard);
+    assert(xjs_as_i32(eval_ok(vm, reenter)) == 56000 && guard.calls >= 3);
+    const char *branches[] = {
+        "try { fib(24); } catch(e) { 0; }",
+        "(function(){let i=0;do {i++;} while(i<100000);return i;})();",
+        "(function(){let i=0;while(i<100000)i++;return i;})();",
+        reenter
+    };
+    for (int mode = 0; mode < 2; mode++) {
+        xjs_set_jit_enabled(vm, mode != 0);
+        for (unsigned i = 0; i < 16; i++) {
+            int stopped = 0;
+            xjs_set_interrupt_handler(vm, stop_loop, &stopped);
+            const char *script = branches[i % 4];
+            assert(xjs_eval(vm, script, strlen(script), &out) == XJS_ERR_EXCEPTION);
+            assert(stopped == 1 && xjs_has_exception(vm));
+            xjs_clear_exception(vm);
+            xjs_set_interrupt_handler(vm, NULL, NULL);
+            xjs_gc_collect(vm);
+            assert(xjs_as_i32(eval_ok(vm, "fib(10);")) == 55);
+        }
+    }
+    assert(xjs_jit_enabled(vm) == native);
+    assert(xjs_as_i32(eval_ok(vm, "var saved=fib; fib(20);"
+        "fib=function(n){return n+1;}; saved(12);")) == 23);
+    /* Distinct closures share a prototype, but must use different cells. */
+    assert(xjs_as_i32(eval_ok(vm,
+        "function pair(){let g; function f(n){return n<=1?n:g(n-1)+g(n-2);}"
+        "g=f;return [f,function(h){g=h;}];}"
+        "var aa=pair(),bb=pair(); aa[0](19);bb[0](19);"
+        "aa[1](bb[0]);bb[1](fib);aa[0](4);")) == 8);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    puts("[c_host_test] Guarded loops, nested eval calls, interruption and reuse passed.");
+}
+
+static void test_typed_strides(void) {
+    XjsVm *vm = xjs_vm_create(NULL);
+    assert(vm);
+    unsigned ticks = 0;
+    const uint8_t kinds[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 13};
+    for (int guarded = 0; guarded < 2; guarded++) {
+        xjs_set_interrupt_handler(vm, guarded ? keep_running : NULL, &ticks);
+        for (size_t i = 0; i < sizeof(kinds); i++) {
+            /* Use a fresh loop per kind so a previous OSR bailout never
+             * suppresses a later check. Also read the data in a separate loop. */
+            XjsVal buf = xjs_new_typed_array(vm, kinds[i], 512);
+            assert(xjs_is_typed_array(buf) && xjs_set_global(vm, "view", buf));
+            XjsVal out = eval_ok(vm,
+                "(function(){for(let i=0;i<512;i++)view[i]=i&63;"
+                "let sum=0;for(let i=0;i<512;i++)sum+=view[i];return sum;})();");
+            assert(xjs_is_number(out) && xjs_as_f64(out) == 16128);
+            assert(xjs_as_f64(eval_ok(vm, "view[511]")) == 63);
+        }
+    }
+    xjs_vm_destroy(vm);
+    puts("[c_host_test] Typed array element widths with and without a watchdog passed.");
+}
+
+static void test_bitwise_numbers(void) {
+    XjsVm *vm = xjs_vm_create(NULL);
+    assert(vm);
+    XjsVal fn = eval_ok(vm,
+        "(function(a,b){let v=0;for(let i=0;i<1000;i++)v=a^b;return v;});");
+    xjs_pin(vm, fn);
+    /* Both sides must use ToInt32 after binary64 rounding, even above 2^53. */
+    const struct { double x; int32_t expected; } cases[] = {
+        {0.0, 0}, {-0.0, 0}, {10.99, 10}, {-10.99, -10},
+        {2147483647.75, INT32_MAX}, {2147483648.0, INT32_MIN},
+        {-2147483649.5, INT32_MAX}, {4294967295.0, -1}, {4294967303.75, 7},
+        {0x1p51+13.5, 13}, {0x1p52+37, 37}, {-0x1p53-74, -74},
+        {0x1p65+0x1p13, 8192}, {0x1p83+0x1p31, INT32_MIN}, {0x1p84, 0},
+        {INFINITY, 0}, {-INFINITY, 0}, {NAN, 0}
+    };
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
+        for (int side = 0; side < 2; side++) {
+            XjsVal args[] = {xjs_i32(27), xjs_i32(27)}, result;
+            args[side] = xjs_f64(cases[i].x);
+            assert(xjs_call(vm, fn, xjs_undefined(), 2, args, &result) == XJS_OK);
+            assert(xjs_is_i32(result) && xjs_as_i32(result) == (cases[i].expected ^ 27));
+        }
+    }
+    xjs_unpin(vm, fn);
+    xjs_vm_destroy(vm);
+    puts("[c_host_test] ToInt32 at binary64 boundaries passed.");
+}
+
+typedef struct {
+    uint16_t id;
+    int writes, reads, reenter, throw_at;
+    unsigned ticks;
+} HotBinding;
+
+/* A real native accessor may grow every heap and code table before it
+ * returns. Check observable effects as well as the final script value. */
+static XjsVal hot_binding(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *args) {
+    HotBinding *b = data;
+    assert(xjs_get_native_ptr(vm, self, b->id) == b);
+    if (!argc) {
+        assert(++b->reads == b->writes);
+        return xjs_i32(b->reads);
+    }
+    char expected[32];
+    int n = snprintf(expected, sizeof(expected), "%d%%", 11 + b->writes);
+    size_t len = 0;
+    const char *text = xjs_as_cstr(vm, args[0], &len);
+    assert(argc == 1 && text && len == (size_t)n && !memcmp(expected, text, len));
+    b->writes++;
+    if (b->reenter && (b->writes == 33 || b->writes == 65 || b->writes == 81)) {
+        /* Toggle the watchdog both ways while a native caller is active.
+         * The third nested eval keeps the same mode, so it may compile
+         * new native functions and move the caller's dispatch tables. */
+        if (b->writes != 81)
+            xjs_set_interrupt_handler(vm, b->writes == 33 ? keep_running : NULL, &b->ticks);
+        xjs_gc_collect(vm);
+        XjsVal v = eval_ok(vm, "(function(){let a=[];for(let i=0;i<420;i++)a.push({x:i});"
+                               "let s=0;for(let i=0;i<420;i++)s+=a[i].x;return s;})();");
+        assert(xjs_as_i32(v) == 87990);
+        xjs_gc_collect(vm);
+        assert(xjs_get_native_ptr(vm, self, b->id) == b);
+    }
+    if (b->writes == b->throw_at) xjs_throw(vm, xjs_i32(93));
+    return xjs_undefined();
+}
+
+static void test_host_class_capacity(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    for (unsigned i = 1; i <= 65000; i++) {
+        assert(xjs_register_host_class(vm, NULL, NULL, NULL) == i);
+    }
+    assert(!xjs_register_host_class(vm, NULL, NULL, NULL));
+    assert(ta.peak_bytes <= cfg.memory_limit);
+    xjs_vm_destroy(vm);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    puts("[c_host_test] Host class table growth and limit passed.");
+}
+
+static void test_mixed_loop_values(void) {
+    /* Trigger each exceptional path only after the loop is hot. */
+    static const struct {
+        const char *src;
+        double expected;
+    } cases[] = {
+        {"(function(){let n=0.25; for(let i=0;i<160;i++){n=n+1;} return n;})()", 160.25},
+        {"(function(){let n=2147483570;for(let i=0;i<160;i++){n=n+1;} return n;})()", 2147483730.},
+        {"(function(){let n=-2147483530;for(let i=0;i<160;i++){n=n-1;} return n;})()", -2147483690.},
+        {"(function(){let n=123.5;for(let i=0;i<160;i++){n+=-3;} return n;})()", -356.5},
+        {"(function(){let text='';let color='tomato';for(let i=0;i<160;i++){text=`fill:${color};`;}"
+         "return text==='fill:tomato;'?1:0;})()", 1},
+        {"(function(){let k=0, n='ok', t='';let v={toString(){k++;throw 42;}};"
+         "try{for(let i=0;i<160;i++){if(i===89)n=v;t=`fill:${n}`;}}catch(e){return e*10+k;}return -1;})()", 421},
+        {"(function(){let n=0;try{for(let i=0;i<160;i++){if(i===91)n=late;n++;}let late=1;}"
+         "catch(e){if(e.name==='ReferenceError')return n;}return -1;})()", 91},
+        {"(function(){let n=0;const c=3;try{for(let i=0;i<160;i++){n++;if(i===77)c=i;}}"
+         "catch(e){if(e.name==='TypeError')return n+c;}return -1;})()", 81},
+        {"(function(){let n=0.25;for(let i=0;i<160;i++){if(i===159)n='v';n=n+1;}return n==='v1'?1:0;})()", 1},
+        {"(function(){let n=0.25;for(let i=0;i<160;i++){if(i===159)n=0/0;n=n+1;}return n!==n?1:0;})()", 1},
+        {"(function(){let n=0.25;for(let i=0;i<160;i++){if(i===159)n=-0;n=n+0;}return 1/n===1/0?1:0;})()", 1}
+    };
+    for (int m = 0; m < 2; ++m) {
+        TestAlloc ta = {0};
+        XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+        XjsVm *vm = xjs_vm_create(&cfg);
+        assert(vm);
+        xjs_set_jit_enabled(vm, m != 0);
+        unsigned polls = 0;
+        xjs_set_interrupt_handler(vm, keep_running, &polls);
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            XjsJitStats before, after;
+            xjs_jit_stats(vm, &before);
+            XjsVal r = eval_ok(vm, cases[i].src);
+            xjs_jit_stats(vm, &after);
+#if defined(__arm__) && defined(__linux__)
+            /* The first four loops include both signed overflow directions.
+             * They must finish in one dispatch without an arithmetic exit. */
+            if (xjs_jit_enabled(vm) && i < 4) {
+                assert(after.loops == before.loops + 1 && after.bailouts == before.bailouts);
+            }
+#endif
+            assert(xjs_as_f64(r) == cases[i].expected);
+        }
+        xjs_vm_destroy(vm);
+        assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    }
+    puts("[c_host_test] Hot numeric updates, template conversion, TDZ and const exceptions passed.");
+}
+
+static void test_mixed_host_loop(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    HotBinding binding = {0};
+    binding.id = xjs_register_host_class(vm, NULL, NULL, NULL);
+    assert(binding.id);
+    XjsVal host = xjs_new_host_object(vm, binding.id, &binding);
+    xjs_pin(vm, host);
+    XjsVal proto = xjs_new_object(vm);
+    assert(xjs_set_proto(vm, host, proto));
+    XjsVal fn = xjs_new_native_function(vm, hot_binding, &binding);
+    assert(xjs_obj_define_prop(vm, proto, xjs_string(vm, "text", 4),
+                               XJS_PROP_ACCESSOR | XJS_PROP_CONFIGURABLE, xjs_undefined(), fn, fn));
+    const char *src =
+        "(function(){let offset=11;return function draw(dst,n){let sum=0;"
+        "try{for(let i=0;i<n;i++){dst.text=(i+offset)+'%';sum+=dst.text;}}"
+        "catch(e){return sum-e;}return sum+this.bias;};})();";
+    uint8_t *rom = NULL;
+    for (int mode = 0; mode < 2; ++mode) {
+        xjs_set_jit_enabled(vm, mode != 0);
+        size_t size = 0;
+        XjsVal draw;
+        if (mode) {
+            XjsVal entry;
+            assert(xjs_compile_bytecode(src, strlen(src), &rom, &size) == XJS_OK);
+            assert(xjs_link_bytecode(vm, rom, size, XJS_BYTECODE_ROM_DATA, &entry) == XJS_OK);
+            assert(xjs_eval_compiled(vm, entry, &draw) == XJS_OK);
+        } else draw = eval_ok(vm, src);
+        xjs_pin(vm, draw);
+        for (int step = 0; step < 4; ++step) {
+            binding.writes = binding.reads = 0;
+            binding.reenter = step == 0;
+            binding.throw_at = step == 2 ? 49 : -1;
+            int interrupted = 0;
+            if (step == 3) xjs_set_interrupt_handler(vm, stop_loop, &interrupted);
+            XjsVal receiver = xjs_new_object(vm), out;
+            assert(xjs_obj_set(vm, receiver, "bias", xjs_i32(7)));
+            XjsVal args[] = {host, xjs_i32(step == 3 ? 10000 : 96)};
+            XjsJitStats before, after;
+            xjs_jit_stats(vm, &before);
+            XjsStatus status = xjs_call(vm, draw, receiver, 2, args, &out);
+            xjs_jit_stats(vm, &after);
+            if (step == 3) {
+                assert(status == XJS_ERR_EXCEPTION && interrupted == 1);
+                assert(binding.writes > 0 && binding.writes < 10000 && binding.reads == binding.writes);
+                xjs_clear_exception(vm);
+                xjs_set_interrupt_handler(vm, NULL, NULL);
+                continue;
+            }
+            assert(status == XJS_OK);
+            assert(binding.writes == (step == 2 ? 49 : 96) && binding.reads == (step == 2 ? 48 : 96));
+            assert(xjs_as_i32(out) == (step == 2 ? 48 * 49 / 2 - 93 : 96 * 97 / 2 + 7));
+#if defined(__arm__) && defined(__linux__)
+            if (xjs_jit_enabled(vm) && step == 1) assert(after.loops == before.loops + 1);
+#endif
+        }
+        xjs_unpin(vm, draw);
+    }
+    xjs_unpin(vm, host);
+    xjs_vm_destroy(vm);
+    xjs_free_bytecode(rom);
+    assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    puts("[c_host_test] Host loop writes, GC, nested eval, watchdog changes and throw passed.");
+}
+
+typedef struct {
+    uint8_t *image;
+    size_t size;
+    uint16_t class_id;
+    int reads, calls;
+} ImageBinding;
+
+/* Grow both module tables from cached native reads and calls. The next
+ * instruction must still use the original code and inline cache offsets. */
+static XjsVal append_from_callback(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *args) {
+    ImageBinding *binding = data;
+    assert(xjs_get_native_ptr(vm, self, binding->class_id) == binding);
+    XjsVal out;
+    if (argc == 0) {
+        assert(xjs_load_bytecode_ex(vm, binding->image, binding->size,
+                                    XJS_BYTECODE_ROM_DATA, &out) == XJS_OK);
+        assert(xjs_is_i32(out) && xjs_as_i32(out) == 41);
+        if (++binding->reads == 11) xjs_throw(vm, xjs_i32(7));
+        return out;
+    }
+    assert(argc == 1 && xjs_is_i32(args[0]) && xjs_as_i32(args[0]) == 41);
+    out = eval_ok(vm, "(function(){const a={x:6,y:7};return a.x*a.y;})();");
+    assert(xjs_is_i32(out) && xjs_as_i32(out) == 42);
+    if (++binding->calls == 17) xjs_throw(vm, xjs_i32(7));
+    return out;
+}
+
+static void test_callback_images(void) {
+    TestAlloc ta = {0};
+    XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+    XjsVm *vm = xjs_vm_create(&cfg);
+    assert(vm);
+    ImageBinding b = {0};
+    const char *inner = "(()=>{const pair={x:20,y:21};return pair.x+pair.y;})();";
+    assert(xjs_compile_bytecode(inner, strlen(inner), &b.image, &b.size) == XJS_OK);
+    b.class_id = xjs_register_host_class(vm, NULL, NULL, NULL);
+    assert(b.class_id);
+    XjsVal obj = xjs_new_host_object(vm, b.class_id, &b);
+    assert(xjs_set_global(vm, "sink", obj));
+    XjsVal proto = xjs_new_object(vm);
+    assert(xjs_set_proto(vm, obj, proto));
+    XjsVal fn = xjs_new_native_function(vm, append_from_callback, &b);
+    assert(xjs_obj_set(vm, proto, "push", fn));
+    assert(xjs_obj_define_prop(vm, proto, xjs_string(vm, "value", 5), XJS_PROP_ACCESSOR,
+                               xjs_undefined(), fn, xjs_undefined()));
+    const char *outer =
+        "((o)=>{let n=0;for(let i=0;i<48;i++){try{n+=o.push(o.value);}"
+        "catch(e){n-=e;}}return n;})(sink);";
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    assert(xjs_compile_bytecode(outer, strlen(outer), &bytes, &size) == XJS_OK);
+    for (int rom = 0; rom <= 1; ++rom) {
+        XjsVal v;
+        b.reads = b.calls = 0;
+        if (rom)
+            assert(xjs_load_bytecode_ex(vm, bytes, size, XJS_BYTECODE_ROM_DATA, &v) == XJS_OK);
+        else
+            v = eval_ok(vm, outer);
+        assert(b.reads == 48 && b.calls == 47);
+        assert(xjs_is_i32(v) && xjs_as_i32(v) == 46 * 42 - 14);
+        xjs_gc_collect(vm);
+    }
+    xjs_vm_destroy(vm);
+    xjs_free_bytecode(bytes);
+    xjs_free_bytecode(b.image);
+    assert(!ta.live_bytes && !ta.live_blocks && ta.peak_bytes <= cfg.memory_limit);
+}
+
+/* Converting operands may invoke a native valueOf which appends code
+ * to the outer module. Resume at the following instruction even when the
+ * converted values take the fast integer path. */
+static XjsVal eval_during_conversion(XjsVm *vm, void *data, XjsVal receiver,
+                                     int argc, const XjsVal *argv) {
+    (void)receiver;
+    (void)argv;
+    assert(argc == 0);
+    ++*(int *)data;
+    char script[1027];
+    for (size_t i = 0; i < 1024; i += 4) memcpy(script + i, "1+2;", 4);
+    memcpy(script + 1024, "7;", 3);
+    return eval_ok(vm, script);
+}
+
+static void test_coercion_reentry(void) {
+    static const char *cases[] = {
+        "v + 1", "v - 1", "v * 2", "v & 3", "v << 1", "v >> 1"
+    };
+    static const int expected[] = {8, 6, 14, 3, 14, 3};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        TestAlloc ta = {0};
+        XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
+        XjsVm *vm = xjs_vm_create(&cfg);
+        assert(vm);
+        int calls = 0;
+        XjsVal native = xjs_new_native_function(vm, eval_during_conversion, &calls);
+        assert(xjs_set_global(vm, "grow", native));
+        char script[128];
+        snprintf(script, sizeof(script), "(()=>{const v={valueOf:grow};return (%s)+33;})();", cases[i]);
+        XjsVal result = eval_ok(vm, script);
+        assert(calls == 1 && xjs_is_i32(result) && xjs_as_i32(result) == expected[i] + 33);
+        xjs_vm_destroy(vm);
+        assert(ta.live_bytes == 0 && ta.live_blocks == 0);
+    }
+}
+
 static void test_hot_reentry(void) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
@@ -1441,7 +2199,11 @@ static void test_persistent_declarations(bool interpreter) {
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm);
     unsigned interrupts = 0;
-    if (interpreter) xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    if (interpreter) {
+        xjs_set_jit_enabled(vm, false);
+        assert(!xjs_jit_enabled(vm));
+        xjs_set_interrupt_handler(vm, keep_running, &interrupts);
+    }
     xjs_install_stdlib(vm);
     XjsVal result;
     const char *first =
@@ -1480,6 +2242,72 @@ static void test_persistent_declarations(bool interpreter) {
     assert(xjs_eval(vm, nested, strlen(nested), &result) == XJS_OK);
     assert(xjs_as_i32(result) == 5450);
 
+    /* A new accessor invalidates a previously hot own-property transition. */
+    const char *warm =
+        "var writes=0;function store(o){o.hotKey=1;return o.hotKey;}"
+        "function batch(){let n=0;for(let i=0;i<100;i++)n+=store({});return n;}"
+        "batch();";
+    assert(xjs_eval(vm, warm, strlen(warm), &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 100);
+    const char *shadow =
+        "Object.defineProperty(Object.prototype,'hotKey',{configurable:true,"
+        "get(){return 4},set(v){writes+=v}});batch()+writes;";
+    assert(xjs_eval(vm, shadow, strlen(shadow), &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 500);
+    const char *restore = "delete Object.prototype.hotKey;batch()+writes;";
+    assert(xjs_eval(vm, restore, strlen(restore), &result) == XJS_OK);
+    assert(xjs_as_i32(result) == 200);
+
+    /* Check the resolved callable again after rebinding and after
+     * conversion to an accessor. Each getter and valueOf runs once. */
+    const char *intrinsics =
+        "let calls=0;const root=Math.sqrt,isArray=Array.isArray,ops={norm:root};"
+        "function total(v){let n=0;for(let i=0;i<120;i++)n+=ops.norm(v);return n;}"
+        "function count(v){let n=0;for(let i=0;i<120;i++)if(Array.isArray(v))n++;return n;}"
+        "let ok=total(9)===360&&count([])===120&&count({})===0;"
+        "ops.norm=function(v){calls++;return v;};"
+        "Array.isArray=function(){calls++;return false;};"
+        "ok=ok&&total(9)===1080&&count([])===0&&calls===240;"
+        "Object.defineProperty(ops,'norm',{configurable:true,get(){calls++;return root;}});"
+        "Object.defineProperty(Array,'isArray',{configurable:true,get(){calls++;return isArray;}});"
+        "ok=ok&&total(9)===360&&count([])===120&&calls===480;"
+        "Object.defineProperty(ops,'norm',{configurable:true,writable:true,value:root});"
+        "Object.defineProperty(Array,'isArray',{configurable:true,writable:true,value:isArray});"
+        "ok&&total({valueOf(){calls++;return 16;}})===480&&count([])===120&&calls===600;";
+    assert(xjs_eval(vm, intrinsics, strlen(intrinsics), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+
+    /* Proxy is installed by the optional host library. A missing
+     * attribute must not inherit a trap's temporary register value. */
+    const char *proxy_desc =
+        "(function(){const log=[];"
+        "const d=new Proxy({enumerable:true,value:41,writable:true},{"
+        "has(t,k){log.push('?'+k);return k in t;},"
+        "get(t,k){log.push('!'+k);return t[k];}});"
+        "const o={};Object.defineProperty(o,'x',d);o.x++;"
+        "const p=Object.getOwnPropertyDescriptor(o,'x');"
+        "return o.x===42&&!p.configurable&&p.enumerable&&log.join(',')==="
+        "'?enumerable,!enumerable,?configurable,?value,!value,?writable,!writable,?get,?set';})();";
+    assert(xjs_eval(vm, proxy_desc, strlen(proxy_desc), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+
+    /* Inherited attributes are read in order even after an ordinary
+     * descriptor shape has been used repeatedly. */
+    const char *inherited =
+        "var target={}; for(let i=0;i<64;i++)"
+        "Object.defineProperty(target,'x',{configurable:true,value:i});"
+        "Object.defineProperty(Object.prototype,'enumerable',{configurable:true,"
+        "get(){this.value=41;return true;}});"
+        "Object.defineProperty(target,'y',{value:0});delete Object.prototype.enumerable;"
+        "target.y===41 && Object.keys(target).join(',')==='y';";
+    assert(xjs_eval(vm, inherited, strlen(inherited), &result) == XJS_OK);
+    assert(xjs_is_bool(result) && xjs_as_bool(result));
+
+    const char *accumulate =
+        "let acc=2147483600;for(let i=0;i<100;i++)acc+=i&7;acc;";
+    assert(xjs_eval(vm, accumulate, strlen(accumulate), &result) == XJS_OK);
+    assert(xjs_is_number(result) && xjs_as_f64(result) == 2147483942.0);
+
     CompileInterrupt state = {vm, 0};
     xjs_set_interrupt_handler(vm, compile_during_loop, &state);
     const char *loop = "var guarded={hits:0};for(let i=0;i<9000;i++)guarded.hits++;guarded.hits;";
@@ -1490,14 +2318,16 @@ static void test_persistent_declarations(bool interpreter) {
 }
 
 /* One fresh standard-library VM per case in tests/semantics.py. */
-static int eval_script(const char *source, size_t size) {
+static int eval_script(const char *source, size_t size, bool bytecode) {
     TestAlloc ta = {0};
     XjsConfig cfg = make_cfg(&ta, 8 * 1024 * 1024);
     XjsVm *vm = xjs_vm_create(&cfg);
     assert(vm);
     xjs_install_stdlib(vm);
     XjsVal result;
-    XjsStatus status = xjs_eval(vm, source, size, &result);
+    XjsStatus status = bytecode
+        ? xjs_load_bytecode_ex(vm, (const uint8_t *)source, size, XJS_BYTECODE_ROM_DATA, &result)
+        : xjs_eval(vm, source, size, &result);
     if (status == XJS_OK) status = xjs_drain_microtasks(vm);
     if (status == XJS_ERR_SYNTAX)
         fprintf(stderr, "SyntaxError %s\n", xjs_last_error_msg(vm));
@@ -1514,49 +2344,13 @@ static int eval_script(const char *source, size_t size) {
     return status;
 }
 
-#ifdef XJS_TEST_QJS_BRIDGE
-#include "../bridge/qjs_compat/quickjs.h"
-static void test_bridge_views(void) {
-    JSRuntime *rt = JS_NewRuntime();
-    JSContext *ctx = JS_NewContext(rt);
-    assert(rt && ctx);
-    JSValue n = JS_NewInt32(ctx, 3);
-    JSValue floats = JS_NewTypedArray(ctx, 1, &n, JS_TYPED_ARRAY_FLOAT16);
-    assert(JS_GetTypedArrayType(floats) == JS_TYPED_ARRAY_FLOAT16);
-    size_t offset, bytes, width;
-    JSValue buf = JS_GetTypedArrayBuffer(ctx, floats, &offset, &bytes, &width);
-    assert(JS_IsArrayBuffer(buf) && offset == 0 && bytes == 6 && width == 2);
-    assert(JS_GetArrayBuffer(ctx, &bytes, buf) && bytes == 6);
-    JS_DetachArrayBuffer(ctx, buf);
-    assert(JS_IsException(JS_GetTypedArrayBuffer(ctx, floats, NULL, NULL, NULL)));
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    assert(!JS_GetArrayBuffer(ctx, &bytes, buf) && !bytes);
-    JS_FreeValue(ctx, JS_GetException(ctx));
-    JSValue empty = JS_NewTypedArray(ctx, 0, NULL, JS_TYPED_ARRAY_UINT8);
-    JSValue backing = JS_GetTypedArrayBuffer(ctx, empty, &offset, &bytes, &width);
-    assert(JS_IsArrayBuffer(backing) && bytes == 0 && width == 1);
-    uint8_t data[3] = {1, 2, 3};
-    JSValue shared = JS_NewArrayBuffer(ctx, data, sizeof(data), NULL, NULL, 1);
-    assert(!JS_IsArrayBuffer(shared));
-    JS_DetachArrayBuffer(ctx, shared);
-    assert(JS_GetArrayBuffer(ctx, &bytes, shared)[1] == 2 && bytes == 3);
-    JS_FreeValue(ctx, shared);
-    JS_FreeValue(ctx, backing);
-    JS_FreeValue(ctx, empty);
-    JS_FreeValue(ctx, buf);
-    JS_FreeValue(ctx, floats);
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
-    puts("[c_host_test] QuickJS adapter buffer checks passed");
-}
-#endif
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--eval")) return eval_script(argv[2], strlen(argv[2]));
-    if (argc == 3 && !strcmp(argv[1], "--eval-file")) {
+    if (argc == 3 && !strcmp(argv[1], "--eval")) return eval_script(argv[2], strlen(argv[2]), false);
+    if (argc == 3 && (!strcmp(argv[1], "--eval-file") || !strcmp(argv[1], "--eval-xjb"))) {
         size_t size;
         char *source = read_script(argv[2], &size);
-        int status = eval_script(source, size);
+        int status = eval_script(source, size, !strcmp(argv[1], "--eval-xjb"));
         free(source);
         return status;
     }
@@ -1569,16 +2363,26 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    test_operand_lifetimes();
+    test_bytecode_images();
+    test_vm_frame_limits();
+    test_guarded_jit();
+    test_host_class_capacity();
+    test_mixed_loop_values();
+    test_mixed_host_loop();
+    test_bitwise_numbers();
+    test_typed_strides();
+    if (argc == 2 && !strcmp(argv[1], "--bytecode-jit")) return 0;
     test_dom_cycle_gc_and_callbacks();
+    test_pinned_host_cycles();
     test_zero_copy_typed_array_and_exceptions();
     test_atomic_waiters();
-#ifdef XJS_TEST_QJS_BRIDGE
-    test_bridge_views();
-#endif
     test_tight_budget_oom_containment();
     test_host_async_event_loop();
     test_map_set_modern_es_gc_zero_leak();
+    test_coercion_reentry();
     test_hot_reentry();
+    test_callback_images();
     test_weak_target_order();
     test_weak_collections();
     test_gc_mark_oom();
@@ -1591,6 +2395,7 @@ int main(int argc, char **argv) {
         test_graph_budget(false, interpreter, 4, false);
     }
     test_pin_churn();
+    test_short_text_lifetime();
     test_pool_trim(false);
     test_pool_trim(true);
     test_argument_window();

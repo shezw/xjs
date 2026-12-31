@@ -2,7 +2,7 @@
  * XJS Engine — Public C11 Embedding API (Aster-Aligned)
  * projects/xjs/include/xjs.h
  *
- * Pure C11 header with zero internal CX dependencies.
+ * C11 interface. Engine types stay private to the implementation.
  * Supports:
  *   - Custom host memory allocator + hard memory budget (e.g. Aster 8 MiB) with clean OOM
  *   - Opaque external host objects (DOM/Canvas/Device wrappers) with GC trace & finalizer hooks
@@ -59,19 +59,43 @@ typedef struct XjsStats {
 /* GC mark callback passed into XjsTraceFn so C wrappers can retain owned JS values (e.g. listeners). */
 typedef void (*XjsMarkFn)(void *mark_ctx, XjsVal val);
 typedef void (*XjsTraceFn)(void *opaque, void *native_ptr, XjsMarkFn mark, void *mark_ctx);
+typedef void (*XjsRootsTraceFn)(void *opaque, XjsMarkFn mark, void *mark_ctx);
 typedef void (*XjsFinalizerFn)(void *opaque, void *native_ptr);
+void      xjs_set_roots_tracer(XjsVm *vm, XjsRootsTraceFn cb, void *opaque);
 
 /* Host native function signature callable from JS (as global function or object method). */
 typedef XjsVal (*XjsNativeFn)(XjsVm *vm, void *user_data, XjsVal this_val, int argc, const XjsVal *argv);
 
 /* ─── Lifecycle & Stats ─────────────────────────────────────────────────── */
+#define XJS_DEFAULT_FRAMES 256u
+#define XJS_MAX_FRAMES     4096u
 XjsVm    *xjs_vm_create(const XjsConfig *cfg);
+/* Like xjs_vm_create, with an explicit VM frame limit from 1 to XJS_MAX_FRAMES.
+ * The register file and native stack can limit recursion first. Frame storage
+ * is charged to the allocator at creation. The normal default is 256. */
+XjsVm    *xjs_vm_create_with_frames(const XjsConfig *cfg, uint32_t frame_limit);
 void      xjs_vm_destroy(XjsVm *vm);
 void      xjs_gc_collect(XjsVm *vm);
+void      xjs_set_gc_byte_threshold(XjsVm *vm, size_t bytes);
+void      xjs_clear_oom(XjsVm *vm);
 void      xjs_stats(const XjsVm *vm, XjsStats *out_stats);
+void     *xjs_vm_allocator_opaque(const XjsVm *vm);
 
 /* ─── Evaluation, Bytecode & Calls ──────────────────────────────────────── */
 XjsStatus xjs_eval(XjsVm *vm, const char *src, size_t len, XjsVal *out_result);
+XjsStatus xjs_eval_at(XjsVm *vm, const char *src, size_t len, const char *filename, uint32_t base_line, XjsVal *out_result);
+XjsStatus xjs_eval_source_at(XjsVm *vm, const char *src, size_t len, const char *filename, XjsVal *out_result, bool strict);
+void      xjs_set_compile_context(XjsVm *vm, bool muted, bool host_classic, uint32_t col_offset);
+bool      xjs_running_script_muted(const XjsVm *vm);
+bool      xjs_take_uncaught_site(XjsVm *vm, const char **out_file, size_t *out_file_len,
+                                 int *out_line, int *out_col, bool *out_muted);
+void      xjs_restore_uncaught_site(XjsVm *vm, const char *file, size_t file_len,
+                                    int line, int col, bool muted);
+bool      xjs_current_script_site(const XjsVm *vm, const char **out_file, size_t *out_file_len,
+                                  int *out_line, int *out_col, bool *out_muted);
+XjsStatus xjs_function_construct_at(XjsVm *vm, int argc, const XjsVal *argv, const char *filename,
+                                    XjsVal *out_result);
+const char *xjs_active_script_name(const XjsVm *vm, int *out_line);
 /* xjs_call and xjs_construct take 0..XJS_MAX_ARGS values. A nonzero
  * argc requires a non-null argv. Out-of-range calls return XJS_ERR_INVALID. */
 #define XJS_MAX_ARGS 255
@@ -91,6 +115,9 @@ XjsVal    xjs_f64(double d);
    round-trip as WTF-8, normal scalar values use UTF-8. xjs_as_cstr may
    materialize UTF-8 on first access. It returns NULL if allocation fails. */
 XjsVal    xjs_string(XjsVm *vm, const char *utf8, size_t len);
+/* For recurring host property names. The VM retains interned keys until
+ * destruction. Use xjs_string for transient values. */
+XjsVal    xjs_intern_key(XjsVm *vm, const char *utf8, size_t len);
 /* Core String methods and unit/code-point iteration for the optional library. */
 XjsVal    xjs_json_builtin(bool stringify);
 XjsVal    xjs_bigint_builtin(void);
@@ -136,13 +163,30 @@ uint32_t  xjs_arr_len(const XjsVm *vm, XjsVal arr);
 XjsVal    xjs_arr_get(const XjsVm *vm, XjsVal arr, uint32_t idx);
 bool      xjs_arr_push(XjsVm *vm, XjsVal arr, XjsVal val);
 
-/* Optional opt-in JIT attachment (linked only when host includes jit_arm32 / jit_arm64) */
+/* Native dispatches and exits since VM creation. Nested native calls
+ * share their caller's dispatch. Poll exits are counted separately. */
+typedef struct XjsJitStats {
+    uint32_t entries;
+    uint32_t loops;
+    uint32_t bailouts;
+    uint32_t poll_exits;
+} XjsJitStats;
+void      xjs_jit_stats(const XjsVm *vm, XjsJitStats *out);
+/* The C VM defaults to the interpreter. In a native-enabled build, the
+ * VM selects its backend automatically on supported ARM targets.
+ * Disabling the JIT leaves the host interrupt handler installed. */
+bool      xjs_jit_enabled(const XjsVm *vm);
+void      xjs_set_jit_enabled(XjsVm *vm, bool enabled);
+/* Backward-compatible ARMv7 opt-in. Repeated calls reuse the backend. */
 void      xjs_arm32_enable_jit(XjsVm *vm);
 
 /* ─── Objects, Globals, External Host Classes & Native Functions ────────── */
 XjsVal    xjs_new_object(XjsVm *vm);
 bool      xjs_obj_set(XjsVm *vm, XjsVal obj, const char *key, XjsVal val);
 XjsVal    xjs_obj_get(XjsVm *vm, XjsVal obj, const char *key);
+bool      xjs_obj_try_get_data(XjsVm *vm, XjsVal obj, const char *key, size_t klen, XjsVal *out);
+bool      xjs_arr_try_get_elem(XjsVm *vm, XjsVal obj, uint32_t idx, XjsVal *out);
+const char *xjs_find_rom_atom_cstr(const XjsVm *vm, const char *key, size_t klen);
 
 bool      xjs_set_global(XjsVm *vm, const char *name, XjsVal val);
 XjsVal    xjs_get_global(XjsVm *vm, const char *name);
@@ -153,12 +197,27 @@ typedef bool   (*XjsExoticSetFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key
 typedef int    (*XjsExoticHasFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key);
 typedef int    (*XjsExoticDelFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key);
 typedef XjsVal (*XjsExoticKeysFn)(XjsVm *vm, void *opaque, XjsVal obj);
+typedef bool   (*XjsExoticGetRecvFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key, XjsVal recv, XjsVal *out_val);
+typedef int    (*XjsExoticSetExtFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key, XjsVal val, XjsVal recv, bool strict);
+typedef int    (*XjsExoticDescFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key, uint8_t *out_flags, XjsVal *out_val, XjsVal *out_get, XjsVal *out_set);
+typedef int    (*XjsExoticDefineFn)(XjsVm *vm, void *opaque, XjsVal obj, XjsVal key, uint32_t present, XjsVal val, XjsVal getter, XjsVal setter, uint8_t flags, bool throw_err);
+typedef int    (*XjsExoticPreventFn)(XjsVm *vm, void *opaque, XjsVal obj);
+typedef int    (*XjsExoticExtensibleFn)(XjsVm *vm, void *opaque, XjsVal obj);
+typedef XjsVal (*XjsExoticKeysExtFn)(XjsVm *vm, void *opaque, XjsVal obj, bool enum_only, uint8_t sym_mode);
 
 uint16_t  xjs_register_host_class(XjsVm *vm, void *opaque, XjsTraceFn trace_fn, XjsFinalizerFn finalizer_fn);
 void      xjs_set_host_class_exotic(XjsVm *vm, uint16_t host_class_id,
                                     XjsExoticGetFn get_fn, XjsExoticSetFn set_fn,
                                     XjsExoticHasFn has_fn, XjsExoticDelFn del_fn,
                                     XjsExoticKeysFn keys_fn);
+void      xjs_set_host_class_exotic_ext(XjsVm *vm, uint16_t host_class_id,
+                                        XjsExoticGetRecvFn get_recv_fn,
+                                        XjsExoticSetExtFn set_ext_fn,
+                                        XjsExoticDescFn desc_fn,
+                                        XjsExoticDefineFn define_fn,
+                                        XjsExoticPreventFn prevent_fn,
+                                        XjsExoticExtensibleFn extensible_fn,
+                                        XjsExoticKeysExtFn keys_ext_fn);
 XjsVal    xjs_new_host_object(XjsVm *vm, uint16_t host_class_id, void *native_ptr);
 void     *xjs_get_native_ptr(XjsVm *vm, XjsVal obj, uint16_t expected_class_id);
 
@@ -172,6 +231,8 @@ XjsVal    xjs_native_info(XjsVm *vm, XjsVal fn, const char *name, uint8_t length
 /* Host creates a pending Promise (e.g. Aster fetch/timer), resolves or rejects
    it asynchronously, then pumps `xjs_drain_microtasks` in the event loop. */
 XjsVal    xjs_new_promise(XjsVm *vm);
+XjsVal    xjs_promise_resolver(XjsVal promise, bool is_reject);
+void      xjs_promise_mark_handled(XjsVm *vm, XjsVal promise);
 bool      xjs_promise_resolve(XjsVm *vm, XjsVal promise, XjsVal value);
 bool      xjs_promise_reject(XjsVm *vm, XjsVal promise, XjsVal reason);
 int       xjs_promise_state(const XjsVm *vm, XjsVal promise); /* 0=pending, 1=fulfilled, 2=rejected, -1=invalid */
@@ -182,6 +243,11 @@ double    xjs_next_wait_ms(const XjsVm *vm);
 bool      xjs_has_pending_jobs(const XjsVm *vm);
 int       xjs_step_microtask(XjsVm *vm);
 XjsStatus xjs_drain_microtasks(XjsVm *vm);
+/* Rejection notifications are synchronous. The host may pin these borrowed
+ * values for later delivery. Defer script execution until the next turn. */
+typedef void (*XjsRejectionFn)(void *opaque, XjsVal promise, XjsVal reason, bool handled);
+void      xjs_set_rejection_tracker(XjsVm *vm, XjsRejectionFn cb, void *opaque);
+bool      xjs_promise_exchange_reported(XjsVm *vm, XjsVal promise, bool reported);
 typedef int (*XjsInterruptFn)(void *opaque);
 void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 
@@ -237,6 +303,12 @@ void      xjs_set_interrupt_handler(XjsVm *vm, XjsInterruptFn cb, void *opaque);
 void      xjs_pin(XjsVm *vm, XjsVal val);
 void      xjs_unpin(XjsVm *vm, XjsVal val);
 
+/* Zero-copy / in-place Latin-1 -> UTF-8 string construction & FinalizationRegistry hooks */
+XjsVal    xjs_alloc_latin1_buffer(XjsVm *vm, size_t len, uint8_t **out_buf);
+void      xjs_finalize_latin1_buffer(XjsVm *vm, XjsVal str_val, size_t latin1_len);
+bool      xjs_finreg_register(XjsVm *vm, XjsVal finreg, XjsVal target, XjsVal held, XjsVal token);
+bool      xjs_finreg_unregister(XjsVm *vm, XjsVal finreg, XjsVal token);
+
 /* Global object (`globalThis`) synchronized with VM global slots */
 XjsVal    xjs_global_object(XjsVm *vm);
 
@@ -257,6 +329,7 @@ bool      xjs_obj_is_sealed(XjsVm *vm, XjsVal obj);
 void      xjs_obj_freeze(XjsVm *vm, XjsVal obj);
 bool      xjs_obj_is_frozen(XjsVm *vm, XjsVal obj);
 void      xjs_obj_prevent_extensions(XjsVm *vm, XjsVal obj);
+bool      xjs_reflect_prevent(XjsVm *vm, XjsVal obj);
 bool      xjs_obj_is_extensible(XjsVm *vm, XjsVal obj);
 void      xjs_obj_set_special(XjsVm *vm, XjsVal obj, uint8_t kind, XjsVal a0, XjsVal a1, XjsVal a2, double f0);
 bool      xjs_obj_get_special(XjsVm *vm, XjsVal obj, uint8_t *kind, XjsVal *a0, XjsVal *a1, XjsVal *a2, double *f0);
@@ -270,6 +343,7 @@ void      xjs_class_set_proto(XjsVm *vm, XjsVal cls_val, XjsVal proto_obj);
 XjsVal    xjs_class_get_proto(XjsVm *vm, XjsVal cls_val);
 void      xjs_set_builtin_proto(XjsVm *vm, int which, XjsVal proto_obj);
 XjsStatus xjs_construct(XjsVm *vm, XjsVal ctor, int argc, const XjsVal *argv, XjsVal *out_result);
+XjsStatus xjs_construct_target(XjsVm *vm, XjsVal ctor, XjsVal new_target, int argc, const XjsVal *argv, XjsVal *out_result);
 bool      xjs_instanceof(XjsVm *vm, XjsVal obj, XjsVal ctor);
 
 /* Symbols */
@@ -302,15 +376,66 @@ uint32_t  xjs_map_size(XjsVm *vm, XjsVal map_obj);
 XjsVal    xjs_map_entries_arr(XjsVm *vm, XjsVal map_obj);
 
 /* Equality, Coercion, Errors, Compile-Only & Microtasks */
+bool      xjs_is_closure(XjsVal v);
 bool      xjs_strict_eq(XjsVm *vm, XjsVal a, XjsVal b);
 XjsVal    xjs_to_string(XjsVm *vm, XjsVal v);
 XjsVal    xjs_to_number(XjsVm *vm, XjsVal v);
+double    xjs_coerce_number(XjsVm *vm, XjsVal v);
 XjsVal    xjs_to_bigint(XjsVm *vm, XjsVal v);
+
+/* Multi-Realm support sharing a single IsolateHeap on one XjsVm */
+typedef struct XjsRealm XjsRealm;
+XjsRealm *xjs_realm_primary(XjsVm *vm);
+XjsRealm *xjs_realm_create(XjsVm *vm);
+void      xjs_realm_activate(XjsVm *vm, XjsRealm *realm);
+void      xjs_realm_destroy(XjsVm *vm, XjsRealm *realm);
 /* Shared Error constructors for the standard library and script execution. */
 XjsVal    xjs_error_constructor(XjsVm *vm, const char *name);
 XjsVal    xjs_new_error(XjsVm *vm, int err_class_id, const char *msg);
 const char *xjs_last_error_msg(const XjsVm *vm);
 XjsVal    xjs_format_stack(XjsVm *vm, const char *header);
+/* Debug metadata is opt-in. Lines record a function's body start.
+ * Source retains a single script copy for Function.prototype.toString. */
+void xjs_set_script_debug(XjsVm *vm, bool lines, bool source);
+XjsVal xjs_function_source(XjsVm *vm, XjsVal fn);
+
+/* Trusted XJB compiler output, little endian and independent of pointer width.
+ * Compile allocates a standalone image. Release it with xjs_free_bytecode.
+ * The _for variant also uses the VM's regexp driver and syntax diagnostics. */
+XjsStatus xjs_compile_bytecode(const char *src, size_t len, uint8_t **buf, size_t *size);
+XjsStatus xjs_compile_bytecode_for(XjsVm *vm, const char *src, size_t len, const char *filename,
+                                   uint8_t **buf, size_t *size);
+typedef struct XjsModuleReqAttr {
+    char *key;
+    char *val;
+} XjsModuleReqAttr;
+typedef struct XjsModuleReq {
+    char             *specifier;
+    XjsModuleReqAttr *attrs;
+    uint32_t          attr_count;
+} XjsModuleReq;
+typedef struct XjsModuleMeta {
+    XjsModuleReq *reqs;
+    uint32_t      req_count;
+} XjsModuleMeta;
+XjsStatus xjs_compile_module_for(XjsVm *vm, const char *src, size_t len, const char *filename,
+                                 XjsModuleMeta *out_meta, uint8_t **buf, size_t *size);
+void      xjs_free_module_meta(XjsModuleMeta *meta);
+void xjs_free_bytecode(uint8_t *buf);
+
+/* Load appends a script and runs it in the existing global environment.
+ * Link only prepares it. The returned entry can be passed to xjs_eval_compiled.
+ * By default the VM takes a copy. With ROM_DATA the caller guarantees that
+ * the bytes stay immutable and live until VM destruction. Align images to
+ * eight bytes for zero-copy instructions and constants. */
+#define XJS_BYTECODE_ROM_DATA 1u
+XjsStatus xjs_load_bytecode(XjsVm *vm, const uint8_t *buf, size_t size, XjsVal *out_result);
+XjsStatus xjs_load_bytecode_ex(XjsVm *vm, const uint8_t *buf, size_t size, uint32_t flags, XjsVal *out_result);
+XjsStatus xjs_link_bytecode(XjsVm *vm, const uint8_t *buf, size_t size, uint32_t flags, XjsVal *out_fn);
+XjsStatus xjs_eval_compiled(XjsVm *vm, XjsVal entry, XjsVal *out_result);
+/* View is valid for the VM's lifetime. Copy filename before calling the VM again. */
+const uint8_t *xjs_bytecode_view(const XjsVm *vm, XjsVal entry, size_t *size, const char **filename);
+
 XjsStatus xjs_compile_script(XjsVm *vm, const char *src, size_t len, XjsVal *out_fn);
 bool      xjs_enqueue_callback(XjsVm *vm, XjsVal fn_val, XjsVal arg_val);
 bool      xjs_promise_is_handled(const XjsVm *vm, XjsVal promise);

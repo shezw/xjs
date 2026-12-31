@@ -41,19 +41,27 @@ static void run_check(XjsVm *vm, const char *name, const char *code, const char 
     printf("[PASS] %s => %s\n", name, expected);
 }
 
-static XjsVal eval_aster_builtin_file(XjsVm *vm, const char *path) {
+static XjsVal eval_aster_builtin_file(XjsVm *vm, const char *root, const char *file) {
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/src/script/%s", root, file);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        fprintf(stderr, "[FAIL] ASTER_ROOT path too long\n");
+        exit(1);
+    }
     FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[SKIP] cannot open %s\n", path); return xjs_undefined(); }
-    fseek(f, 0, SEEK_END);
+    if (!f || fseek(f, 0, SEEK_END)) { perror(path); exit(1); }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    size_t rd = fread(buf, 1, (size_t)sz, f);
-    buf[rd] = '\0';
+    if (sz < 0 || fseek(f, 0, SEEK_SET)) { perror(path); exit(1); }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        fprintf(stderr, "[FAIL] Cannot read %s\n", path);
+        exit(1);
+    }
+    buf[sz] = '\0';
     fclose(f);
 
     XjsVal fn = xjs_undefined();
-    XjsStatus st = xjs_eval(vm, buf, rd, &fn);
+    XjsStatus st = xjs_eval(vm, buf, (size_t)sz, &fn);
     free(buf);
     if (st != XJS_OK) {
         XjsVal ex = xjs_get_exception(vm);
@@ -132,6 +140,58 @@ static void test_half_precision(void) {
         }
     }
     puts("[OK] Float16 encodings and rounding boundaries");
+}
+
+static void test_aster_builtins(XjsVm *vm, const char *root) {
+    /* Real Aster builtin JS execution test with minimal mock host */
+    run_check(vm, "Aster mock host setup",
+        "globalThis.window = globalThis; globalThis.self = globalThis;"
+        "globalThis.setTimeout = function(fn){ return 1; }; globalThis.clearTimeout = function(){};"
+        "globalThis.performance = { now: function(){ return 0; } };"
+        "class Event { constructor(t, o){ this.type = t; this.bubbles = !!(o&&o.bubbles); this.cancelable = !!(o&&o.cancelable); this.defaultPrevented = false; } preventDefault(){ this.defaultPrevented = true; } }"
+        "class EventTarget { constructor(){ this._ls = {}; } addEventListener(t,f){ (this._ls[t]=this._ls[t]||[]).push(f); if(this._observe)this._observe(this); } removeEventListener(t,f){ if(this._ls[t]) this._ls[t]=this._ls[t].filter(x=>x!==f); if(this._observe)this._observe(this); } dispatchEvent(e){ var l=this._ls[e.type]||[]; l.forEach(f=>f.call(this,e)); return !e.defaultPrevented; } }"
+        "class DOMException extends Error { constructor(msg, name){ super(msg||''); this.name = name||'Error'; } }"
+        "globalThis.Event = Event; globalThis.EventTarget = EventTarget; globalThis.DOMException = DOMException;"
+        "globalThis.__mock_helpers = {"
+        "  observeListeners: function(t, refresh){ t._observe = refresh; },"
+        "  listenerCount: function(t, types){ return (t._ls && t._ls[types[0]]) ? t._ls[types[0]].length : 0; },"
+        "  dispatchActivation: function(t, e){ t.dispatchEvent(e); },"
+        "  installHandler: function(proto, name){},"
+        "  setAbortHooks: function(h){ globalThis.__abortHooks = h; }"
+        "};"
+        "'ok';",
+        "ok");
+
+    XjsVal abort_factory = eval_aster_builtin_file(vm, root, "abort.js");
+    XjsVal helpers = xjs_get_global(vm, "__mock_helpers");
+    XjsVal hooks_out = xjs_undefined();
+    XjsStatus ast = xjs_call(vm, abort_factory, xjs_undefined(), 1, &helpers, &hooks_out);
+    if (ast != XJS_OK) {
+        XjsVal es = xjs_to_string(vm, xjs_get_exception(vm));
+        size_t el = 0; const char *em = xjs_as_cstr(vm, es, &el);
+        fprintf(stderr, "[FAIL] abort.js factory call: status=%d exc=%.*s\n", (int)ast, (int)el, em ? em : "");
+        exit(1);
+    }
+    XjsVal mat_factory = eval_aster_builtin_file(vm, root, "matrix.js");
+    XjsVal dummy_parse = xjs_undefined();
+    const char *dp_src = "(function(){ return [1,0,0,1,0,0]; })";
+    xjs_eval(vm, dp_src, strlen(dp_src), &dummy_parse);
+    ast = xjs_call(vm, mat_factory, xjs_undefined(), 1, &dummy_parse, &hooks_out);
+    if (ast != XJS_OK) {
+        XjsVal es = xjs_to_string(vm, xjs_get_exception(vm));
+        size_t el = 0; const char *em = xjs_as_cstr(vm, es, &el);
+        fprintf(stderr, "[FAIL] matrix.js factory call: status=%d exc=%.*s\n", (int)ast, (int)el, em ? em : "");
+        exit(1);
+    }
+
+    /* Actually exercise the loaded Aster builtins! */
+    run_check(vm, "Aster AbortController+DOMMatrix live test",
+        "var ac = new AbortController(); var fired = 0;"
+        "ac.signal.addEventListener('abort', function(){ fired++; });"
+        "ac.abort('bye');"
+        "var mat = new DOMMatrix().translate(5, 10).scale(2);"
+        "[ac.signal.aborted, ac.signal.reason, fired, mat.a, mat.e, mat.f].join('|');",
+        "true|bye|1|2|5|10");
 }
 
 int main(void) {
@@ -687,6 +747,21 @@ int main(void) {
     run_check(vm, "Weak references after host GC",
         "[weakSeen,weakRefs.every(r=>r.deref()===undefined)].join('|');", "object,symbol,object|true");
 
+    run_check(vm, "Shared captures and symbol keys survive collection",
+        "var gcReaders,gcKeys,gcRefs;"
+        "(()=>{let box={n:3},a=Symbol('a'),b=Symbol('b');"
+        "gcReaders=[()=>box.n, v=>{box={n:v}}];"
+        "gcRefs=[new WeakRef(a),new WeakRef(b)];"
+        "gcKeys={[a]:1,get [b](){return 2},tail:3};})();gcRefs.length;", "2");
+    xjs_gc_collect(vm);
+    run_check(vm, "Live symbol keys retain data and accessor properties",
+        "(()=>{let [a,b]=gcRefs.map(w=>w.deref());let n=gcReaders[0]();"
+        "gcReaders[1](7);let r=[n,gcKeys[a],gcKeys[b]];delete gcKeys[a];delete gcKeys[b];"
+        "return r.join('|')})();", "3|1|2");
+    xjs_gc_collect(vm);
+    run_check(vm, "Deleted symbol keys release targets and shared captures stay current",
+        "[gcReaders[0](),gcRefs.every(w=>w.deref()===undefined)].join('|');", "7|true");
+
     run_check(vm, "Branded collection methods and weak keys",
         "(function(){let n=0;const wm=new WeakMap(),k=Symbol(),m=new Map();"
         "for(const f of [()=>wm.set(Symbol.for('x'),1),()=>new WeakRef(Symbol.for('x')),"
@@ -809,6 +884,49 @@ int main(void) {
         "Number.MIN_VALUE.toString(2).length,Number(Object(33n)),Number.parseInt===parseInt,"
         "Number.parseFloat===parseFloat].join('|');})()",
         "1.3|10|-3|2.4e-8|1111.101|-c.6|1024|1076|33|true|true");
+
+    run_check(vm, "hot Math and formatting calls follow the live values",
+        "(function(){const sin=Math.sin, fmt=Number.prototype.toFixed;"
+        "function draw(n){let text='';for(let i=0;i<n;i++){"
+        "let x=Math.sin(i*0);text=(x+i).toFixed(1)+'%';}return text;}"
+        "let log=[draw(90)],g=0,f=0;"
+        "try{Math.sin=function(){f++;return 1;};log.push(draw(90));"
+        "Object.defineProperty(Math,'sin',{get(){g++;return sin;},configurable:true});"
+        "log.push(draw(90));Number.prototype.toFixed=function(){f++;return 'ok'};"
+        "log.push(draw(90));}finally{Object.defineProperty(Math,'sin',{value:sin,writable:true,configurable:true});"
+        "Number.prototype.toFixed=fmt;}"
+        "log.push(g,f,draw(90));return log.join('|');})()",
+        "89.0%|90.0%|89.0%|ok%|180|180|89.0%");
+
+    run_check(vm, "numeric JIT calls preserve conversion, signs, throws and UTF-16 lengths",
+        "(function(){let n=0;const arg={valueOf(){n++;return 0}};"
+        "function fold(v){let sum=0;for(let i=0;i<100;i++){sum+=Math.pow(2,v);}"
+        "return sum;}function fmt(d){let s=0;for(let i=0;i<100;i++){"
+        "s+=((-0.125).toFixed(d)+'😀').length;}return s;}"
+        "let out=[fold(2),fold(arg),fmt(2),fmt(arg),n];"
+        "try{fmt(101)}catch(e){out.push(e.name)}"
+        "try{fold({valueOf(){throw 71}})}catch(e){out.push(e)}"
+        "try{new Math.sin(2)}catch(e){out.push(e.name)}"
+        "function zero(v){let x=0;for(let i=0;i<100;i++)x=Math.sin(v);return 1/x;}"
+        "out.push(zero(-0),fmt(2));return out.join('|');})()",
+        "400|100|700|400|200|RangeError|71|TypeError|-Infinity|700");
+
+    run_check(vm, "toFixed binary ties, signed zero and scaled integer limits",
+        "[(-0).toFixed(2),(-Number.MIN_VALUE).toFixed(4),(0.125).toFixed(2),(-0.125).toFixed(2),"
+        "(2.55).toFixed(1),(1.005).toFixed(2),(9.9999).toFixed(2),(2.5).toFixed(),"
+        "(4294967295.5).toFixed(0),(429496.7295).toFixed(4),(-429496.7296).toFixed(4),"
+        "(0.15625).toFixed(4),(1.125).toFixed(5),(1.1).toFixed(100).length,(1e21).toFixed(3),"
+        "Infinity.toFixed(2)].join('|')",
+        "0.00|-0.0000|0.13|-0.13|2.5|1.00|10.00|3|4294967296|429496.7295|-429496.7296|"
+        "0.1563|1.12500|102|1e+21|Infinity");
+
+    run_check(vm, "toFixed receiver and digit conversion order",
+        "(function(){let n=0;const p={valueOf(){n++;return 2}};let a=[new Number(0.625).toFixed(p)];"
+        "try{Number.prototype.toFixed.call({},p)}catch(e){a.push(e.name)}"
+        "try{Infinity.toFixed(101)}catch(e){a.push(e.name)}"
+        "try{(1).toFixed({valueOf(){throw 7}})}catch(e){a.push(e)}"
+        "return a.concat(n).join('|')})()",
+        "0.63|TypeError|RangeError|7|1");
 
     run_check(vm, "Math order, half precision and exact cancellation",
         "(function(){let calls=0,closed=0;const x={valueOf(){calls++;return 0}};"
@@ -984,55 +1102,123 @@ int main(void) {
         "true|1970-01-01T00:00:00.000Z|TypeError");
     xjs_vm_destroy(vm2);
 
-    /* Real Aster builtin JS execution test with minimal mock host */
-    run_check(vm, "Aster mock host setup",
-        "globalThis.window = globalThis; globalThis.self = globalThis;"
-        "globalThis.setTimeout = function(fn){ return 1; }; globalThis.clearTimeout = function(){};"
-        "globalThis.performance = { now: function(){ return 0; } };"
-        "class Event { constructor(t, o){ this.type = t; this.bubbles = !!(o&&o.bubbles); this.cancelable = !!(o&&o.cancelable); this.defaultPrevented = false; } preventDefault(){ this.defaultPrevented = true; } }"
-        "class EventTarget { constructor(){ this._ls = {}; } addEventListener(t,f){ (this._ls[t]=this._ls[t]||[]).push(f); if(this._observe)this._observe(this); } removeEventListener(t,f){ if(this._ls[t]) this._ls[t]=this._ls[t].filter(x=>x!==f); if(this._observe)this._observe(this); } dispatchEvent(e){ var l=this._ls[e.type]||[]; l.forEach(f=>f.call(this,e)); return !e.defaultPrevented; } }"
-        "class DOMException extends Error { constructor(msg, name){ super(msg||''); this.name = name||'Error'; } }"
-        "globalThis.Event = Event; globalThis.EventTarget = EventTarget; globalThis.DOMException = DOMException;"
-        "globalThis.__mock_helpers = {"
-        "  observeListeners: function(t, refresh){ t._observe = refresh; },"
-        "  listenerCount: function(t, types){ return (t._ls && t._ls[types[0]]) ? t._ls[types[0]].length : 0; },"
-        "  dispatchActivation: function(t, e){ t.dispatchEvent(e); },"
-        "  installHandler: function(proto, name){},"
-        "  setAbortHooks: function(h){ globalThis.__abortHooks = h; }"
-        "};"
-        "'ok';",
-        "ok");
+    const char *aster = getenv("ASTER_ROOT");
+    if (aster && *aster)
+        test_aster_builtins(vm, aster);
+    else
+        puts("[SKIP] Set ASTER_ROOT for the Aster AbortController and DOMMatrix integration test");
 
-    XjsVal abort_factory = eval_aster_builtin_file(vm, "/Volumes/disk-ultra/dev/aster/Aster/src/script/abort.js");
-    XjsVal helpers = xjs_get_global(vm, "__mock_helpers");
-    XjsVal hooks_out = xjs_undefined();
-    XjsStatus ast = xjs_call(vm, abort_factory, xjs_undefined(), 1, &helpers, &hooks_out);
-    if (ast != XJS_OK) {
-        XjsVal es = xjs_to_string(vm, xjs_get_exception(vm));
-        size_t el = 0; const char *em = xjs_as_cstr(vm, es, &el);
-        fprintf(stderr, "[FAIL] abort.js factory call: status=%d exc=%.*s\n", (int)ast, (int)el, em ? em : "");
-        exit(1);
-    }
-    XjsVal mat_factory = eval_aster_builtin_file(vm, "/Volumes/disk-ultra/dev/aster/Aster/src/script/matrix.js");
-    XjsVal dummy_parse = xjs_undefined();
-    const char *dp_src = "(function(){ return [1,0,0,1,0,0]; })";
-    xjs_eval(vm, dp_src, strlen(dp_src), &dummy_parse);
-    ast = xjs_call(vm, mat_factory, xjs_undefined(), 1, &dummy_parse, &hooks_out);
-    if (ast != XJS_OK) {
-        XjsVal es = xjs_to_string(vm, xjs_get_exception(vm));
-        size_t el = 0; const char *em = xjs_as_cstr(vm, es, &el);
-        fprintf(stderr, "[FAIL] matrix.js factory call: status=%d exc=%.*s\n", (int)ast, (int)el, em ? em : "");
-        exit(1);
-    }
+    run_check(vm, "Numeric and descriptor ICs observe changes at one read site",
+        "(function(){const p=Number.prototype,o={get other(){return 0},field:8};"
+        "function read(x){return x.field}function warm(x){let n=0;for(let i=0;i<400;i++)n+=read(x);return n}"
+        "p.field=1;let r=[warm(2),warm(o)];p.field=3;r.push(read(2.5));"
+        "Object.defineProperty(p,'field',{configurable:true,get(){'use strict';return typeof this}});"
+        "Object.defineProperty(o,'field',{configurable:true,get(){return 4}});collectNow();"
+        "r.push(read(2),read(o));delete p.field;delete o.field;"
+        "r.push(read(3)===undefined,read(o)===undefined);o.field=5;r.push(read(o));"
+        "r.push(read(new Proxy(o,{get(){return 6}})));return r.join('|')})()",
+        "400|3200|3|number|4|true|true|5|6");
 
-    /* Actually exercise the loaded Aster builtins! */
-    run_check(vm, "Aster AbortController+DOMMatrix live test",
-        "var ac = new AbortController(); var fired = 0;"
-        "ac.signal.addEventListener('abort', function(){ fired++; });"
-        "ac.abort('bye');"
-        "var mat = new DOMMatrix().translate(5, 10).scale(2);"
-        "[ac.signal.aborted, ac.signal.reason, fired, mat.a, mat.e, mat.f].join('|');",
-        "true|bye|1|2|5|10");
+    run_check(vm, "Inherited method IC observes descriptor and prototype changes",
+        "(function(){const base={m(){return 4}},p=Object.create(base);"
+        "Object.defineProperty(p,'other',{get(){return 0}});"
+        "Object.defineProperty(p,'m',{configurable:true,writable:true,value(){return 1}});"
+        "const mid=Object.create(p),o=Object.create(mid);o.tag=3;"
+        "function call(x){return x.m()}function warm(x){let v=0;for(let i=0;i<400;i++)v+=call(x);return v}"
+        "let r=[warm(o)];p.m=function(){return 2};r.push(call(o));"
+        "Object.defineProperty(p,'m',{configurable:true,get(){return this.tag===3?function(){return 3}:null}});"
+        "collectNow();r.push(call(o));delete p.m;r.push(call(o));"
+        "p.m=function(){return 5};r.push(warm(o));mid.m=function(){return 6};r.push(call(o));"
+        "delete mid.m;r.push(call(o));Object.setPrototypeOf(mid,{m(){return 7}});r.push(call(o));"
+        "return r.join('|')})()",
+        "400|2|3|4|2000|6|5|7");
+
+    run_check(vm, "Inherited data IC rechecks newly added descriptors and retains closures",
+        "(function(){const p={x:11,get y(){return 0}},o=Object.create(p);o.tag=1;"
+        "function read(){return o.x}let r=[read()];"
+        "for(let i=0;i<48;i++)Object.defineProperty(p,'pad'+i,{value:i});"
+        "(function(n){Object.defineProperty(p,'x',{configurable:true,get(){return n+this.tag},"
+        "set(v){n=v}})})(12);collectNow();r.push(read());o.x=19;collectNow();r.push(read());"
+        "Object.defineProperty(p,'x',{configurable:true,value:22});r.push(read());"
+        "delete p.x;r.push(read()===undefined);return r.join('|')})()",
+        "11|13|20|22|true");
+
+    run_check(vm, "Deep accessor guards recheck each link and strict assignment",
+        "(function(){'use strict';let n=0;"
+        "const p={get value(){return n},set value(x){n=x}};"
+        "const a=Object.create(p),b=Object.create(a),c=Object.create(b),o=Object.create(c);"
+        "for(const t of [a,b,c])Object.defineProperty(t,'pad',{get(){return 1}});"
+        "function write(x){o.value=x}function read(){return o.value}"
+        "let sum=0;for(let i=0;i<96;i++){write(i);sum+=read()}"
+        "const r=[n,sum];Object.setPrototypeOf(b,{get value(){return 31}});"
+        "try{write(1)}catch(e){r.push(e.name)}r.push(read());Object.setPrototypeOf(b,a);"
+        "write(72);collectNow();r.push(read());"
+        "Object.defineProperty(a,'value',{configurable:true,value:19});"
+        "try{write(21)}catch(e){r.push(e.name)}r.push(read());"
+        "delete a.value;write(22);r.push(read());"
+        "Object.defineProperty(a,'value',{configurable:true,get(){return 9},set(x){n=x+1}});"
+        "write(10);r.push(n,read());delete a.value;"
+        "Object.defineProperty(p,'value',{set(x){n=x*3},get(){return n}});"
+        "write(8);r.push(read());return r.join('|')})()",
+        "95|4560|TypeError|31|72|TypeError|19|22|11|9|24");
+
+    /* Functions with at least 128 ICs reuse a site for the same key. */
+    char shared[2048] = "(function(){const a=Object.create({reading:19}),b={};function hit(a,b){";
+    for (int i = 0; i < 129; ++i) strcat(shared, "a.extra;");
+    strcat(shared, "let x=a.reading;b.reading=3;return [x,a.reading,b.reading].join('|')}return hit(a,b)})()");
+    run_check(vm, "An inherited read never becomes an own slot after a shared write",
+              shared, "19|19|3");
+
+    run_check(vm, "Cached overflow writes recheck prototype setters and non-writable data",
+        "(function(){"
+        "const top={k:-1}, p=Object.create(top);"
+        "p.a=3;"
+        "let seen=0, thrown=0;"
+        "function fresh(){const o=Object.create(p);for(let i=0;i<20;i++)o['key'+i]=i;return o}"
+        "function write(o,n){'use strict';o.last=n}"
+        "let a;"
+        "for(let i=0;i<120;i++){a=fresh();write(a,i);write(a,i+1)}"
+        "const out=[a.last,a.key18];"
+        "Object.defineProperty(top,'last',{set(v){seen+=v},get(){return this.key19},configurable:true});"
+        "const b=fresh();write(b,9);write(a,17);"
+        "out.push(seen,b.last,a.last,Object.hasOwn(b,'last'));"
+        "Object.defineProperty(p,'last',{value:27,writable:false,configurable:true});"
+        "try{write(fresh(),8)}catch(e){thrown++}"
+        "out.push(thrown,fresh().last);"
+        "delete p.last;delete top.last;"
+        "const c=fresh();write(c,53);collectNow();"
+        "out.push(c.last,c.key19,Object.hasOwn(c,'last'));"
+        "Object.defineProperty(c,'last',{set(v){seen+=v},configurable:true});"
+        "write(c,12);delete c.last;write(c,16);"
+        "out.push(seen,c.last);"
+        "return out.join('|')"
+        "})()",
+        "120|18|9|19|17|false|1|27|53|19|true|21|16");
+
+    run_check(vm, "Field definitions update duplicate keys and bypass inherited setters",
+        "(function(){"
+        "const o={a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10};"
+        "let hits=0;"
+        "function make(n){return {a:n,b:1,c:2,d:3,e:4,f:5,g:6,h:7,i:8,j:9,['i']:n,['j']:n+1}}"
+        "for(let i=0;i<120;i++)make(i);"
+        "Object.defineProperty(Object.prototype,'j',{set(x){hits++},configurable:true});"
+        "const a=make(24);delete Object.prototype.j;"
+        "const x={...o,i:99,j:14};"
+        "return [hits,a.i,a.j,x.i,x.j,Object.keys(a).join(',')].join('|')"
+        "})()",
+        "0|24|25|99|14|a,b,c,d,e,f,g,h,i,j");
+
+    run_check(vm, "Own IC with distinct prototypes, overflow and shadowing",
+        "(function(){let seen=0;const p={x:13},q={x:21};"
+        "function make(proto,n){const o=Object.create(proto);"
+        "for(let i=0;i<9;i++)o['k'+i]=i;o.x=n;return o;}"
+        "const a=make(p,3),b=make(q,5);function read(o){return o.x}"
+        "let total=0;for(let i=0;i<400;i++)total+=read(i%2?a:b);"
+        "Object.defineProperty(q,'x',{get(){seen++;return this.k8+1}});"
+        "let r=[total,read(b),seen];delete a.x;delete b.x;collectNow();"
+        "r.push(read(a),read(b),seen);Object.setPrototypeOf(a,q);r.push(read(a),seen);"
+        "Object.defineProperty(b,'x',{value:7});r.push(read(b),seen);return r.join('|')})()",
+        "1600|5|0|13|9|1|9|2|7|2");
 
     run_check(vm, "TypedArray length override after warmup",
         "(()=>{function sum(a){let n=0;for(let i=0;i<1000;i++)n+=a.length;return n;}"
@@ -1044,6 +1230,7 @@ int main(void) {
         "return [normal,own,inherited,sum(b)].join('|');})()", "3000|7000|9000|3000");
 
     xjs_vm_destroy(vm);
-    printf("\nALL STDLIB + ASTER BUILTIN EXECUTION TESTS PASSED!\n");
+    puts(aster && *aster ? "ALL STDLIB + ASTER BUILTIN EXECUTION TESTS PASSED!"
+                         : "ALL STDLIB TESTS PASSED!");
     return 0;
 }

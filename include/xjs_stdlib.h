@@ -62,6 +62,10 @@ void xjs_install_binary_methods(XjsVm *vm, XjsVal ctor, XjsVal proto, XjsVal buf
 void xjs_install_indexed_methods(XjsVm *vm, XjsVal proto, bool typed);
 void xjs_install_species(XjsVm *vm, XjsVal ctor);
 XjsVal xjs_array_from_builtin(void);
+XjsVal xjs_array_is_array_builtin(void);
+XjsVal xjs_math_sqrt_builtin(void);
+/* Internal. For numeric arguments these must not allocate, throw, or run JS. */
+XjsVal xjs_new_math_function(XjsVm *vm, XjsNativeFn fn, void *user_data);
 enum {
     XJS_ITER_VALUES, XJS_ITER_KEYS, XJS_ITER_ENTRIES, XJS_ITER_STRING,
     XJS_MAP_VALUES, XJS_MAP_KEYS, XJS_MAP_ENTRIES,
@@ -81,6 +85,7 @@ XjsVal xjs_promise_resolver(XjsVal promise, bool reject);
 XjsStatus xjs_eval_source(XjsVm *vm, const char *source, size_t len, XjsVal *result, bool strict);
 XjsVal xjs_join_list(XjsVm *vm, XjsVal recv, XjsVal separator, bool locale, bool typed_only);
 XjsVal xjs_array_join(XjsVm *vm, XjsVal arr, XjsVal separator);
+bool   xjs_arr_fast_push(XjsVm *vm, XjsVal arr, int argc, const XjsVal *argv, XjsVal *out_len);
 XjsVal xjs_string_trim(XjsVm *vm, XjsVal text, bool start, bool end);
 void *xjs_stdlib_resize(void *vm, void *ptr, size_t old_size, size_t size);
 XjsVal xjs_adopt_ascii(XjsVm *vm, uint8_t *bytes, uint32_t len);
@@ -105,6 +110,8 @@ XjsVal xjs_to_property_key(XjsVm *vm, XjsVal key);
 XjsVal xjs_define_properties(XjsVm *vm, XjsVal obj, XjsVal props);
 XjsVal xjs_collect_items(XjsVm *vm, XjsVal target, XjsVal src, XjsVal callback, bool pairs, bool group);
 XjsVal xjs_define_property(XjsVm *vm, XjsVal obj, XjsVal key, XjsVal desc, bool reflect);
+void xjs_seal_stdlib_fastpaths(XjsVm *vm, XjsVal arr_ctor, XjsVal prom_ctor, XjsVal prom_slow_resolve);
+bool xjs_promise_fast_resolve(XjsVm *vm, XjsVal ctor, XjsVal val, XjsVal *out);
 
 /* RegExp helpers used by String.prototype.{match, matchAll, replace, replaceAll, search, split}. */
 XjsVal xjs_install_regexp_driver(XjsVm *vm, void *driver);

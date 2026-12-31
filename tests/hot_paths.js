@@ -55,6 +55,77 @@ function overflow(n) {
 }
 check('integer overflow', overflow(2147483649), 49);
 
+// Exercise the counted-loop back edge after the interpreter has warmed
+// the site. The second update can overflow after the first has committed.
+function sumWords(first, n) {
+    let prev = 0;
+    for (let i = 0; i < n; i++) {
+        prev += i & 7;
+        first += prev;
+    }
+    return first + '/' + prev;
+}
+check('checked additions', sumWords(0, 80), '10920/280');
+check('overflow after update', sumWords(2147482000, 80), '2147492920/280');
+check('late string accumulator', sumWords('s', 4), 's0136/6');
+function subtractWords(n) {
+    let value = -2147483600;
+    for (let i = 0; i < n; i++) value -= 2;
+    return value;
+}
+check('underflow', subtractWords(101), -2147483802);
+
+function couple(a, b) {
+    for (let i = 0; i < 128; i++) {
+        a.x += b.x;
+        b.x -= 0.25;
+    }
+    return a.x + '/' + b.x;
+}
+check('two receivers', couple({x: 1}, {x: 32}), '2065/0');
+const same = {x: 0.25};
+check('aliased receivers', couple(same, same), '0.25/0.25');
+check('new layout', couple({y: 1, x: 1}, {x: 32}), '2065/0');
+let accessCount = 0;
+const sink = {
+    get x() { accessCount++; return 1; },
+    set x(v) { accessCount++; }
+};
+check('getter and setter', couple(sink, {x: 32}), '1/0');
+check('observable writes', accessCount, 257);
+function advance(p, delta) {
+    for (let i = 0; i < 96; i++) {
+        p.x += delta;
+        p.y = p.x * delta;
+    }
+}
+const point = {x: 0, y: 0};
+advance(point, 0.25);
+check('read updated field', point.y, 6);
+point.x = 0;
+advance(point, -0);
+check('preserve negative zero', 1 / point.y, -1 / 0);
+advance(point, 0 / 0);
+check('canonical NaN', point.x !== point.x && point.y !== point.y, true);
+const text = {x: 'x', y: 0};
+advance(text, 1);
+check('non-number field', text.x.length, 97);
+
+// A temporary can hold the old field or accumulator across a write.
+function snapshot(p, step, n) {
+    let sum = 1;
+    for (let i = 0; i < n; i++) {
+        const x = p.x, oldSum = sum;
+        p.x += step;
+        sum += step;
+        p.y = x + oldSum;
+    }
+    return p.x + '/' + p.y + '/' + sum;
+}
+check('copies before store', snapshot({x: 2, y: 0}, 0.25, 128), '34/66.5/33');
+check('fractional bound', snapshot({x: 2, y: 0}, 0.25, 3.25), '3/4.5/2');
+check('empty loop', snapshot({x: 2, y: 0}, 0.25, 0), '2/0/1');
+
 function capture(seed) {
     let offset = seed;
     function inner(i) { return i + offset; }

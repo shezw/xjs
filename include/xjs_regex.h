@@ -1,15 +1,16 @@
-// XJS Engine
-// include/xjs_regex.h    2026-12-28
-//  ______     __  __     ______     ______     __     __
-// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
-// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
-//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
-//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
-//
-// @link    : https://github.com/shezw/xjs
-// @author  : shezw
-// @email   : hello@shezw.com
-
+/*
+ * XJS Engine
+ * include/xjs_regex.h    2026-12-28
+ *  ______     __  __     ______     ______     __     __
+ * /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+ * \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+ *  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+ *   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+ *
+ * @link    : https://github.com/shezw/xjs
+ * @author  : shezw
+ * @email   : hello@shezw.com
+ */
 
 #ifndef XJS_REGEX_H
 #define XJS_REGEX_H
@@ -80,7 +81,7 @@ union XjsReBlock {
         XjsReBlock **link;
         size_t size;
     } header;
-    max_align_t alignment;
+    _Alignas(8) uint64_t alignment;
 };
 
 typedef struct {
@@ -147,11 +148,17 @@ static int xjs_re_stack(void *ctx, size_t extra) { (void)ctx; (void)extra; retur
 static int xjs_re_timeout(void *ctx) { (void)ctx; return 0; }
 #define XJS_LRE_OPAQUE(code) (&(AsterRegExpEnv){(void *)(code), xjs_re_resize, xjs_re_stack, xjs_re_timeout})
 #else
-int lre_check_stack_overflow(void *opaque, size_t size) { (void)opaque; (void)size; return 0; }
-int lre_check_timeout(void *opaque) { (void)opaque; return 0; }
-void *lre_realloc(void *opaque, void *ptr, size_t size) {
+#if defined(__GNUC__) || defined(__clang__)
+#define XJS_LRE_WEAK __attribute__((weak))
+#else
+#define XJS_LRE_WEAK
+#endif
+XJS_LRE_WEAK int lre_check_stack_overflow(void *opaque, size_t size) { (void)opaque; (void)size; return 0; }
+XJS_LRE_WEAK int lre_check_timeout(void *opaque) { (void)opaque; return 0; }
+XJS_LRE_WEAK void *lre_realloc(void *opaque, void *ptr, size_t size) {
     return xjs_re_resize(opaque, ptr, size);
 }
+#undef XJS_LRE_WEAK
 #define XJS_LRE_OPAQUE(code) ((void *)(code))
 #endif
 

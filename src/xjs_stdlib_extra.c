@@ -3,7 +3,6 @@
  * projects/xjs/src/xjs_stdlib_extra.c
  */
 #include "xjs_stdlib.h"
-#define XJS_WITH_REGEXP 1
 #include "xjs_regex.h"
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +17,7 @@ static void def_fn(XjsVm *vm, XjsVal obj, const char *name, uint8_t length, XjsN
     xjs_obj_define_prop(vm, obj, k, XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE, fv, xjs_undefined(), xjs_undefined());
 }
 
+#ifdef XJS_WITH_REGEXP
 /* -1 and -2 select the Unicode default upper/lower mappings. Nonnegative
  * operations use libunicode's four normalization forms. Keep temporary
  * buffers on the VM allocator, including partial decompositions on error. */
@@ -98,6 +98,35 @@ done:
     xjs_re_finish(&scope, NULL);
     return result;
 }
+#else
+/* Self-contained C11 case transform when built standalone without libunicode/libregexp. */
+XjsVal xjs_unicode_transform(XjsVm *vm, XjsVal text, int op) {
+    size_t size = 0;
+    const uint8_t *p = (const uint8_t *)xjs_as_cstr(vm, text, &size);
+    if (!p || !size || op >= 0) return text;
+    bool lower = (op == -2);
+    bool changed = false;
+    for (size_t i = 0; i < size; i++) {
+        uint8_t c = p[i];
+        if (lower ? (c >= 'A' && c <= 'Z') : (c >= 'a' && c <= 'z')) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return text;
+    uint8_t *buf = (uint8_t *)xjs_stdlib_resize(vm, NULL, 0, size);
+    if (!buf) return xjs_undefined();
+    for (size_t i = 0; i < size; i++) {
+        uint8_t c = p[i];
+        if (lower && c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        else if (!lower && c >= 'a' && c <= 'z') c = (uint8_t)(c - 32u);
+        buf[i] = c;
+    }
+    XjsVal out = xjs_string(vm, (const char *)buf, size);
+    xjs_stdlib_resize(vm, buf, size, 0);
+    return out;
+}
+#endif
 
 static XjsVal regexp_static(XjsVm *vm, void *data, XjsVal receiver, int argc, const XjsVal *argv) {
     return xjs_regexp_static(vm, receiver, (uint32_t)(uintptr_t)data, argc ? argv[0] : xjs_undefined());
@@ -505,11 +534,19 @@ static XjsVal fn_TypedProto_join(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
 
 #include "xjs_uint8.inc"
 #include "xjs_atomics.inc"
+#ifndef XJS_WITH_REGEXP
+#include "xjs_rx_standalone.inc"
+#endif
 
 void xjs_install_stdlib_extra(XjsVm *vm, XjsVal global_obj, XjsVal obj_proto) {
     (void)global_obj;
 
-    XjsVal re_ctor = xjs_install_regexp_driver(vm, xjs_rx_default());
+#ifdef XJS_WITH_REGEXP
+    void *rx_drv = xjs_rx_default();
+#else
+    void *rx_drv = xjs_c11_rx_driver();
+#endif
+    XjsVal re_ctor = xjs_install_regexp_driver(vm, rx_drv);
     xjs_set_proto(vm, xjs_class_get_proto(vm, re_ctor), obj_proto);
     xjs_install_species(vm, re_ctor);
     install_regexp_statics(vm, re_ctor);

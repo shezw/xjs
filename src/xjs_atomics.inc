@@ -1,14 +1,16 @@
-// XJS Engine
-// src/xjs_atomics.inc    2026-12-28
-//  ______     __  __     ______     ______     __     __
-// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
-// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
-//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
-//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
-//
-// @link    : https://github.com/shezw/xjs
-// @author  : shezw
-// @email   : hello@shezw.com
+/*
+ * XJS Engine
+ * src/xjs_atomics.inc    2026-12-28
+ *  ______     __  __     ______     ______     __     __
+ * /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+ * \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+ *  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+ *   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+ *
+ * @link    : https://github.com/shezw/xjs
+ * @author  : shezw
+ * @email   : hello@shezw.com
+ */
 
 /* This host runs one non-blocking agent per isolate. Atomic memory
    operations are sequentially consistent. A waiter is identified by the

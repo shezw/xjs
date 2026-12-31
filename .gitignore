@@ -11,7 +11,14 @@
 # @email   : hello@shezw.com
 
 # Build outputs
+.agent/
 build/
+bench/esp32s3/build*/
+bench/esp32s3/sdkconfig
+bench/esp32s3/sdkconfig.old
+bench/esp32s3/dependencies.lock
+*bundles_gen.h
+desktop_cases_gen.h
 *.o
 *.a
 *.so

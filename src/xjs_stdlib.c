@@ -6,13 +6,22 @@
  * the public C11 `xjs.h` API.
  */
 #include "xjs_stdlib.h"
+#ifdef XJS_STDLIB_XJB
+#include "xjs_stdlib_xjb.inc"
+#define load_factory(vm, script, out) xjs_load_bytecode_ex(vm, script, sizeof(script), XJS_BYTECODE_ROM_DATA, out)
+#else
+#include "xjs_stdlib_scripts.h"
+#define load_factory(vm, script, out) xjs_eval(vm, script, sizeof(script) - 1, out)
+#endif
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(XJS_ASTER_EMBED)
 #include <time.h>
 #include <sys/time.h>
+#endif
 
 static void def_fn(XjsVm *vm, XjsVal obj, const char *name, uint8_t length, XjsNativeFn fn, void *ud) {
     XjsVal fv = xjs_native_info(vm, xjs_new_native_function(vm, fn, ud), name, length);
@@ -455,6 +464,8 @@ static XjsVal fn_FuncProto_apply(XjsVm *vm, void *ud, XjsVal this_v, int argc, c
 static XjsVal fn_FuncProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)argc; (void)argv;
     if (!is_callable(vm, this_v)) return throw_te(vm, "Expected a callable receiver");
+    XjsVal source = xjs_function_source(vm, this_v);
+    if (xjs_is_string(source)) return source;
     XjsVal label = xjs_builtin_name(vm, this_v);
     size_t len = 0;
     const char *name = xjs_is_string(label) ? xjs_as_cstr(vm, label, &len) : NULL;
@@ -508,25 +519,47 @@ static XjsVal fn_FuncProto_bind(XjsVm *vm, void *ud, XjsVal this_v, int argc, co
     return bf;
 }
 
-static XjsVal eval_source(XjsVm *vm, const char *source, size_t len, bool strict) {
+static XjsVal eval_source_at(XjsVm *vm, const char *source, size_t len, const char *filename, bool strict) {
     XjsVal out = xjs_undefined();
-    if (xjs_eval_source(vm, source, len, &out, strict) == XJS_ERR_SYNTAX) {
+    if (xjs_eval_source_at(vm, source, len, filename, &out, strict) == XJS_ERR_SYNTAX) {
+        const char *sfile = NULL;
+        size_t sfile_len = 0;
+        int sline = 0, scol = 0;
+        bool smuted = false;
+        char fcopy[256];
+        bool had_site = xjs_take_uncaught_site(vm, &sfile, &sfile_len, &sline, &scol, &smuted);
+        if (had_site && sfile != NULL && sfile_len > 0) {
+            if (sfile_len >= sizeof(fcopy)) sfile_len = sizeof(fcopy) - 1u;
+            memcpy(fcopy, sfile, sfile_len);
+            fcopy[sfile_len] = '\0';
+        } else {
+            sfile_len = 0;
+        }
         XjsVal message = mk_str(vm, xjs_last_error_msg(vm));
         XjsVal syntax = xjs_error_constructor(vm, "SyntaxError");
         XjsVal error;
-        if (xjs_construct(vm, syntax, 1, &message, &error) == XJS_OK) xjs_throw(vm, error);
+        if (xjs_construct(vm, syntax, 1, &message, &error) == XJS_OK) {
+            xjs_throw(vm, error);
+            if (had_site) {
+                xjs_restore_uncaught_site(vm, sfile_len > 0 ? fcopy : NULL, sfile_len, sline, scol, smuted);
+            }
+        }
         return xjs_undefined();
     }
     return out;
 }
 
-static XjsVal fn_Function_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)this_v;
+static XjsVal eval_source(XjsVm *vm, const char *source, size_t len, bool strict) {
+    return eval_source_at(vm, source, len, NULL, strict);
+}
+
+static XjsVal function_ctor_impl(XjsVm *vm, uintptr_t kind, int argc, const XjsVal *argv, const char *filename,
+                                 bool check_new_target) {
     static const char *const heads[] = {
         "(function(", "(async function(",
         "(function*(", "(async function*("
     };
-    const char *head = heads[(uintptr_t)ud];
+    const char *head = heads[kind];
     XjsVal parts[XJS_MAX_ARGS], result = xjs_undefined();
     int count = 0;
     size_t cap = strlen(head) + 12;
@@ -559,20 +592,39 @@ static XjsVal fn_Function_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, con
         if (len) { memcpy(buf + pos, s, len); pos += len; }
     }
     memcpy(buf + pos, "\n})", 4); pos += 3;
-    result = eval_source(vm, buf, pos, false);
+    result = eval_source_at(vm, buf, pos, filename, false);
     free(buf);
     if (xjs_is_function(result) && !xjs_has_exception(vm)) {
-        xjs_pin(vm, result);
-        XjsVal proto = constructor_prototype(vm, xjs_get_new_target(vm), xjs_undefined());
-        if (is_object_value(proto) && !xjs_has_exception(vm)) xjs_set_proto(vm, result, proto);
-        xjs_unpin(vm, result);
-        if (xjs_has_exception(vm)) goto done;
+        if (check_new_target) {
+            xjs_pin(vm, result);
+            XjsVal proto = constructor_prototype(vm, xjs_get_new_target(vm), xjs_undefined());
+            if (is_object_value(proto) && !xjs_has_exception(vm)) xjs_set_proto(vm, result, proto);
+            xjs_unpin(vm, result);
+            if (xjs_has_exception(vm)) goto done;
+        }
         /* SetFunctionName does not introduce a lexical binding. */
         def_val(vm, result, "name", mk_str(vm, "anonymous"), XJS_PROP_CONFIGURABLE);
     }
 done:
     while (count) xjs_unpin(vm, parts[--count]);
     return result;
+}
+
+static XjsVal fn_Function_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)this_v;
+    return function_ctor_impl(vm, (uintptr_t)ud, argc, argv, NULL, true);
+}
+
+XjsStatus xjs_function_construct_at(XjsVm *vm, int argc, const XjsVal *argv, const char *filename,
+                                    XjsVal *out_result) {
+    if (!vm || argc < 0 || argc > XJS_MAX_ARGS || (argc > 0 && !argv)) return XJS_ERR_INVALID;
+    XjsStats st;
+    XjsVal fn = function_ctor_impl(vm, 0, argc, argv, filename, false);
+    if (out_result) *out_result = fn;
+    xjs_stats(vm, &st);
+    if (st.oom_triggered) return XJS_ERR_OOM;
+    if (xjs_has_exception(vm)) return XJS_ERR_EXCEPTION;
+    return XJS_OK;
 }
 
 static XjsVal fn_eval(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
@@ -663,11 +715,6 @@ static XjsVal fn_Array_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const 
     }
     for (int i = 0; i < argc; i++) xjs_arr_push(vm, a, argv[i]);
     return a;
-}
-
-static XjsVal fn_Array_isArray(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)vm; (void)ud; (void)this_v;
-    return xjs_bool(argc > 0 && xjs_array_is_array(vm, argv[0]));
 }
 
 /* Generic Array methods and branded %TypedArray% methods share traversal.
@@ -1537,9 +1584,16 @@ done:
 }
 
 static XjsVal fn_edit(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
+    int op = (int)(uintptr_t)data;
+    if (op == PUSH) {
+        XjsVal fast_len = xjs_undefined();
+        if (xjs_arr_fast_push(vm, self, argc, argv, &fast_len)) {
+            return xjs_has_exception(vm) ? xjs_undefined() : fast_len;
+        }
+    }
     Indexed a;
     if (!indexed_open(vm, &a, self, false)) return xjs_undefined();
-    XjsVal result = indexed_edit(vm, &a, (int)(uintptr_t)data, argc, argv);
+    XjsVal result = indexed_edit(vm, &a, op, argc, argv);
     xjs_unpin(vm, a.obj);
     return xjs_has_exception(vm) ? xjs_undefined() : result;
 }
@@ -1974,7 +2028,45 @@ static XjsVal fn_parseFloat(XjsVm *vm, void *ud, XjsVal this_v, int argc, const 
     double d = strtod(s, &end);
     return end == s ? xjs_f64(NAN) : xjs_f64(d);
 }
+
+/* Render an exact, round-half-away-from-zero result for small decimal counts.
+ * Zero length delegates to the existing large-range formatter. */
+static unsigned number_short_fixed(char out[16], double value, unsigned precision) {
+    static const uint16_t pow5[] = { 1, 5, 25, 125, 625 };
+    if (precision > 4) return 0;
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    unsigned exponent = (unsigned)((bits >> 52) & 2047u);
+    if (exponent >= 1023 + 32) return 0;
+    /* |v| * 10^p = significand * 5^p / 2^(1075 - exponent - p).
+     * The product fits in 63 bits, so shifts >=64 also cover subnormals.
+     * The exponent guard gives shift >=17. No intermediate FP rounding. */
+    unsigned shift = 1075u - exponent - precision;
+    uint32_t scaled = 0;
+    if (shift < 64) {
+        uint64_t significant = (bits & ((UINT64_C(1) << 52) - 1)) | (UINT64_C(1) << 52);
+        uint64_t product = significant * pow5[precision];
+        uint64_t n = (product + (UINT64_C(1) << (shift - 1))) >> shift;
+        if (n > UINT32_MAX) return 0;
+        scaled = (uint32_t)n;
+    }
+    char reverse[12];
+    unsigned count = 0, length = 0;
+    do {
+        reverse[count++] = (char)('0' + scaled % 10);
+        scaled /= 10;
+    } while (scaled || count <= precision);
+    if (value < 0) out[length++] = '-';
+    while (count) {
+        if (count == precision) out[length++] = '.';
+        out[length++] = reverse[--count];
+    }
+    return length;
+}
+
 enum { NUM_FIXED, NUM_EXP, NUM_PRECISION };
+
+static XjsVal number_decimal_format(XjsVm *vm, double value, int mode, bool omit, int precision);
 
 /* Select the representation after rounding, so 9.99 at precision 2 is
    "10". The exact decimal expansion of a finite binary64 needs at most
@@ -1982,6 +2074,26 @@ enum { NUM_FIXED, NUM_EXP, NUM_PRECISION };
    digit for ECMAScript's tie rule instead of libc's round-to-even. */
 static XjsVal fn_NumProto_format(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     int mode = (int)(uintptr_t)ud;
+    if (mode == NUM_FIXED && self < UINT64_C(0xFFF9000000000000)) {
+        unsigned prec = 0xFFFFFFFFu;
+        if (argc == 0 || argv[0] == UINT64_C(0xFFF9000000000000)) {
+            prec = 0;
+        } else if ((argv[0] & UINT64_C(0xFFFF000000000000)) == UINT64_C(0xFFF8000000000000)) {
+            int32_t ip = (int32_t)(uint32_t)argv[0];
+            if (ip >= 0 && ip <= 4) prec = (unsigned)ip;
+        }
+        if (prec <= 4) {
+            double fast_v;
+            if ((self & UINT64_C(0xFFFF000000000000)) == UINT64_C(0xFFF8000000000000)) {
+                fast_v = (double)(int32_t)(uint32_t)self;
+            } else {
+                memcpy(&fast_v, &self, sizeof(fast_v));
+            }
+            char text[16];
+            unsigned length = number_short_fixed(text, fast_v, prec);
+            if (length) return xjs_string(vm, text, length);
+        }
+    }
     XjsVal number = primitive_receiver(vm, self, false);
     if (xjs_has_exception(vm)) return xjs_undefined();
     double value = xjs_as_f64(number);
@@ -1994,8 +2106,18 @@ static XjsVal fn_NumProto_format(XjsVm *vm, void *ud, XjsVal self, int argc, con
     if (p < (mode == NUM_PRECISION ? 1 : 0) || p > 100) return throw_re(vm, "Digits out of range");
     if (!isfinite(value) || (mode == NUM_FIXED && fabs(value) >= 1e21)) return xjs_to_string(vm, number);
 
+    if (mode == NUM_FIXED && p <= 4) {
+        char text[16];
+        unsigned length = number_short_fixed(text, value, (unsigned)p);
+        if (length) return xjs_string(vm, text, length);
+    }
+    return number_decimal_format(vm, value, mode, omit, (int)p);
+}
+
+/* Keep the full decimal expansion off the stack for short toFixed calls. */
+static XjsVal number_decimal_format(XjsVm *vm, double value, int mode, bool omit, int precision) {
     char digits[800], out[144];
-    int exp, n, at = 0, precision = (int)p;
+    int exp, n, at = 0;
     if (value < 0) out[at++] = '-';
     double x = fabs(value);
     if (mode == NUM_EXP && omit) {
@@ -2169,42 +2291,84 @@ static XjsVal fn_NumProto_toString(XjsVm *vm, void *ud, XjsVal this_v, int argc,
 }
 
 /* Math */
+static inline XjsVal stdlib_fast_f64(double d) {
+    if (__builtin_expect(d != d, 0)) return UINT64_C(0x7FF8000000000000);
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return bits;
+}
+
+static inline XjsVal stdlib_fast_int_or_f64(double d) {
+    if (__builtin_expect(d != d, 0)) return UINT64_C(0x7FF8000000000000);
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    if (bits == 0) return xjs_i32(0);
+    uint32_t exp = (uint32_t)(bits >> 52) & 0x7FFu;
+    if (exp >= 1023u && exp <= 1054u) {
+        uint32_t shift = 1075u - exp;
+        uint64_t mant = (bits & UINT64_C(0xFFFFFFFFFFFFF)) | UINT64_C(0x10000000000000);
+        if ((mant & ((UINT64_C(1) << shift) - 1u)) == 0) {
+            uint64_t mag = mant >> shift;
+            if ((bits >> 63) == 0) {
+                if (mag <= UINT64_C(0x7FFFFFFF)) return xjs_i32((int32_t)(uint32_t)mag);
+            } else {
+                if (mag <= UINT64_C(0x80000000)) return xjs_i32((int32_t)(0u - (uint32_t)mag));
+            }
+        }
+    }
+    return bits;
+}
+
 static XjsVal fn_Math_unary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)this_v;
-    double x = argc > 0 ? xjs_coerce_number(vm, argv[0]) : NAN;
-    if (xjs_has_exception(vm)) return xjs_undefined();
-    switch ((int)(intptr_t)ud) {
-        case 0: return xjs_f64(fabs(x));
-        case 1: return xjs_f64(acos(x));
-        case 2: return xjs_f64(acosh(x));
-        case 3: return xjs_f64(asin(x));
-        case 4: return xjs_f64(asinh(x));
-        case 5: return xjs_f64(atan(x));
-        case 6: return xjs_f64(atanh(x));
-        case 7: return xjs_f64(cbrt(x));
-        case 8: return xjs_f64(ceil(x));
-        case 9: return xjs_f64(cos(x));
-        case 10: return xjs_f64(cosh(x));
-        case 11: return xjs_f64(exp(x));
-        case 12: return xjs_f64(expm1(x));
-        case 13: return xjs_f64(floor(x));
-        case 14: return xjs_f64((double)(float)x);
-        case 15: return xjs_f64(log(x));
-        case 16: return xjs_f64(log1p(x));
-        case 17: return xjs_f64(log10(x));
-        case 18: return xjs_f64(log2(x));
-        case 19: {
-            if (x >= -0.5 && x < 0) return xjs_f64(-0.0);
-            double integral = floor(x);
-            return xjs_f64(x - integral >= 0.5 ? integral + 1 : integral);
+    int op = (int)(intptr_t)ud;
+    double x;
+    if (argc > 0 && argv[0] < UINT64_C(0xFFF9000000000000)) {
+        if ((argv[0] & UINT64_C(0xFFFF000000000000)) == UINT64_C(0xFFF8000000000000)) {
+            int32_t iv = (int32_t)(uint32_t)argv[0];
+            if (op == 8 || op == 13 || op == 19 || op == 26) return argv[0];
+            if (op == 0) return iv >= 0 ? argv[0] : (iv != INT32_MIN ? xjs_i32(-iv) : stdlib_fast_f64(2147483648.0));
+            if (op == 20) return xjs_i32((iv > 0) - (iv < 0));
+            if (op == 27) { uint32_t u = (uint32_t)iv; return xjs_i32(u == 0 ? 32 : __builtin_clz(u)); }
+            x = (double)iv;
+        } else {
+            memcpy(&x, &argv[0], sizeof(x));
         }
-        case 20: return xjs_f64(isnan(x) ? NAN : (x > 0 ? 1.0 : (x < 0 ? -1.0 : x)));
-        case 21: return xjs_f64(sin(x));
-        case 22: return xjs_f64(sinh(x));
-        case 23: return xjs_f64(sqrt(x));
-        case 24: return xjs_f64(tan(x));
-        case 25: return xjs_f64(tanh(x));
-        case 26: return xjs_f64(trunc(x));
+    } else {
+        x = argc > 0 ? xjs_coerce_number(vm, argv[0]) : NAN;
+        if (xjs_has_exception(vm)) return xjs_undefined();
+    }
+    switch (op) {
+        case 0: return stdlib_fast_int_or_f64(fabs(x));
+        case 1: return stdlib_fast_f64(acos(x));
+        case 2: return stdlib_fast_f64(acosh(x));
+        case 3: return stdlib_fast_f64(asin(x));
+        case 4: return stdlib_fast_f64(asinh(x));
+        case 5: return stdlib_fast_f64(atan(x));
+        case 6: return stdlib_fast_f64(atanh(x));
+        case 7: return stdlib_fast_f64(cbrt(x));
+        case 8: return stdlib_fast_int_or_f64(ceil(x));
+        case 9: return stdlib_fast_f64(cos(x));
+        case 10: return stdlib_fast_f64(cosh(x));
+        case 11: return stdlib_fast_f64(exp(x));
+        case 12: return stdlib_fast_f64(expm1(x));
+        case 13: return stdlib_fast_int_or_f64(floor(x));
+        case 14: return stdlib_fast_f64((double)(float)x);
+        case 15: return stdlib_fast_f64(log(x));
+        case 16: return stdlib_fast_f64(log1p(x));
+        case 17: return stdlib_fast_f64(log10(x));
+        case 18: return stdlib_fast_f64(log2(x));
+        case 19: {
+            if (x >= -0.5 && x < 0) return stdlib_fast_f64(-0.0);
+            double integral = floor(x);
+            return stdlib_fast_int_or_f64(x - integral >= 0.5 ? integral + 1 : integral);
+        }
+        case 20: return stdlib_fast_int_or_f64(isnan(x) ? NAN : (x > 0 ? 1.0 : (x < 0 ? -1.0 : x)));
+        case 21: return stdlib_fast_f64(sin(x));
+        case 22: return stdlib_fast_f64(sinh(x));
+        case 24: return stdlib_fast_f64(tan(x));
+        case 25: return stdlib_fast_f64(tanh(x));
+        case 26: return stdlib_fast_int_or_f64(trunc(x));
         case 27: { uint32_t u = (uint32_t)xjs_as_i32(xjs_f64(x)); return xjs_i32(u == 0 ? 32 : __builtin_clz(u)); }
         case 28: return xjs_f64(xjs_half_to_float(xjs_float_to_half(x)));
         default: return xjs_f64(NAN);
@@ -2223,9 +2387,20 @@ static XjsVal fn_Math_binary(XjsVm *vm, void *ud, XjsVal this_v, int argc, const
         default: return xjs_f64(NAN);
     }
 }
+static void def_math(XjsVm *vm, XjsVal obj, const char *name, uint8_t arity, uintptr_t op) {
+    XjsVal fn = xjs_new_math_function(vm, arity == 1 ? fn_Math_unary : fn_Math_binary, (void *)op);
+    def_val(vm, obj, name, xjs_native_info(vm, fn, name, arity),
+            XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+}
 static XjsVal fn_Math_minmax(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)this_v;
     bool max = ud != NULL;
+    if (argc == 2 &&
+        (((argv[0] ^ UINT64_C(0xFFF8000000000000)) | (argv[1] ^ UINT64_C(0xFFF8000000000000))) >> 32) == 0) {
+        int32_t a = (int32_t)(uint32_t)argv[0];
+        int32_t b = (int32_t)(uint32_t)argv[1];
+        return max ? (a >= b ? argv[0] : argv[1]) : (a <= b ? argv[0] : argv[1]);
+    }
     double acc = max ? -INFINITY : INFINITY;
     for (int i = 0; i < argc; i++) {
         double v = xjs_coerce_number(vm, argv[i]);
@@ -2233,7 +2408,7 @@ static XjsVal fn_Math_minmax(XjsVm *vm, void *ud, XjsVal this_v, int argc, const
         if (isnan(v) || (max ? v > acc : v < acc) ||
             (acc == 0 && v == 0 && (max ? !signbit(v) : signbit(v)))) acc = v;
     }
-    return xjs_f64(acc);
+    return stdlib_fast_int_or_f64(acc);
 }
 static XjsVal fn_Math_hypot(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
@@ -2291,95 +2466,8 @@ static XjsVal fn_stack_slots(XjsVm *vm, void *ud, XjsVal self, int argc, const X
 static void install_stacks(XjsVm *vm, XjsVal parent) {
     /* Record kinds distinguish use, adopt, defer, synchronous fallback and
        empty asynchronous resources. Remove the list before invoking user code. */
-    static const char factory_src[] =
-        "(function(C,slots,isAsync){\n"
-        "'use strict';\n"
-        "const def=Object.defineProperty, desc=Object.getOwnPropertyDescriptor, apply=Reflect.apply;\n"
-        "const Type=TypeError, Ref=ReferenceError, Suppressed=SuppressedError;\n"
-        "const dispose=Symbol.dispose, asyncDispose=Symbol.asyncDispose;\n"
-        "const USE=0, ADOPT=1, DEFER=2, SYNC_FALLBACK=3, EMPTY=4;\n"
-        "function pending(obj){\n"
-            "const s=slots(obj);\n"
-            "if(s.disposed)throw new Ref('Stack is disposed');\n"
-            "return s;\n"
-        "}\n"
-        "function push(s,value,fn,kind){\n"
-            "if(typeof fn!=='function')throw new Type('Expected a disposer');\n"
-            "s.head={value,fn,kind,next:s.head};\n"
-        "}\n"
-        "function begin(obj){\n"
-            "const s=slots(obj);\n"
-            "if(s.disposed)return null;\n"
-            "s.disposed=true;\n"
-            "const head=s.head;\n"
-            "s.head=null;\n"
-            "return head;\n"
-        "}\n"
-        "function invoke(r){\n"
-            "const f=r.fn;\n"
-            "if(r.kind===ADOPT)return f(r.value);\n"
-            "if(r.kind===DEFER)return f();\n"
-            "return apply(f,r.value,[]);\n"
-        "}\n"
-        "async function cleanup(obj){\n"
-            "let failed=false, error, needsAwait=false, awaited=false;\n"
-            "for(let r=begin(obj);r!==null;r=r.next){\n"
-                "if(r.kind===EMPTY){needsAwait=true;continue;}\n"
-                "try{\n"
-                    "if(r.kind===SYNC_FALLBACK){\n"
-                        "awaited=true;\n"
-                        "try{invoke(r);}catch(e){await undefined;throw e;}\n"
-                        "await undefined;\n"
-                    "}else{\n"
-                        "const out=invoke(r);\n"
-                        "awaited=true;await out;\n"
-                    "}\n"
-                "}catch(e){error=failed?new Suppressed(e,error):e;failed=true;}\n"
-            "}\n"
-            "if(needsAwait&&!awaited)await undefined;\n"
-            "if(failed)throw error;\n"
-        "}\n"
-        "const methods={\n"
-            "get disposed(){return slots(this).disposed;},\n"
-            "use(value){\n"
-                "const s=pending(this);\n"
-                "if(value===null||value===undefined){\n"
-                    "if(isAsync)s.head={kind:EMPTY,next:s.head};\n"
-                    "return value;\n"
-                "}\n"
-                "if(typeof value!=='object'&&typeof value!=='function')throw new Type('Expected a resource');\n"
-                "let fn=isAsync?value[asyncDispose]:undefined;\n"
-                "if(fn===null||fn===undefined)push(s,value,value[dispose],isAsync?SYNC_FALLBACK:USE);\n"
-                "else push(s,value,fn,USE);\n"
-                "return value;\n"
-            "},\n"
-            "adopt(value,fn){push(pending(this),value,fn,ADOPT);return value;},\n"
-            "defer(fn){push(pending(this),undefined,fn,DEFER);},\n"
-            "move(){\n"
-                "const s=pending(this), out=new C();\n"
-                "slots(out).head=s.head;\n"
-                "s.disposed=true;s.head=null;\n"
-                "return out;\n"
-            "},\n"
-            "dispose(){\n"
-                "let failed=false,error;\n"
-                "for(let r=begin(this);r!==null;r=r.next){\n"
-                    "try{invoke(r);}catch(e){error=failed?new Suppressed(e,error):e;failed=true;}\n"
-                "}\n"
-                "if(failed)throw error;\n"
-            "},\n"
-            "disposeAsync(){return cleanup(this);}\n"
-        "};\n"
-        "const key=isAsync?'disposeAsync':'dispose';\n"
-        "const p=C.prototype;\n"
-        "for(const k of ['disposed','use','adopt','defer','move',key]){\n"
-            "const d=desc(methods,k);d.enumerable=false;def(p,k,d);\n"
-        "}\n"
-        "def(p,isAsync?asyncDispose:dispose,desc(p,key));\n"
-        "def(p,Symbol.toStringTag,{value:isAsync?'AsyncDisposableStack':'DisposableStack',configurable:true});\n"
-        "})\n";
     XjsVal factory;
-    if (xjs_eval(vm, factory_src, sizeof factory_src - 1, &factory) != XJS_OK) return;
+    if (load_factory(vm, stack_js, &factory) != XJS_OK) return;
     xjs_pin(vm, factory);
     for (uintptr_t i = 0; i < 2; i++) {
         const char *name = i ? "AsyncDisposableStack" : "DisposableStack";
@@ -2552,9 +2640,21 @@ static XjsVal fn_FinReg_ctor(XjsVm *vm, void *ud, XjsVal this_v, int argc, const
     xjs_obj_set_special(vm, fr, XJS_OBJ_FINREG, argc > 0 ? argv[0] : xjs_undefined(), xjs_undefined(), xjs_undefined(), 0.0);
     return fr;
 }
-static XjsVal fn_FinReg_noop(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
-    (void)vm; (void)ud; (void)this_v; (void)argc; (void)argv;
+static XjsVal fn_FinReg_register(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)ud;
+    XjsVal target = argc > 0 ? argv[0] : xjs_undefined();
+    XjsVal held   = argc > 1 ? argv[1] : xjs_undefined();
+    XjsVal token  = argc > 2 ? argv[2] : xjs_undefined();
+    if (!xjs_is_object(this_v)) return throw_te(vm, "Invalid FinalizationRegistry receiver");
+    xjs_finreg_register(vm, this_v, target, held, token);
     return xjs_undefined();
+}
+static XjsVal fn_FinReg_unregister(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)ud;
+    XjsVal token = argc > 0 ? argv[0] : xjs_undefined();
+    if (!xjs_is_object(this_v)) return throw_te(vm, "Invalid FinalizationRegistry receiver");
+    bool ok = xjs_finreg_unregister(vm, this_v, token);
+    return xjs_has_exception(vm) ? xjs_undefined() : xjs_bool(ok);
 }
 
 /* ─── Promise & JSON & queueMicrotask ───────────────────────────────────── */
@@ -2591,6 +2691,13 @@ static XjsVal fn_is_constructor(XjsVm *vm, void *ud, XjsVal this_v, int argc, co
 static XjsVal fn_then_raw(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
     (void)ud; (void)this_v;
     return argc == 3 ? xjs_promise_then(vm, argv[0], argv[1], argv[2]) : xjs_undefined();
+}
+static XjsVal fn_Promise_resolve(XjsVm *vm, void *ud, XjsVal this_v, int argc, const XjsVal *argv) {
+    (void)ud;
+    XjsVal x = argc > 0 ? argv[0] : xjs_undefined();
+    XjsVal out = xjs_undefined();
+    if (xjs_promise_fast_resolve(vm, this_v, x, &out)) return out;
+    return xjs_undefined();
 }
 static XjsVal fn_JSON_raw(XjsVm *vm, void *ud, XjsVal receiver, int argc, const XjsVal *argv) {
     (void)receiver;
@@ -2770,7 +2877,7 @@ void xjs_install_stdlib(XjsVm *vm) {
     xjs_set_proto(vm, arr_proto, obj_proto);
     xjs_set_builtin_proto(vm, XJS_PROTO_ARRAY, arr_proto);
     def_val(vm, arr_proto, "length", xjs_i32(0), XJS_PROP_WRITABLE);
-    def_fn(vm, arr_ctor, "isArray", 1, fn_Array_isArray, NULL);
+    def_val(vm, arr_ctor, "isArray", xjs_native_info(vm, xjs_array_is_array_builtin(), "isArray", 1), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_val(vm, arr_ctor, "from", xjs_native_info(vm, xjs_array_from_builtin(), "from", 1), XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
     def_fn(vm, arr_ctor, "of", 0, fn_Array_of, NULL);
     def_fn(vm, arr_proto, "push", 1, fn_edit, (void *)PUSH);
@@ -2915,11 +3022,17 @@ void xjs_install_stdlib(XjsVm *vm) {
         "exp","expm1","floor","fround","log","log1p","log10","log2","round","sign",
         "sin","sinh","sqrt","tan","tanh","trunc","clz32","f16round"
     };
-    for (size_t i = 0; i < sizeof math_u / sizeof math_u[0]; i++)
-        def_fn(vm, math_obj, math_u[i], 1, fn_Math_unary, (void *)(uintptr_t)i);
-    def_fn(vm, math_obj, "atan2", 2, fn_Math_binary, (void *)0);
-    def_fn(vm, math_obj, "pow", 2, fn_Math_binary, (void *)1);
-    def_fn(vm, math_obj, "imul", 2, fn_Math_binary, (void *)2);
+    for (size_t i = 0; i < sizeof math_u / sizeof math_u[0]; i++) {
+        if (strcmp(math_u[i], "sqrt") == 0) {
+            def_val(vm, math_obj, "sqrt", xjs_native_info(vm, xjs_math_sqrt_builtin(), "sqrt", 1),
+                    XJS_PROP_WRITABLE | XJS_PROP_CONFIGURABLE);
+        } else {
+            def_math(vm, math_obj, math_u[i], 1, i);
+        }
+    }
+    def_math(vm, math_obj, "atan2", 2, 0);
+    def_math(vm, math_obj, "pow", 2, 1);
+    def_math(vm, math_obj, "imul", 2, 2);
     def_fn(vm, math_obj, "min", 2, fn_Math_minmax, (void *)0);
     def_fn(vm, math_obj, "max", 2, fn_Math_minmax, (void *)1);
     def_fn(vm, math_obj, "hypot", 2, fn_Math_hypot, NULL);
@@ -2949,8 +3062,10 @@ void xjs_install_stdlib(XjsVm *vm) {
     XjsVal fr_ctor = xjs_stdlib_ctor(vm, "FinalizationRegistry", 1, fn_FinReg_ctor, NULL);
     XjsVal fr_proto = xjs_class_get_proto(vm, fr_ctor);
     xjs_set_proto(vm, fr_proto, obj_proto);
-    def_fn(vm, fr_proto, "register", 2, fn_FinReg_noop, NULL);
-    def_fn(vm, fr_proto, "unregister", 1, fn_FinReg_noop, NULL);
+    def_fn(vm, fr_proto, "register", 2, fn_FinReg_register, NULL);
+    def_fn(vm, fr_proto, "unregister", 1, fn_FinReg_unregister, NULL);
+    xjs_obj_define_prop(vm, fr_proto, xjs_well_known_symbol(2), XJS_PROP_CONFIGURABLE,
+                        mk_str(vm, "FinalizationRegistry"), xjs_undefined(), xjs_undefined());
     xjs_set_builtin_global(vm, "FinalizationRegistry", fr_ctor);
 
     /* Promise, JSON, queueMicrotask */
@@ -2994,186 +3109,19 @@ void xjs_install_stdlib(XjsVm *vm) {
 
     /* Promise operations share the VM reaction queue. Capture the intrinsics
        once, but look up species, resolve and then at their observable steps. */
-    static const char prom_js[] =
-        "(function(isPromise,isCtor,rawThen){\n"
-        "'use strict';\n"
-        "const P=Promise, def=Object.defineProperty, apply=Reflect.apply;\n"
-        "const keys=Reflect.ownKeys, desc=Object.getOwnPropertyDescriptor, create=Object.create;\n"
-        "const Type=TypeError, Aggregate=AggregateError, species=Symbol.species;\n"
-        "function object(x){return (typeof x==='object' && x!==null)||typeof x==='function';}\n"
-        "function check(x){if(typeof x!=='function')throw new Type('Expected function');}\n"
-        "function capability(C){\n"
-          "let resolve,reject;\n"
-          "const promise=new C((a,b)=>{\n"
-            "if(resolve!==undefined||reject!==undefined)throw new Type('Duplicate executor call');\n"
-            "resolve=a;reject=b;\n"
-          "});\n"
-          "check(resolve);check(reject);\n"
-          "return {promise,resolve,reject};\n"
-        "}\n"
-        "function resolveValue(C,v){\n"
-          "if(!object(C))throw new Type('Expected constructor');\n"
-          "if(isPromise(v)&&v.constructor===C)return v;\n"
-          "const {promise,resolve}=capability(C);\n"
-          "resolve(v);\n"
-          "return promise;\n"
-        "}\n"
-        "function derived(o){\n"
-          "const C=o.constructor;\n"
-          "if(C===undefined)return P;\n"
-          "if(!object(C))throw new Type('Invalid constructor');\n"
-          "const S=C[species];\n"
-          "if(S==null)return P;\n"
-          "if(!isCtor(S))throw new Type('Invalid species');\n"
-          "return S;\n"
-        "}\n"
-        "function combine(C,items,kind,keyed){\n"
-          "const {promise,resolve,reject}=capability(C);\n"
-          "const out=keyed?create(null):[];\n"
-          "let remaining=1, count=0;\n"
-          "function finish(){\n"
-            "if(--remaining===0){\n"
-              "if(kind==='any')reject(new Aggregate(out,'All promises were rejected'));\n"
-              "else resolve(out);\n"
-            "}\n"
-          "}\n"
-          "function watch(p,i){\n"
-            "let called=false;\n"
-            "function store(v){\n"
-              "if(called)return;\n"
-              "called=true;\n"
-              "def(out,i,{value:v,writable:true,enumerable:true,configurable:true});\n"
-              "finish();\n"
-            "}\n"
-            "if(kind==='all')p.then(v=>store(v),reject);\n"
-            "else if(kind==='any')p.then(resolve,e=>store(e));\n"
-            "else p.then(v=>store({status:'fulfilled',value:v}),e=>store({status:'rejected',reason:e}));\n"
-          "}\n"
-          "try{\n"
-            "const next=C.resolve;\n"
-            "check(next);\n"
-            "if(keyed){\n"
-              "const names=keys(items);\n"
-              "for(let j=0;j<names.length;j++){\n"
-                "const k=names[j];\n"
-                "const d=desc(items,k);\n"
-                "if(d&&d.enumerable){\n"
-                  "const p=apply(next,C,[items[k]]);\n"
-                  "def(out,k,{value:undefined,writable:true,enumerable:true,configurable:true});\n"
-                  "remaining++;watch(p,k);\n"
-                "}\n"
-              "}\n"
-            "}else for(const item of items){\n"
-              "const p=apply(next,C,[item]);\n"
-              "if(kind==='race')p.then(resolve,reject);\n"
-              "else{remaining++;watch(p,count++);}\n"
-            "}\n"
-            "if(kind!=='race')finish();\n"
-          "}catch(e){reject(e);}\n"
-          "return promise;\n"
-        "}\n"
-        "function install(target,methods){\n"
-          "for(const k in methods)def(target,k,{value:methods[k],writable:true,configurable:true});\n"
-        "}\n"
-        "install(P,{\n"
-          "resolve(x){return resolveValue(this,x);},\n"
-          "reject(e){const {promise,reject}=capability(this);reject(e);return promise;},\n"
-          "withResolvers(){return capability(this);},\n"
-          "try(f,...args){\n"
-            "if(!object(this))throw new Type('Expected constructor');\n"
-            "let v;\n"
-            "try{v=apply(f,undefined,args);}catch(e){\n"
-              "const {promise,reject}=capability(this);reject(e);return promise;\n"
-            "}\n"
-            "return resolveValue(this,v);\n"
-          "},\n"
-          "allKeyed(o){return combine(this,o,'all',true);},\n"
-          "allSettledKeyed(o){return combine(this,o,'settled',true);},\n"
-          "all(it){return combine(this,it,'all');},\n"
-          "allSettled(it){return combine(this,it,'settled');},\n"
-          "race(it){return combine(this,it,'race');},\n"
-          "any(it){return combine(this,it,'any');}\n"
-        "});\n"
-        "install(P.prototype,{\n"
-          "then(f,r){\n"
-            "if(!isPromise(this))throw new Type('Expected Promise');\n"
-            "const C=derived(this);\n"
-            "if(C===P)return rawThen(this,f,r);\n"
-            "const {promise,resolve,reject}=capability(C);\n"
-            "function react(fn,v,failed){\n"
-              "if(typeof fn!=='function'){if(failed)reject(v);else resolve(v);return;}\n"
-              "let result;\n"
-              "try{result=fn(v);}catch(e){reject(e);return;}\n"
-              "resolve(result);\n"
-            "}\n"
-            "rawThen(this,v=>react(f,v,false),e=>react(r,e,true));\n"
-            "return promise;\n"
-          "},\n"
-          "catch(f){return this.then(undefined,f);},\n"
-          "finally(f){\n"
-            "if(!object(this))throw new Type('Expected object');\n"
-            "const C=derived(this);\n"
-            "if(typeof f!=='function')return this.then(f,f);\n"
-            "return this.then(v=>resolveValue(C,f()).then(()=>v),e=>resolveValue(C,f()).then(()=>{throw e;}));\n"
-          "}\n"
-        "});\n"
-        "const get={get(){return this;}}.get;\n"
-        "def(get,'name',{value:'get [Symbol.species]',configurable:true});\n"
-        "def(P,species,{get:get,configurable:true});\n"
-        "def(P.prototype,Symbol.toStringTag,{value:'Promise',configurable:true});\n"
-        "})\n";
     XjsVal factory;
-    if (xjs_eval(vm, prom_js, sizeof prom_js - 1, &factory) == XJS_OK) {
+    XjsVal prom_slow_resolve = xjs_undefined();
+    if (load_factory(vm, prom_js, &factory) == XJS_OK) {
         XjsVal helpers[] = { xjs_new_native_function(vm, fn_is_promise, NULL),
                               xjs_new_native_function(vm, fn_is_constructor, NULL),
                               xjs_new_native_function(vm, fn_then_raw, NULL) };
-        XjsVal result;
-        xjs_call(vm, factory, xjs_undefined(), 3, helpers, &result);
+        xjs_call(vm, factory, xjs_undefined(), 3, helpers, &prom_slow_resolve);
+        def_fn(vm, prom_ctor, "resolve", 1, fn_Promise_resolve, NULL);
     }
 
     /* The wrapper forwards the cached method. A second @@iterator
        lookup on the original input could run an accessor twice. */
-    static const char from_async_js[] =
-        "(function(isCtor){\n"
-        "'use strict';\n"
-        "const A=Array, def=Object.defineProperty, apply=Reflect.apply, Type=TypeError;\n"
-        "const ai=Symbol.asyncIterator, si=Symbol.iterator, floor=Math.floor;\n"
-        "function write(out,i,v){\n"
-          "def(out,i,{__proto__:null,value:v,writable:true,enumerable:true,configurable:true});\n"
-        "}\n"
-        "return async function fromAsync(items,...args){\n"
-          "const map=args[0], that=args[1], mapping=map!==undefined;\n"
-          "if(mapping&&typeof map!=='function')throw new Type('Invalid mapper');\n"
-          "const asyncMethod=items[ai];\n"
-          "const asyncInput=asyncMethod!=null;\n"
-          "const method=asyncInput?asyncMethod:items[si];\n"
-          "const C=isCtor(this)?this:A;\n"
-          "let out, i=0;\n"
-          "if(method!=null){\n"
-            "if(typeof method!=='function')throw new Type('Invalid iterator');\n"
-            "out=new C();\n"
-            "const iterable={ [asyncInput?ai:si](){return apply(method,items,[]);} };\n"
-            "for await(const value of iterable){\n"
-              "if(i>=9007199254740991)throw new Type('Too many items');\n"
-              "const next=mapping?await apply(map,that,[value,i]):value;\n"
-              "write(out,i,next);\n"
-              "i++;\n"
-            "}\n"
-          "}else{\n"
-            "const size=+items.length;\n"
-            "const n=!(size>0)?0:size>9007199254740991?9007199254740991:floor(size);\n"
-            "out=new C(n);\n"
-            "for(;i<n;i++){\n"
-              "const value=await items[i];\n"
-              "const next=mapping?await apply(map,that,[value,i]):value;\n"
-              "write(out,i,next);\n"
-            "}\n"
-          "}\n"
-          "out.length=i;\n"
-          "return out;\n"
-        "};\n"
-        "})\n";
-    if (xjs_eval(vm, from_async_js, sizeof from_async_js - 1, &factory) == XJS_OK) {
+    if (load_factory(vm, from_async_js, &factory) == XJS_OK) {
         XjsVal check = xjs_new_native_function(vm, fn_is_constructor, NULL), fn;
         if (xjs_call(vm, factory, xjs_undefined(), 1, &check, &fn) == XJS_OK) {
             xjs_set_proto(vm, fn, fn_proto);
@@ -3197,4 +3145,5 @@ void xjs_install_stdlib(XjsVm *vm) {
 
     /* Install RegExp + ArrayBuffer + DataView + TypedArrays */
     xjs_install_stdlib_extra(vm, G, obj_proto);
+    xjs_seal_stdlib_fastpaths(vm, arr_ctor, prom_ctor, prom_slow_resolve);
 }

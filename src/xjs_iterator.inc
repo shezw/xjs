@@ -1,14 +1,16 @@
-// XJS Engine
-// src/xjs_iterator.inc    2026-12-28
-//  ______     __  __     ______     ______     __     __
-// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
-// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
-//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
-//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
-//
-// @link    : https://github.com/shezw/xjs
-// @author  : shezw
-// @email   : hello@shezw.com
+/*
+ * XJS Engine
+ * src/xjs_iterator.inc    2026-12-28
+ *  ______     __  __     ______     ______     __     __
+ * /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+ * \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+ *  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+ *   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+ *
+ * @link    : https://github.com/shezw/xjs
+ * @author  : shezw
+ * @email   : hello@shezw.com
+ */
 
 /* Included by xjs_stdlib.c to keep the optional standard library in two
    translation units. Internal iterator records live in traced VM arrays.
@@ -667,12 +669,8 @@ static void install_iterators(XjsVm *vm) {
     def_fn(vm, helper, "return", 0, it_resume, (void *)1);
     xjs_obj_define_prop(vm, helper, tag, XJS_PROP_CONFIGURABLE, mk_str(vm, "Iterator Helper"), undef, undef);
     /* Use an async function so a throwing return getter also rejects. */
-    static const char async_dispose[] =
-        "(function(apply){'use strict';return async function dispose(){"
-        "const fn=this.return;if(fn!==undefined && fn!==null)await apply(fn,this,[]);"
-        "};})(Reflect.apply)";
     XjsVal async_fn;
-    if (xjs_eval(vm, async_dispose, sizeof async_dispose - 1, &async_fn) == XJS_OK) {
+    if (load_factory(vm, async_dispose, &async_fn) == XJS_OK) {
         def_val(vm, async_fn, "name", mk_str(vm, "[Symbol.asyncDispose]"), XJS_PROP_CONFIGURABLE);
         xjs_obj_define_prop(vm, xjs_iterator_prototype(vm, XJS_ASYNC_BASE), xjs_well_known_symbol(14),
                             XJS_PROP_CONFIGURABLE | XJS_PROP_WRITABLE, async_fn, undef, undef);

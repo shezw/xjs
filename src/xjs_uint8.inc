@@ -1,14 +1,16 @@
-// XJS Engine
-// src/xjs_uint8.inc    2026-12-28
-//  ______     __  __     ______     ______     __     __
-// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
-// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
-//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
-//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
-//
-// @link    : https://github.com/shezw/xjs
-// @author  : shezw
-// @email   : hello@shezw.com
+/*
+ * XJS Engine
+ * src/xjs_uint8.inc    2026-12-28
+ *  ______     __  __     ______     ______     __     __
+ * /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+ * \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+ *  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+ *   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+ *
+ * @link    : https://github.com/shezw/xjs
+ * @author  : shezw
+ * @email   : hello@shezw.com
+ */
 
 /* Included by xjs_stdlib_extra.c. Decode straight into a target view,
    committing only complete chunks. Factories first measure the output,

@@ -1,14 +1,16 @@
-// XJS Engine
-// src/xjs_date.inc    2026-12-28
-//  ______     __  __     ______     ______     __     __
-// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
-// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
-//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
-//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
-//
-// @link    : https://github.com/shezw/xjs
-// @author  : shezw
-// @email   : hello@shezw.com
+/*
+ * XJS Engine
+ * src/xjs_date.inc    2026-12-28
+ *  ______     __  __     ______     ______     __     __
+ * /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+ * \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+ *  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+ *   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+ *
+ * @link    : https://github.com/shezw/xjs
+ * @author  : shezw
+ * @email   : hello@shezw.com
+ */
 
 /* Included from xjs_stdlib.c. The ECMAScript calendar is proleptic
    Gregorian. Leave host time_t out of UTC arithmetic and normalization,
@@ -29,11 +31,21 @@ static double date_clip(double ms) {
     return fabs(ms) <= 8640000000000000.0 ? trunc(ms) + 0.0 : NAN;
 }
 
-static double date_now(void) {
+#if defined(XJS_ASTER_EMBED)
+double xjs_aster_date_now(XjsVm *vm);
+int    xjs_aster_date_offset(XjsVm *vm, double ms);
+
+static double date_now(XjsVm *vm) {
+    return xjs_aster_date_now(vm);
+}
+#else
+static double date_now(XjsVm *vm) {
+    (void)vm;
     struct timeval tv;
     if (gettimeofday(&tv, NULL)) return NAN;
     return (double)tv.tv_sec * 1000 + (double)(tv.tv_usec / 1000);
 }
+#endif
 
 static double date_january(double year) {
     return 365 * (year - 1970) + floor((year - 1969) / 4) -
@@ -45,6 +57,11 @@ static int date_start(int year, int month) {
     return date_starts[month] + (leap && month >= 2);
 }
 
+#if defined(XJS_ASTER_EMBED)
+static int date_offset(XjsVm *vm, double ms) {
+    return xjs_aster_date_offset(vm, ms);
+}
+#else
 static int date_system_offset(double ms) {
     double secs = floor(ms / 1000);
     if (sizeof(time_t) < 8 && (secs < -2147483648.0 || secs > 2147483647.0)) {
@@ -63,7 +80,15 @@ static int date_system_offset(double ms) {
     }
     time_t t = (time_t)secs;
     struct tm local;
-    return localtime_r(&t, &local) ? (int)local.tm_gmtoff : 0;
+    if (!localtime_r(&t, &local)) return 0;
+#if defined(__NEWLIB__) || defined(_WIN32)
+    int ly = local.tm_year + 1900;
+    double local_utc = (date_january(ly) + date_start(ly, local.tm_mon) + (local.tm_mday - 1)) * 86400.0 +
+                       (double)local.tm_hour * 3600.0 + (double)local.tm_min * 60.0 + (double)local.tm_sec;
+    return (int)(local_utc - (double)t);
+#else
+    return (int)local.tm_gmtoff;
+#endif
 }
 
 /* Timestamp keys are exact seconds. Never extrapolate a cached offset
@@ -101,6 +126,7 @@ static int date_offset(XjsVm *vm, double ms) {
     cache->offsets[slot] = date_system_offset(ms);
     return cache->offsets[slot];
 }
+#endif
 
 static double date_utc(XjsVm *vm, double wall) {
     if (!(fabs(wall) <= 8640000000000000.0 + 86400000)) return NAN;
@@ -329,9 +355,9 @@ static double date_components(XjsVm *vm, int argc, const XjsVal *argv, bool loca
 static XjsVal date_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)ud; (void)self;
     XjsVal target = xjs_get_new_target(vm);
-    if (xjs_is_undefined(target)) return date_format(vm, date_now(), DATE_FULL);
+    if (xjs_is_undefined(target)) return date_format(vm, date_now(vm), DATE_FULL);
     double ms;
-    if (!argc) ms = date_now();
+    if (!argc) ms = date_now(vm);
     else if (argc > 1) ms = date_components(vm, argc, argv, true);
     else if (!date_value(vm, argv[0], &ms)) {
         XjsVal v = xjs_to_primitive(vm, argv[0], true);
@@ -348,7 +374,7 @@ static XjsVal date_ctor(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal
 
 static XjsVal date_static(XjsVm *vm, void *ud, XjsVal self, int argc, const XjsVal *argv) {
     (void)self;
-    if (!ud) return xjs_f64(date_now());
+    if (!ud) return xjs_f64(date_now(vm));
     if ((uintptr_t)ud == 1) return xjs_f64(date_components(vm, argc, argv, false));
     XjsVal text = xjs_coerce_string(vm, argc ? argv[0] : xjs_undefined());
     return xjs_has_exception(vm) ? xjs_undefined() : xjs_f64(date_parse(vm, text));

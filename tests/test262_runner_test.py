@@ -17,6 +17,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -26,7 +27,7 @@ from unittest.mock import patch
 
 import run_test262 as runner
 
-BUILD = Path("build")
+BUILD = Path(os.environ.get("XJS_BUILD_DIR", "build"))
 SCRIPT = Path(runner.__file__).resolve()
 SAMPLE = runner.Case("a.js", "sloppy", (), False, "", "")
 
@@ -206,14 +207,14 @@ class HostTests(unittest.TestCase):
         self.add("broken.js", "noStrict", "throw new Error('regression');")
         baseline = self.report.with_name("before.json")
         baseline.write_text(json.dumps({
-            "test262": "fixture", "engine": "host", "jit": True,
+            "test262": "fixture", "engine": "host", "jit": False,
             "results": [
                 {"path": "broken.js", "mode": "sloppy", "status": "pass"},
                 {"path": "fixed.js", "mode": "sloppy", "status": "fail"},
             ],
         }))
         argv = [str(SCRIPT), "--build", str(BUILD), "--suite", str(self.suite), "--all",
-                "--baseline", str(baseline), "--report", str(self.report)]
+                "--no-jit", "--baseline", str(baseline), "--report", str(self.report)]
         with patch.object(runner, "revision", return_value="fixture"), patch.object(sys, "argv", argv):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.main(), 1)

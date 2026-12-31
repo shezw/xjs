@@ -1,18 +1,21 @@
-// XJS Engine
-// tests/test262_host.c    2026-12-28
-//  ______     __  __     ______     ______     __     __
-// /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
-// \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
-//  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
-//   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
-//
-// @link    : https://github.com/shezw/xjs
-// @author  : shezw
-// @email   : hello@shezw.com
+/*
+ * XJS Engine
+ * tests/test262_host.c    2026-12-28
+ *  ______     __  __     ______     ______     __     __
+ * /\  ___\   /\ \_\ \   /\  ___\   /\___  \   /\ \  _ \ \
+ * \ \___  \  \ \  __ \  \ \  __\   \/_/  /__  \ \ \/ ".\ \
+ *  \/\_____\  \ \_\ \_\  \ \_____\   /\_____\  \ \__/".~\_\
+ *   \/_____/   \/_/\/_/   \/_____/   \/_____/   \/_/   \/_/.com
+ *
+ * @link    : https://github.com/shezw/xjs
+ * @author  : shezw
+ * @email   : hello@shezw.com
+ */
 
 // One process and one fresh standard-library VM per Test262 variant.
 // Never wrap the test in a function or combine it with the harness.
 #include "xjs.h"
+#include "xjs_build.h"
 #include "xjs_stdlib.h"
 
 #include <stdio.h>
@@ -22,11 +25,6 @@
 /* Test-only statuses in addition to XjsStatus. */
 enum { RESOLUTION = 6, HARNESS = 7, PENDING = 13 };
 extern int32_t test262_entry(XjsVm *vm, const char *path, bool check_only, const char *script, uint32_t len);
-
-static int interpret(void *unused) {
-    (void)unused;
-    return 0;
-}
 
 static XjsVal host_print(XjsVm *vm, void *data, XjsVal self, int argc, const XjsVal *argv) {
     (void)data;
@@ -106,9 +104,12 @@ static int script(XjsVm *vm, const char *path, bool strict, bool check_only, boo
     if (fread(text + start, 1, (size_t)size, fp) == (size_t)size) {
         text[len] = '\0';
         XjsVal result;
-        status = check_only ? xjs_compile_script(vm, text, len, &result)
-                 : entry    ? test262_entry(vm, path, false, text, (uint32_t)len)
-                            : xjs_eval(vm, text, len, &result);
+        if (check_only)
+            status = xjs_compile_script(vm, text, len, &result);
+        else if (entry)
+            status = test262_entry(vm, path, false, text, (uint32_t)len);
+        else
+            status = xjs_eval(vm, text, len, &result);
     }
     free(text);
 out:
@@ -184,6 +185,10 @@ static int run(XjsVm *vm, int argc, char **argv, bool module, bool strict, bool 
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--build-info")) {
+        printf("XJS C11 pointer_bits=%zu jit=%s\n", sizeof(void *) * 8, xjs_build_backend());
+        return 0;
+    }
     bool strict = false, module = false, check_only = false, no_jit = false;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; ++i) {
@@ -200,7 +205,7 @@ int main(int argc, char **argv) {
     XjsConfig cfg = { .memory_limit = 8 * 1024 * 1024 };
     XjsVm *vm = xjs_vm_create(&cfg);
     if (!vm) return XJS_ERR_OOM;
-    if (no_jit) xjs_set_interrupt_handler(vm, interpret, NULL);
+    if (no_jit) xjs_set_jit_enabled(vm, false);
     int status = run(vm, argc - i, argv + i, module, strict, check_only);
     xjs_vm_destroy(vm);
     return status;

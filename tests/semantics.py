@@ -20,6 +20,186 @@ from pathlib import Path
 # Each case must produce exactly the expected output. None means an early
 # SyntaxError. Keep separate scripts so exceptions cannot mask other cases.
 CASES = {
+    "block-captured-descriptor": ("""
+        function install(p) {
+            Object.defineProperty(p,'onmessage',{configurable:true,
+                get(){return this.value},set(v){this.value=v}});
+            {
+                const desc=Object.getOwnPropertyDescriptor(p,'onmessage');
+                Object.defineProperty(p,'onmessage',{
+                    get(){return desc.get.call(this)},
+                    set(v){desc.set.call(this,v);this.started=true}});
+            }
+            class Channel {}
+            return new Channel();
+        }
+        const p={}; install(p); const port=Object.create(p);
+        port.onmessage=42;
+        console.log(port.onmessage,port.started);
+    """, "42 true"),
+    "descriptor-inherited-mutation": ("""
+        function add(o,key,d) { Object.defineProperty(o,key,d); }
+        const obj={};
+        for (let i=0;i<100;i++) add(obj,'x',{configurable:true,value:i});
+        let hits=0;
+        const child=Object.create({get enumerable(){++hits;this.value=41;return true}});
+        child.value=10;
+        add(obj,'y',child);
+        const other=Object.create({get configurable(){this.value=42;return true}});
+        other.value=0;
+        add(obj,'z',other);
+        console.log(obj.x,obj.y,obj.z,hits,Object.keys(obj).join(','));
+    """, "99 41 42 1 y"),
+    "block-capture-through-handler": ("""
+        function probe() {
+            let a=[];
+            while (true) {
+                let n=17;
+                a.push(()=>n);
+                try { break; } catch (e) {}
+            }
+            let x=91;
+            for(let i=0;i<3;i++) {
+                let n=i;
+                a.push(()=>n);
+                try { continue; } finally { n+=3; }
+            }
+            return [a[0](),a[1](),a[2](),a[3](),x].join(',');
+        }
+        console.log(probe());
+    """, "17,3,4,5,91"),
+    "block-capture-before-reuse": ("""
+        function probe() {
+            const fs=[];
+            for(let j=0;j<4;j++) {
+                const n=j*2;
+                fs.push(()=>n);
+                if(j===0)continue;
+                if(j===2)break;
+            }
+            { let n='outer'; fs.push(()=>()=>n); n+='!'; }
+            const overwrite=9;
+            return [fs[0](),fs[1](),fs[2](),fs[3]()(),overwrite].join(',');
+        }
+        console.log(probe());
+    """, "0,2,4,outer!,9"),
+    "jit-resume-arguments": ("""
+        function edit(x, y) { x++; return x + y; }
+        function repeat(fn) {
+            let result;
+            for (let i=0; i<100; i++) result=fn(10, i===99 ? 'x' : 0);
+            return result;
+        }
+        console.log(repeat(edit));
+    """, "11x"),
+    "jit-resume-capture": ("""
+        function make() {
+            let n=0;
+            return function step(x) { n++; return n+x; };
+        }
+        function repeat(fn, last) {
+            let result;
+            for (let i=0; i<100; i++) result=fn(i===99 ? last : 0);
+            return result;
+        }
+        const a=make(), b=make();
+        let hits=0;
+        console.log(repeat(a,'x'), a(0), repeat(b,{valueOf(){hits++; return 7;}}), b(0), hits);
+    """, "100x 101 107 101 1"),
+    "jit-receiver-and-super": ("""
+        class Base {
+            constructor() { this.count=0; this.value=0; }
+            bump(k) { this.count++; this.value+=k; }
+            read() { return this.count; }
+        }
+        class Mid extends Base {}
+        class Child extends Mid { read() { return super.read()+1; } }
+        function update(o, last) {
+            for (let i=0; i<120; i++) o.bump(i===119 ? last : 1);
+        }
+        function total(o) {
+            let sum=0;
+            for (let i=0; i<120; i++) sum+=o.read();
+            return sum;
+        }
+        const obj=new Child();
+        update(obj,'!');
+        console.log(obj.value, obj.count, total(obj));
+        Mid.prototype.read=function(){return 21;};
+        console.log(total(obj));
+        Mid.prototype.bump=function(){this.count+=2;};
+        update(obj,1);
+        console.log(obj.count);
+    """, "119! 120 14520\n2640\n360"),
+    "jit-prototype-replacement": ("""
+        class Base { n(){return this.x;} }
+        class Child extends Base {
+            constructor(x){super();this.x=x;}
+            n(){return super.n()+this.x;}
+        }
+        function sum(a,b){
+            let n=0;
+            for(let i=0;i<100;i++) n+=a.n()+b.n();
+            return n;
+        }
+        const a=new Child(1), b=new Child(2);
+        console.log(sum(a,b));
+        Base.prototype.n=function(){return this.x+1;};
+        console.log(sum(a,b));
+        Object.defineProperty(Base.prototype,'n',{get(){return function(){return this.x*3;}}});
+        console.log(sum(a,b));
+    """, "600\n800\n1200"),
+    "jit-inherited-accessor": ("""
+        let a=0, b=0;
+        const base={get v(){return 2;}, set v(x){a+=x;}};
+        const mid={__proto__:base}, obj={__proto__:mid};
+        function act(o){o.v=1; return o.v;}
+        function repeat(o){
+            let n=0;
+            for(let i=0;i<80;i++) n+=act(o);
+            return n;
+        }
+        console.log(repeat(obj),a,b);
+        Object.defineProperty(mid,'v',{
+            configurable:true, get(){return 3;}, set(x){b+=x;}
+        });
+        console.log(repeat(obj),a,b);
+        delete mid.v;
+        console.log(repeat(obj),a,b);
+    """, "160 80 0\n240 80 80\n160 160 80"),
+    "jit-compare-branch": ("""
+        function classify(a,b) {
+            let v=0;
+            if(a===b) v+=1;
+            if(a!==b) v+=2;
+            if(a<b) v+=4;
+            if(a<=b) v+=8;
+            return v;
+        }
+        let n=0;
+        for(let i=0;i<200;i++) n+=classify(i,i+1);
+        const nan=0/0;
+        console.log(n,classify(nan,1),classify(nan,nan),classify(-0,0),
+                    classify(3.5,3),classify(2,2.5),classify('a','a'));
+    """, "2800 2 2 9 2 14 9"),
+    "jit-sqrt-conversion": ("""
+        let calls=0;
+        function root(v) { return Math.sqrt(v); }
+        let sum=0;
+        for(let i=0;i<100;i++) sum+=root(4);
+        console.log(sum,root('16'),root({valueOf(){calls++;return 9;}}),calls,1/root(-0));
+        try {root({valueOf(){calls++;return 1n;}});} catch(e){console.log(e.name,calls);}
+        try {root(Symbol());} catch(e){console.log(e.name);}
+    """, "200 4 3 1 -Infinity\nTypeError 2\nTypeError"),
+    "jit-array-literals": ("""
+        function node(p,i) { return [p ? p.key : 0, 'n'+i, typeof p, Array.isArray(p), i%7]; }
+        let rows=new Array(1000);
+        for(let i=0;i<rows.length;i++) rows[i]=node({key:i},i);
+        console.log(rows[999].join('|'), node([], -2147483648).join('|'),
+                    node(null, 2147483647).join('|'));
+        function f(){return node(arguments,0)[3];}
+        console.log(f(),Array.isArray(rows[33]),rows[20][1]===('n'+(10+10)));
+    """, "999|n999|object|false|5 |n-2147483648|object|true|-2 0|n2147483647|object|false|1\nfalse true true"),
     "truthy-empty-string": ("""
         let hits=0;
         function present(s) { if(s) return 1; return 0; }
@@ -583,6 +763,71 @@ CASES = {
         class A {static a=3;static b=A.a;static #f(){return 5;}static read(){return this.#f();}}
         console.log(A.b,A.read());
     """, "3 5"),
+    "arrow-derived-context": ("""
+        class Base {
+            constructor(x) { this.x=x; this.type=new.target; }
+            read() { return this.x; }
+        }
+        class Child extends Base {
+            #n=100;
+            constructor(x) {
+                const before=()=>()=>this;
+                let caught=false;
+                try { before()(); } catch(e) { caught=e instanceof ReferenceError; }
+                const init=()=>()=>super(x);
+                const got=init()();
+                this.ok=caught && before()()===got && got===this;
+            }
+            read(y) {
+                const f=()=>()=>[super.read(),this.#n,arguments[0],new.target===undefined].join('/');
+                return f()();
+            }
+        }
+        const obj=new Child(7);
+        console.log(obj.ok,obj.type===Child,obj.read("p"));
+    """, "true true 7/100/p/true"),
+    "arrow-derived-spread": ("""
+        class Base {constructor(value){return {value};}}
+        class Child extends Base {
+            b=this.value+1;
+            constructor(...xs){
+                const read=()=>this;
+                const run=()=>()=>super(...xs);
+                const result=run()();
+                this.same=read()===result;
+            }
+        }
+        const c=new Child(6);
+        console.log(c.value,c.b,c.same);
+    """, "6 7 true"),
+    "arrow-derived-finally": ("""
+        class A {constructor(n){return {n};}}
+        class B extends A {
+            y=this.n+1;
+            constructor(n) {
+                const run=()=>super(n);
+                try { return undefined; } finally { run(); }
+            }
+        }
+        class C extends A {
+            constructor(){ try { return; } finally { super(3); } }
+        }
+        console.log(new B(4).y,new C().n);
+    """, "5 3"),
+    "arrow-derived-duplicate": ("""
+        let count=0, fields=0;
+        class A {constructor(){count++;}}
+        class B extends A {
+            field=++fields;
+            constructor() {
+                const run=()=>super();
+                run();
+                try{run();}catch(e){this.duplicate=e instanceof ReferenceError;}
+            }
+        }
+        const b=new B();
+        console.log(count,fields,b.duplicate);
+    """, "2 1 true"),
     "super-spread": ("""
         class Base {constructor(a,b,c,d){this.n=a+b+c+d;}}
         class Box extends Base {
@@ -1844,6 +2089,8 @@ def main(cases=CASES, formats=FORMATS, description=__doc__):
                 "host": [d/"c_host_test", "--eval-file", js],
                 "compile": [d/"xjs", "compile", js, bc],
             }
+            if expected is not None:
+                commands["host-xjb"] = [d/"c_host_test", "--eval-xjb", bc]
             if opt.reference:
                 commands.update(node=["node", js], quickjs=["bench/quickjs/qjs", js])
             for mode, cmd in commands.items():
